@@ -9,6 +9,8 @@ struct RepoListView: View {
     let edit: (RepoAccount?) -> Void
 
     @State private var search = ""
+    /// The repository whose copies are being brought up to date.
+    @State private var updating: UpdatingRepo?
 
     /// What the filter takes, and of that what the search finds: by name,
     /// or by the owner of a copy.
@@ -78,6 +80,11 @@ struct RepoListView: View {
                                     Mark(text: "Missing", kind: "missing")
                                 }
                             }
+                            if row.behind, row.copies.count > 1 {
+                                Button { updating = UpdatingRepo(row: row) } label: {
+                                    Label("Bring up to date…", systemImage: "arrow.triangle.2.circlepath")
+                                }
+                            }
                         } header: {
                             RepoHeader(row: row)
                         }
@@ -95,6 +102,7 @@ struct RepoListView: View {
                 .refreshable { await repos.read() }
             }
         }
+        .sheet(item: $updating) { updating in RepoUpdateView(repos: repos, row: updating.row) }
         .navigationTitle(filter.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

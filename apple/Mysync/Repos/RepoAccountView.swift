@@ -61,8 +61,8 @@ struct RepoAccountView: View {
                     }
                 } footer: {
                     Text(provider == "gitlab"
-                        ? "A personal access token with only the read_api scope. Nothing is ever changed with it: the app only reads."
-                        : "A fine-grained token with read-only access to Contents, Metadata, Pull requests and Commit statuses of all repositories; or a classic token with the repo scope. Nothing is ever changed with it: the app only reads.")
+                        ? "A personal access token with the read_api scope. To bring copies up to date, add read_repository, and write_repository where copies are to be written. The app only reads with it, unless you ask it to bring a copy up to date."
+                        : "A fine-grained token with read-only access to Contents, Metadata, Pull requests and Commit statuses of all repositories; or a classic token with the repo scope. To bring its copies up to date, Contents needs to be read and write. The app only reads with it, unless you ask it to bring a copy up to date.")
                 }
                 if !problem.isEmpty {
                     Section {

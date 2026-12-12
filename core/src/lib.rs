@@ -14,6 +14,7 @@ pub mod notes;
 pub mod passkeys;
 pub mod protocol;
 pub mod replica;
+pub mod repo_update;
 pub mod reports;
 pub mod repos;
 pub mod ssh;

@@ -664,6 +664,15 @@ impl Replica {
         to_json(&self.0.open_repo_cache(sealed))
     }
 
+    /// Bringing one copy of a repository up to date with another, as a
+    /// line for a terminal; `from_json` and `to_json` are `{ account, path }`,
+    /// `branch` the default branch of the first. No token is in it.
+    pub fn repo_update_command(&self, from_json: &str, to_json: &str, branch: &str) -> JsResult<String> {
+        let from: crate::repo_update::Place = serde_json::from_str(from_json)?;
+        let to: crate::repo_update::Place = serde_json::from_str(to_json)?;
+        self.0.repo_update_command(&from, &to, branch).map_err(|error| fail(error.into()))
+    }
+
     /// Every login as a CSV file; nothing in it is encrypted.
     pub fn export_logins_csv(&self) -> String {
         self.0.export_logins_csv()
