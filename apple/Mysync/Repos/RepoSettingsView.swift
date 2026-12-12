@@ -20,7 +20,7 @@ struct RepoSettingsView: View {
                 } header: {
                     Text("GitHub and GitLab")
                 } footer: {
-                    Text("Your accounts are in the list of the first screen; touch one to change its name or its token, or to remove it. Their tokens are encrypted with your password like everything else in mysync. The repositories are read from this device, straight from GitHub and GitLab, and are not kept anywhere.")
+                    Text("Your accounts are in the list of the first screen; touch one to change its name or its token, or to remove it. Their tokens are encrypted with your password like everything else in mysync. The repositories are read from this device, straight from GitHub and GitLab; what they last said is kept here, encrypted, so that the list is there at once the next time.")
                 }
                 Section {
                     NavigationLink {

@@ -113,6 +113,8 @@ function gitlabAnswer(held) {
 const home = { token: 'home-secret-token', login: 'ada', repos: [['ada', 'engine', '7c2d9e41b6', 'Carry the one into the next column', 3, {}]] }
 /** Set to make GitHub fail, as when too much is asked. */
 let githubDown = false
+/** Set to a promise to make GitHub wait with its second page until it settles. */
+let githubGate = null
 async function provider(route) {
   const request = route.request()
   const url = request.url()
@@ -126,6 +128,7 @@ async function provider(route) {
     assert.ok(query.includes('viewer'), 'GitHub is asked in its own words')
     if (githubDown) return answer(403, { message: 'You have exceeded a secondary rate limit.' })
     if (token !== github.token) return answer(401, { message: 'Bad credentials' })
+    if (variables.after) await githubGate
     return answer(200, githubAnswer(variables.after))
   }
   const held = url === 'https://gitlab.com/api/graphql' ? gitlab : url === 'https://git.example.org/api/graphql' ? home : null
@@ -299,6 +302,20 @@ try {
     return all.join('\n') + JSON.stringify(Object.entries(localStorage).filter(([key]) => key !== 'mysync.session'))
   })
   assert.ok(kept.length > 500 && !kept.includes(github.token) && !kept.includes(gitlab.token), 'no token is kept in the clear')
+  assert.ok(kept.includes('mysync.repos.cache') && !kept.includes('difference-engine') && !kept.includes('Carry the one'), 'what the providers said is kept sealed')
+
+  // Opened again, the app shows at once what it read the last time, and
+  // asks nobody: that was a moment ago.
+  const before = asked.length
+  githubDown = true
+  await a.page.reload()
+  await eventually(async () => assert.equal((await shown(a.page)).engine, 'GitLab is behind'), 'the list is there from what was kept')
+  assert.equal(Object.keys(await shown(a.page)).length, 8)
+  assert.equal(await a.page.locator('.accounts li .meta').nth(1).innerText(), '7 repositories · ada')
+  await sync(a.page)
+  assert.equal(asked.length, before, 'nothing is asked again so soon')
+  assert.ok(await a.page.locator('.banner').isHidden())
+  githubDown = false
   assert.ok(!JSON.stringify(await a.page.evaluate(() => window.myrepos.repos.accounts())).includes('secret'), 'the app is not handed a token back')
   assert.ok(asked.every((ask) => !ask.url.startsWith(api)) && asked.some((ask) => ask.token === gitlab.token && ask.url === 'https://gitlab.com/api/graphql'), 'each token goes to its own provider only')
 
@@ -324,9 +341,20 @@ try {
 
   // A second device gets the accounts with their tokens, and reads the
   // repositories itself.
+  // While an account is still being read, what has come shows already,
+  // and nothing is said to be missing from it.
+  let release
+  githubGate = new Promise((done) => { release = done })
   const b = await device('B', reposOrigin)
   await signIn(b.page)
-  await eventually(async () => assert.equal((await shown(b.page)).engine, 'Same on both'), 'the second device shows the repositories')
+  await eventually(async () => assert.equal((await shown(b.page)).engine, 'Same on both'), 'what has come is shown')
+  await b.page.locator('.accounts li', { hasText: 'Reading… 4 so far' }).waitFor()
+  assert.deepEqual([(await shown(b.page)).website, (await shown(b.page)).letters, (await shown(b.page)).journal], ['', '', 'GitLab is behind'])
+  assert.deepEqual(await copies(b.page, 'website'), [['GitLab']])
+  release()
+  githubGate = null
+  await eventually(async () => assert.equal((await shown(b.page)).website, 'Same on both'), 'the second device shows the repositories')
+  assert.equal((await shown(b.page)).letters, 'Not on GitHub')
   assert.deepEqual(await accounts(b.page), ['GitHub', 'GitLab'])
 
   // It adds a GitLab of its own: a third account, where most have no copy.
@@ -394,7 +422,7 @@ try {
   await leaving.getByRole('button', { name: 'Sign out' }).click()
   await leaving.close()
   await b.page.getByRole('button', { name: 'Sign in' }).waitFor()
-  await eventually(async () => assert.deepEqual(await b.page.evaluate(async () => [(await indexedDB.databases()).length, Object.keys(JSON.parse(localStorage.getItem('mysync.session'))).sort()]), [0, ['server', 'username']]), 'nothing of the account is left')
+  await eventually(async () => assert.deepEqual(await b.page.evaluate(async () => [(await indexedDB.databases()).length, Object.keys(JSON.parse(localStorage.getItem('mysync.session'))).sort(), localStorage.getItem('mysync.repos.cache')]), [0, ['server', 'username'], null]), 'nothing of the account is left')
 
   console.log('repos e2e: all checks passed')
 } finally {

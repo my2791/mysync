@@ -326,6 +326,24 @@ pub struct LoadedRepos {
     /// The account's id.
     pub account: String,
     pub repos: Vec<Repo>,
+    /// Not all of them yet: the account is still being read. Nothing is
+    /// said to be missing from it.
+    pub partial: bool,
+}
+
+/// What an account's provider last said, kept on the device between runs
+/// so that the app opens with it at once.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CachedRepos {
+    /// The account's id.
+    pub account: String,
+    /// Whose token it is, as the provider knows them.
+    pub login: String,
+    /// When it was read, in milliseconds since 1970.
+    pub at: i64,
+    /// There are more repositories than were read.
+    pub cut: bool,
+    pub repos: Vec<Repo>,
 }
 
 /// One copy of a repository.
@@ -1690,6 +1708,7 @@ impl Replica {
             .map(|account| repos::Loaded {
                 account: account.account,
                 repos: account.repos.into_iter().map(repos::Repo::from).collect(),
+                partial: account.partial,
             })
             .collect();
         let rows = lock(&self.0).repo_overview(&loaded);
@@ -1705,6 +1724,39 @@ impl Replica {
                     .into_iter()
                     .map(|copy| RepoCopy { account: copy.account, state: copy.state.into(), repo: copy.repo.into() })
                     .collect(),
+            })
+            .collect()
+    }
+
+    /// Seals what the providers last said, for the app to keep on the
+    /// device: encrypted with the account's key, as it names private
+    /// repositories.
+    pub fn seal_repo_cache(&self, cached: Vec<CachedRepos>) -> Result<String> {
+        let cached: Vec<repos::Cached> = cached
+            .into_iter()
+            .map(|cached| repos::Cached {
+                account: cached.account,
+                login: cached.login,
+                at: cached.at,
+                cut: cached.cut,
+                repos: cached.repos.into_iter().map(repos::Repo::from).collect(),
+            })
+            .collect();
+        Ok(lock(&self.0).seal_repo_cache(&cached)?)
+    }
+
+    /// What [`Replica::seal_repo_cache`] sealed, for the accounts that are
+    /// still there; nothing when it cannot be read.
+    pub fn open_repo_cache(&self, sealed: String) -> Vec<CachedRepos> {
+        let cached = lock(&self.0).open_repo_cache(&sealed);
+        cached
+            .into_iter()
+            .map(|cached| CachedRepos {
+                account: cached.account,
+                login: cached.login,
+                at: cached.at,
+                cut: cached.cut,
+                repos: cached.repos.into_iter().map(Repo::from).collect(),
             })
             .collect()
     }
@@ -1931,14 +1983,24 @@ mod tests {
         assert_eq!((page.login.as_str(), page.repos.len(), page.next), ("ada", 1, None));
 
         let rows = replica.repo_overview(vec![
-            LoadedRepos { account: hub, repos: page.repos },
-            LoadedRepos { account: lab.clone(), repos: vec![] },
+            LoadedRepos { account: hub.clone(), repos: page.repos.clone(), partial: false },
+            LoadedRepos { account: lab.clone(), repos: vec![], partial: false },
         ]);
         assert_eq!(
             (rows[0].name.as_str(), rows[0].state.as_str(), rows[0].text.as_str()),
             ("engine", "missing", "Not on GitLab")
         );
         assert_eq!(rows[0].missing, std::slice::from_ref(&lab));
+        let sealed = replica
+            .seal_repo_cache(vec![CachedRepos {
+                account: hub,
+                login: page.login,
+                at: 3,
+                cut: false,
+                repos: page.repos,
+            }])
+            .unwrap();
+        assert_eq!(replica.open_repo_cache(sealed)[0].repos[0].name, "engine");
         replica.delete_repo_account(lab, 2).unwrap();
         assert_eq!(replica.repo_accounts().len(), 1);
     }

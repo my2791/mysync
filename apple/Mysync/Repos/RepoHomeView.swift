@@ -152,12 +152,12 @@ struct AccountRow: View {
                     .font(.footnote).foregroundStyle(.secondary)
                 if let load, !load.problem.isEmpty {
                     Text(load.problem).font(.footnote).foregroundStyle(.red)
+                } else if let load, load.reading, load.repos == nil || load.partial {
+                    Text(load.repos.map { "Reading… \($0.count) so far" } ?? "Reading…").font(.footnote).foregroundStyle(.secondary)
                 } else if let repos = load?.repos {
                     let login = load?.login ?? ""
                     Text(howManyRepos(repos.count) + (load?.cut == true ? " and more" : "") + (login.isEmpty ? "" : " · \(login)"))
                         .font(.footnote).foregroundStyle(.secondary)
-                } else if load?.reading == true {
-                    Text("Reading…").font(.footnote).foregroundStyle(.secondary)
                 }
             }
             Spacer()

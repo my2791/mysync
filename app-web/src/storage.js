@@ -69,6 +69,20 @@ export function syncedIn(app, session) {
 
 export const forgetSynced = (app) => localStorage.removeItem(SYNCED + app)
 
+// What GitHub and GitLab last said of the repositories, sealed by the core
+// with the account's key, so that the repositories app opens with it at once.
+const REPOS = 'mysync.repos.cache'
+export const loadRepoCache = () => localStorage.getItem(REPOS) || ''
+export function saveRepoCache(sealed) {
+  try {
+    localStorage.setItem(REPOS, sealed)
+  } catch {
+    // No room for it: it is only a cache.
+    localStorage.removeItem(REPOS)
+  }
+}
+export const forgetRepoCache = () => localStorage.removeItem(REPOS)
+
 /** Calls `changed` when an app on another page of the site syncs. */
 export function watchSynced(changed) {
   addEventListener('storage', (event) => {
