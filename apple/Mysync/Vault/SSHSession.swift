@@ -97,16 +97,22 @@ final class SSHSession: @unchecked Sendable {
     func start(columns: Int, rows: Int) async throws {
         let serverKeys = ServerKeyCheck(remembered: rememberedServerKey, ask: askAboutServerKey)
         let signIn = SignIn(user: server.user, key: key)
+        let failures = Failures()
         let bootstrap = ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .channelInitializer { channel in
                 channel.eventLoop.makeCompletedFuture {
+                    var configuration = SSHClientConfiguration(userAuthDelegate: signIn, serverAuthDelegate: serverKeys)
+                    // After the library's own AES-GCM, the older pair every server has (SSHCiphers.swift).
+                    configuration.transportProtectionSchemes += [
+                        SSHAES256CounterModeProtection.self, SSHAES128CounterModeProtection.self,
+                    ]
                     let ssh = NIOSSHHandler(
-                        role: .client(.init(userAuthDelegate: signIn, serverAuthDelegate: serverKeys)),
+                        role: .client(configuration),
                         allocator: channel.allocator,
                         inboundChildChannelInitializer: nil
                     )
                     try channel.pipeline.syncOperations.addHandler(ssh)
-                    try channel.pipeline.syncOperations.addHandler(Failures())
+                    try channel.pipeline.syncOperations.addHandler(failures)
                 }
             }
             .connectTimeout(.seconds(15))
@@ -154,7 +160,7 @@ final class SSHSession: @unchecked Sendable {
             // What stopped it is rarely what the channel says ("closed"):
             // the two who were asked along the way know better.
             if let problem = serverKeys.problem ?? signIn.problem ?? (error as? Problem) { throw problem }
-            throw Problem(message: "The connection failed: \(Self.words(error))")
+            throw Problem(message: "The connection failed: \(Self.words(failures.first ?? error))")
         }
         // The line going down ends the shell too, when the shell did not say so first.
         connection.closeFuture.whenComplete { [weak self] _ in self?.over(nil) }
@@ -207,7 +213,14 @@ final class SSHSession: @unchecked Sendable {
             return "no answer"
         }
         if error is ChannelError, case ChannelError.connectTimeout = error { return "no answer in 15 seconds" }
-        if String(describing: error).contains("tcpShutdown") { return "the line went down" }
+        let said = String(describing: error)
+        if said.contains("tcpShutdown") { return "the line went down" }
+        if said.contains("keyExchangeNegotiationFailure") {
+            return "the server and this app have no way of encrypting in common, or the server has only an RSA key of its own"
+        }
+        if case ChannelError.eof = error { return "the server hung up" }
+        if case ChannelError.ioOnClosedChannel = error { return "the server hung up" }
+        if case ChannelError.alreadyClosed = error { return "the server hung up" }
         if let error = error as? IOError { return String(cString: strerror(error.errnoCode)).lowercased() }
         return String(describing: error)
     }
@@ -292,11 +305,18 @@ private final class SignIn: NIOSSHClientUserAuthenticationDelegate, @unchecked S
     }
 }
 
-/// An error on the connection closes it; who waits on it hears of that.
-private final class Failures: ChannelInboundHandler {
+/// An error on the connection closes it. The first one is kept: it says
+/// why, where all that who waits hears is that the line is closed.
+private final class Failures: ChannelInboundHandler, @unchecked Sendable {
     typealias InboundIn = Any
 
+    private let lock = NSLock()
+    private var error: Error?
+
+    var first: Error? { lock.withLock { error } }
+
     func errorCaught(context: ChannelHandlerContext, error: Error) {
+        lock.withLock { if self.error == nil { self.error = error } }
         context.close(promise: nil)
     }
 }

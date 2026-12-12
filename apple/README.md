@@ -157,8 +157,10 @@ command to copy.)
 
 - The key must be in OpenSSH's format, Ed25519 (what the vault makes) or
   ECDSA P-256/P-384. **RSA keys are not signed with**, and the server must
-  have an Ed25519 or ECDSA key of its own and a reasonably current
-  OpenSSH: the SSH library speaks nothing older. A key behind a passphrase
+  have an Ed25519 or ECDSA key of its own. The line is encrypted with
+  AES-GCM where the server has it (OpenSSH) and otherwise with AES in
+  counter mode and HMAC-SHA-256, which every server has, dropbear too;
+  that second way is `Vault/SSHCiphers.swift`, on the system's AES. A key behind a passphrase
   works; the passphrase is asked for at every connect and kept nowhere.
   Signing in with a password is not offered.
 - The first time, the server's key is shown by its fingerprint (as `ssh`
