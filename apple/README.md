@@ -36,18 +36,18 @@ MYSYNC_TEST_SERVER=http://127.0.0.1:3199 swift test
 
 ## The iOS apps
 
-`Mysync/` holds four apps in one Xcode project: **Mysync**, the notes,
-**Myvault**, the password vault, **Mytasks**, the tasks, and **Mycontacts**,
-the contacts. All are SwiftUI,
+`Mysync/` holds five apps in one Xcode project: **Mysync**, the notes,
+**Myvault**, the password vault, **Mytasks**, the tasks, **Mycontacts**,
+the contacts, and **Myrepos**, the overview of git repositories. All are SwiftUI,
 iOS 16 or later. The project file is written by hand (no generator): it names
 its folders, so a new Swift file needs no change to it.
 
 - `Notes/` is the notes app, `Vault/` the vault, `Tasks/` the tasks,
-  `Contacts/` the contacts.
-- `Shared/` is in all four: the replica on this device and its sync
+  `Contacts/` the contacts, `Repos/` the repositories.
+- `Shared/` is in all five: the replica on this device and its sync
   (`SyncedModel`, under each app's own model), the sign-in screen, the account screen (password,
   two-step sign-in, signing out) and the colours.
-- `Store/` is in all four and in the two extensions: the Keychain and
+- `Store/` is in all five and in the two extensions: the Keychain and
   the record store.
 - `ContactsProvider/` is the extension that hands the contacts to the
   iPhone's own Contacts app; see below.
@@ -55,7 +55,7 @@ its folders, so a new Swift file needs no change to it.
   Safari and in other apps; see below.
 
 Build the package first, then open `Mysync/Mysync.xcodeproj`, choose the
-scheme (Mysync, Myvault, Mytasks or Mycontacts) and run it on a simulator, or:
+scheme (Mysync, Myvault, Mytasks, Mycontacts or Myrepos) and run it on a simulator, or:
 
 ```sh
 xcodebuild build -project apple/Mysync/Mysync.xcodeproj -scheme Myvault \
@@ -190,7 +190,7 @@ after 7 days; running it again from Xcode renews it and keeps the notes.
    If Xcode says the bundle identifier is not available, change
    `xyz.matasci.mynotes` to something of your own, such as
    `xyz.matasci.mynotes.dev`. Do the same for the targets **Myvault**,
-   **Mytasks**, **Mycontacts**, **MycontactsProvider** and **MyvaultAutoFill**, with the same team: the apps share a sign-in only when one
+   **Mytasks**, **Mycontacts**, **Myrepos**, **MycontactsProvider** and **MyvaultAutoFill**, with the same team: the apps share a sign-in only when one
    team signs them all.
 4. Connect the iPhone by cable, unlock it and tap **Trust**.
 5. On the iPhone: Settings → Privacy & Security → **Developer Mode** → on. It
@@ -211,12 +211,12 @@ This needs a paid Apple Developer account whose team owns the bundle
 identifiers (or your own identifiers, as above).
 
 1. Once, in [App Store Connect](https://appstoreconnect.apple.com) → Apps →
-   **+** → New App: one record for each of the four apps, platform iOS, with
+   **+** → New App: one record for each of the five apps, platform iOS, with
    the app's bundle identifier (`xyz.matasci.mynotes`, `.myvault`, `.mytasks`,
-   `.mycontacts`). The extensions need no record. A name must be free in the
+   `.mycontacts`, `.myrepos`). The extensions need no record. A name must be free in the
    whole App Store, so it may have to differ from the name under the icon.
 2. `sh scripts/build-apple.sh`
-3. `MYSYNC_TEAM=XXXXXXXXXX sh scripts/testflight.sh upload` archives the four
+3. `MYSYNC_TEAM=XXXXXXXXXX sh scripts/testflight.sh upload` archives the five
    and uploads them; without `upload` it only archives, into
    `target/testflight`, and nothing leaves the Mac. The top of the script
    says how it signs in and how builds are numbered.
@@ -228,7 +228,7 @@ The team is given on the command line, so nothing of yours is written into
 the project.
 
 Without a Mac: the **TestFlight** workflow on GitHub (Actions → TestFlight →
-Run workflow) does steps 2 and 3, for all four or for one. It signs in with
+Run workflow) does steps 2 and 3, for all five or for one. It signs in with
 an App Store Connect API key; the top of `.github/workflows/testflight.yml`
 names the four settings it needs.
 

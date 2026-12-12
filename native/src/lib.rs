@@ -9,7 +9,7 @@
 //! records [`Replica::drain_persist`] hands it, and it carries each
 //! [`Request`] to the server and brings the [`Response`] back.
 
-use mysync_core::{client, contacts, crypto, import, notes, passkeys, reports, tables, tasks, vault};
+use mysync_core::{client, contacts, crypto, import, notes, passkeys, reports, repos, tables, tasks, vault};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 uniffi::setup_scaffolding!();
@@ -214,6 +214,145 @@ impl From<mysync_core::SyncOutcome> for SyncOutcome {
             contact_notice: outcome.contact_notice,
         }
     }
+}
+
+/// An account with GitHub or GitLab, without its token: that stays in the core.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RepoAccount {
+    pub id: String,
+    /// "github" or "gitlab".
+    pub provider: String,
+    /// Where the provider is: `https://github.com`, or a server of one's own.
+    pub host: String,
+    /// What the user calls it.
+    pub name: String,
+    /// Not yet on the server.
+    pub unsent: bool,
+    /// Set on a conflict copy: the id of the account it collided with.
+    pub conflict_of: Option<String>,
+}
+
+/// What a person fills in for an account. `host` is empty for the
+/// provider's own site, `name` for the provider's name, and `token` to keep
+/// the one the account has.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TypedRepoAccount {
+    pub provider: String,
+    pub host: String,
+    pub name: String,
+    pub token: String,
+}
+
+/// A repository as a provider has it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Repo {
+    /// What copies are matched by.
+    pub name: String,
+    /// With its owner: `ada/engine`.
+    pub path: String,
+    pub url: String,
+    pub private: bool,
+    pub archived: bool,
+    pub fork: bool,
+    /// The default branch; empty in a repository with nothing in it.
+    pub branch: String,
+    /// The latest commit of the default branch.
+    pub commit: String,
+    /// When that commit was made, in milliseconds since 1970.
+    pub committed_at: Option<i64>,
+    /// The first line of its message.
+    pub title: String,
+    /// How the checks of that commit went: "passed", "failed", "running", or empty when there are none.
+    pub ci: String,
+    /// Open pull requests, or merge requests.
+    pub requests: u32,
+    /// When it was last pushed to (GitHub) or last saw any activity (GitLab).
+    pub active_at: Option<i64>,
+}
+
+impl From<repos::Repo> for Repo {
+    fn from(repo: repos::Repo) -> Repo {
+        Repo {
+            name: repo.name,
+            path: repo.path,
+            url: repo.url,
+            private: repo.private,
+            archived: repo.archived,
+            fork: repo.fork,
+            branch: repo.branch,
+            commit: repo.commit,
+            committed_at: repo.committed_at,
+            title: repo.title,
+            ci: repo.ci,
+            requests: repo.requests,
+            active_at: repo.active_at,
+        }
+    }
+}
+
+impl From<Repo> for repos::Repo {
+    fn from(repo: Repo) -> repos::Repo {
+        repos::Repo {
+            name: repo.name,
+            path: repo.path,
+            url: repo.url,
+            private: repo.private,
+            archived: repo.archived,
+            fork: repo.fork,
+            branch: repo.branch,
+            commit: repo.commit,
+            committed_at: repo.committed_at,
+            title: repo.title,
+            ci: repo.ci,
+            requests: repo.requests,
+            active_at: repo.active_at,
+        }
+    }
+}
+
+/// One answer of a provider: some repositories, and whether there are more.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RepoPage {
+    /// Whose token it is, as the provider knows them.
+    pub login: String,
+    pub repos: Vec<Repo>,
+    /// What to ask the next ones with; nothing when these were the last.
+    pub next: Option<String>,
+}
+
+/// The repositories an account was found to have.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LoadedRepos {
+    /// The account's id.
+    pub account: String,
+    pub repos: Vec<Repo>,
+}
+
+/// One copy of a repository.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RepoCopy {
+    /// The id of the account it is in.
+    pub account: String,
+    /// Against the other copies: "same", "newest", "behind", "differs",
+    /// "empty", or nothing when it is the only one.
+    pub state: String,
+    pub repo: Repo,
+}
+
+/// A repository by its name, with every copy of it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RepoRow {
+    pub name: String,
+    /// The worst that is to say of it: "behind", "missing", "same", or
+    /// "only" when there is one account and so nothing to compare.
+    pub state: String,
+    /// Not all copies are at the same commit.
+    pub behind: bool,
+    /// The ids of the accounts that have no copy.
+    pub missing: Vec<String>,
+    /// The state in words: "GitLab is behind".
+    pub text: String,
+    pub copies: Vec<RepoCopy>,
 }
 
 /// What to send to the server.
@@ -1500,6 +1639,76 @@ impl Replica {
         Ok(lock(&self.0).delete_task_list(&id, now)? as u32)
     }
 
+    /// The accounts with GitHub and GitLab whose repositories are shown, by
+    /// name, without their tokens.
+    pub fn repo_accounts(&self) -> Vec<RepoAccount> {
+        let accounts = lock(&self.0).repo_accounts();
+        accounts
+            .into_iter()
+            .map(|account| RepoAccount {
+                id: account.id,
+                provider: account.provider,
+                host: account.host,
+                name: account.name,
+                unsent: account.unsent,
+                conflict_of: account.conflict_of,
+            })
+            .collect()
+    }
+
+    /// Writes an account, a new one when `id` is missing. Gives back the
+    /// account's id.
+    pub fn save_repo_account(&self, id: Option<String>, typed: TypedRepoAccount, now: i64) -> Result<String> {
+        let typed = repos::Typed { provider: typed.provider, host: typed.host, name: typed.name, token: typed.token };
+        Ok(lock(&self.0).save_repo_account(id.as_deref(), &typed, now)?)
+    }
+
+    /// Removes an account, and its token with it.
+    pub fn delete_repo_account(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).delete_repo_account(&id, now)?)
+    }
+
+    /// The request that lists an account's repositories, to send to the
+    /// provider: the first ones, or those after `after`, which is the
+    /// `next` of the answer before.
+    pub fn repos_request(&self, id: String, after: Option<String>) -> Result<Request> {
+        Ok(lock(&self.0).repos_request(&id, after.as_deref())?.into())
+    }
+
+    /// Reads the provider's answer to [`Replica::repos_request`].
+    pub fn repos_page(&self, id: String, response: Response) -> Result<RepoPage> {
+        let page = lock(&self.0).repos_page(&id, &response.into())?;
+        Ok(RepoPage { login: page.login, repos: page.repos.into_iter().map(Repo::from).collect(), next: page.next })
+    }
+
+    /// Every repository of the accounts that were read, by name, with how
+    /// its copies compare. An account that could not be read is left out,
+    /// and then nothing is said to be missing from it.
+    pub fn repo_overview(&self, loaded: Vec<LoadedRepos>) -> Vec<RepoRow> {
+        let loaded: Vec<repos::Loaded> = loaded
+            .into_iter()
+            .map(|account| repos::Loaded {
+                account: account.account,
+                repos: account.repos.into_iter().map(repos::Repo::from).collect(),
+            })
+            .collect();
+        let rows = lock(&self.0).repo_overview(&loaded);
+        rows.into_iter()
+            .map(|row| RepoRow {
+                name: row.name,
+                state: row.state.into(),
+                behind: row.behind,
+                missing: row.missing,
+                text: row.text,
+                copies: row
+                    .copies
+                    .into_iter()
+                    .map(|copy| RepoCopy { account: copy.account, state: copy.state.into(), repo: copy.repo.into() })
+                    .collect(),
+            })
+            .collect()
+    }
+
     /// A new note; gives back its id. `now` is milliseconds since 1970.
     pub fn create_note(&self, title: String, text: String, tags: Vec<String>, now: i64) -> Result<String> {
         Ok(lock(&self.0).create_note(&title, &text, &tags, now)?)
@@ -1695,6 +1904,44 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repositories_are_compared_through_the_bindings() {
+        let replica = Replica::new(crypto::encode(&[7; 32]), vec![]).unwrap();
+        let account = |provider: &str, token: &str| TypedRepoAccount {
+            provider: provider.into(),
+            host: String::new(),
+            name: String::new(),
+            token: token.into(),
+        };
+        let hub = replica.save_repo_account(None, account("github", "one"), 1).unwrap();
+        let lab = replica.save_repo_account(None, account("gitlab", "two"), 1).unwrap();
+        assert!(replica.save_repo_account(None, account("gitlab", ""), 1).is_err());
+        let names: Vec<String> = replica.repo_accounts().into_iter().map(|account| account.name).collect();
+        assert_eq!(names, ["GitHub", "GitLab"]);
+
+        let request = replica.repos_request(lab.clone(), None).unwrap();
+        assert_eq!((request.url.as_str(), request.token.as_deref()), ("https://gitlab.com/api/graphql", Some("two")));
+        let refused = replica.repos_page(lab.clone(), Response { status: 401, body: String::new() }).unwrap_err();
+        assert!(refused.to_string().contains("did not accept the token"));
+        let body = r#"{"data":{"viewer":{"login":"ada","repositories":{"pageInfo":{"hasNextPage":false},"nodes":[
+            {"name":"engine","nameWithOwner":"ada/engine","defaultBranchRef":{"name":"main","target":{"oid":"abc",
+            "committedDate":"2026-12-07T16:58:32Z"}}}]}}}}"#;
+        let page = replica.repos_page(hub.clone(), Response { status: 200, body: body.into() }).unwrap();
+        assert_eq!((page.login.as_str(), page.repos.len(), page.next), ("ada", 1, None));
+
+        let rows = replica.repo_overview(vec![
+            LoadedRepos { account: hub, repos: page.repos },
+            LoadedRepos { account: lab.clone(), repos: vec![] },
+        ]);
+        assert_eq!(
+            (rows[0].name.as_str(), rows[0].state.as_str(), rows[0].text.as_str()),
+            ("engine", "missing", "Not on GitLab")
+        );
+        assert_eq!(rows[0].missing, std::slice::from_ref(&lab));
+        replica.delete_repo_account(lab, 2).unwrap();
+        assert_eq!(replica.repo_accounts().len(), 1);
+    }
 
     #[test]
     fn notes_survive_a_restart_through_the_bindings() {
