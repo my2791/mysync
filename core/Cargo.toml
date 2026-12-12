@@ -24,6 +24,7 @@ sha2 = "0.10"
 ssh-key = { version = "0.7.0", default-features = false, features = ["alloc", "ecdsa", "ed25519"] }
 thiserror = "2"
 zeroize = "1"
+zxcvbn = { version = "3", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

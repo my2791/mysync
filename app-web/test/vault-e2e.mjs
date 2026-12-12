@@ -268,6 +268,26 @@ try {
   await b.page.locator('.report .found .title', { hasText: 'Shop again' }).first().click()
   await b.page.locator('.login h2', { hasText: 'Shop again' }).waitFor()
   assert.equal(await b.page.locator('.report').count(), 0)
+
+  // The weak passwords: each with its score and why, the weakest first, and
+  // nothing of the password itself.
+  const weak = b.page.locator('.sidebar .reports button', { hasText: 'Weak passwords' })
+  const weakBefore = Number(await weak.locator('.badge').innerText())
+  await b.page.evaluate(() => window.myvault.vault.saveLogin(null, { name: 'Old forum', username: 'ann', password: 'Summer2024!', url: 'https://forum.example', totp: 'JBSWY3DPEHPK3PXP', notes: '' }))
+  await weak.locator('.badge', { hasText: String(weakBefore + 1) }).waitFor()
+  await weak.click()
+  await b.page.locator('.report', { hasText: `${weakBefore + 1} weak passwords.` }).waitFor()
+  const forum = b.page.locator('.report .found', { hasText: 'Old forum' })
+  assert.equal(await forum.locator('> strong').innerText(), 'Fair · score 2 of 4')
+  assert.match(await forum.locator('.hint').innerText(), /^A common password plus a few more characters\./)
+  const scores = (await b.page.locator('.report .found > strong').allInnerTexts()).map((title) => Number(title.match(/score (\d) of 4/)[1]))
+  assert.deepEqual(scores, [...scores].sort(), 'the weakest first')
+  assert.ok(scores.every((score) => score < 3))
+  assert.ok(!(await b.page.locator('.pane').innerText()).includes('Summer'), 'a report shows no password')
+  await shot(b.page, '9-weak')
+  await forum.locator('.title').click()
+  await b.page.locator('.login h2', { hasText: 'Old forum' }).waitFor()
+  await b.page.evaluate(() => { const { vault } = window.myvault; vault.trashLogin(vault.logins().find((login) => login.name === 'Old forum').id) })
   await saved(b.page)
 
   // Bitwarden's own file brings its cards, identities and notes; what a card hides stays hidden until asked for.
