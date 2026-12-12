@@ -28,7 +28,7 @@ async fn send(app: &axum::Router, request: Request) -> Response {
 }
 
 async fn sign_in(app: &axum::Router, username: &str, password: &str) -> client::Result<Session> {
-    let mut steps = SignIn::new(SERVER, username);
+    let mut steps = SignIn::new(SERVER, username, "Test device");
     let params = send(app, steps.params_request()).await;
     let login = send(app, steps.login_request(password, "", &params)?).await;
     steps.session(&login)

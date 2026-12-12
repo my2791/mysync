@@ -54,10 +54,10 @@ const browser = await chromium.launch()
 const first = 'correct horse battery'
 const second = 'staple gun and a ladder'
 let shot = 0
-const picture = async (page, name) => shots && page.screenshot({ path: join(shots, `account-${String(++shot).padStart(2, '0')}-${name}.png`) })
+const picture = async (page, name, fullPage = false) => shots && page.screenshot({ path: join(shots, `account-${String(++shot).padStart(2, '0')}-${name}.png`), fullPage })
 
-async function open(name, url) {
-  const context = await browser.newContext({ viewport: { width: 1000, height: 700 } })
+async function open(name, url, userAgent) {
+  const context = await browser.newContext({ viewport: { width: 1000, height: 700 }, deviceScaleFactor: shots ? 2 : 1, userAgent })
   const page = await context.newPage()
   page.on('pageerror', (error) => { throw new Error(`${name}: ${error.message}`) })
   page.on('console', (m) => m.type() === 'error' && !/Failed to load resource/.test(m.text()) && console.error(`${name} console:`, m.text()))
@@ -163,11 +163,11 @@ try {
   await notes.keyboard.type('not sent yet')
   await notes.locator('.status', { hasText: 'waiting' }).waitFor()
   await vault.getByRole('button', { name: 'Settings' }).click()
-  assert.equal(await vault.getByRole('button', { name: 'Sign out' }).count(), 0, 'signing out is on the account page only')
+  assert.equal(await vault.getByRole('button', { name: 'Sign out', exact: true }).count(), 0, 'signing out is on the account page only')
   await vault.getByRole('button', { name: 'Close' }).click()
   let asked = ''
   account.once('dialog', (dialog) => { asked = dialog.message(); dialog.dismiss() })
-  await account.getByRole('button', { name: 'Sign out' }).click()
+  await account.getByRole('button', { name: 'Sign out', exact: true }).click()
   assert.match(asked, /change.* to your notes/, 'the account page knows of the notes not sent')
   assert.equal(await vault.locator('.sidebar').isVisible(), true)
   assert.equal(await notes.locator('.sidebar').isVisible(), true)
@@ -178,7 +178,7 @@ try {
   await vault.getByLabel('Name', { exact: true }).fill('Half typed')
   asked = ''
   account.once('dialog', (dialog) => { asked = dialog.message(); dialog.dismiss() })
-  await account.getByRole('button', { name: 'Sign out' }).click()
+  await account.getByRole('button', { name: 'Sign out', exact: true }).click()
   assert.match(asked, /1 change to your logins/, 'the account page knows of the login being typed')
   await vault.getByRole('button', { name: 'Save', exact: true }).click()
   await vault.locator('.status', { hasText: 'All changes saved' }).waitFor()
@@ -186,7 +186,7 @@ try {
   await account.getByText(/^[1-9]\d* items?: your notes/).waitFor()
   await picture(account, 'items')
   account.on('dialog', (dialog) => dialog.accept())
-  await account.getByRole('button', { name: 'Sign out' }).click()
+  await account.getByRole('button', { name: 'Sign out', exact: true }).click()
   await vault.getByRole('button', { name: 'Sign in' }).waitFor()
   await notes.getByRole('button', { name: 'Sign in' }).waitFor()
   await account.getByRole('button', { name: 'Sign in' }).waitFor()
@@ -210,9 +210,39 @@ try {
   await fill(elsewhere, first)
   await elsewhere.getByRole('button', { name: 'Sign in' }).click()
   await elsewhere.locator('.sidebar').waitFor()
-  // The page asks first; the answer is yes (see above).
-  await account.getByRole('button', { name: 'Sign them out' }).click()
+  const phone = await open('phone', vaultPage, 'Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Mobile/15E148 Safari/604.1')
+  await fill(phone, first)
+  await phone.getByRole('button', { name: 'Sign in' }).click()
+  await phone.locator('.sidebar').waitFor()
+
+  // The account page lists every sign-in, this browser's first and without
+  // a button: it cannot be ended from the list by mistake.
+  await account.reload()
+  const devices = account.locator('.devices li')
+  await eventually(async () => assert.equal(await devices.count(), 3), 'three sign-ins are listed')
+  assert.match(await devices.first().innerText(), /^Chrome on \w+\s*This browser\s+Signed in today at .+ · in use now$/)
+  assert.equal(await devices.first().getByRole('button').count(), 0)
+  await account.locator('.devices li', { hasText: 'Safari on iPhone' }).getByText(/last used today at/).waitFor()
+  await picture(account, 'signed-in-list', true)
+  // One of them is signed out (the page asks first; the answer is yes, see
+  // above): only that one, and it gets back in with the same password.
+  await account.getByRole('button', { name: 'Sign out Safari on iPhone' }).click()
+  await account.getByText('Safari on iPhone is signed out.').waitFor()
+  await eventually(async () => assert.equal(await devices.count(), 2), 'the sign-in is off the list')
+  await phone.evaluate(() => window.myvault.vault.syncNow())
+  await phone.getByText('Please sign in again.').waitFor()
+  await elsewhere.evaluate(() => window.myvault.vault.syncNow())
+  await elsewhere.locator('.sidebar').waitFor()
+  assert.equal(await elsewhere.getByText('Please sign in again.').count(), 0)
+  await fill(phone, first)
+  await phone.getByRole('button', { name: 'Sign in' }).click()
+  await phone.locator('.sidebar').waitFor()
+  await phone.context().close()
+
+  await account.getByRole('button', { name: 'Sign out all others' }).click()
   await account.getByText('Your other devices and browsers are signed out. This one stays signed in.').waitFor()
+  await eventually(async () => assert.equal(await devices.count(), 1), 'only this browser is left on the list')
+  assert.equal(await account.getByRole('button', { name: 'Sign out all others' }).isVisible(), false)
   await picture(account, 'others-signed-out')
   await elsewhere.evaluate(() => window.myvault.vault.syncNow())
   await elsewhere.getByText('Please sign in again.').waitFor()
@@ -264,7 +294,7 @@ try {
   await account.getByText('Two-step sign-in is on.').waitFor()
   await account.getByText('On: signing in asks for a code').waitFor()
   await picture(account, 'two-step-on')
-  await account.getByRole('button', { name: 'Sign out' }).click()
+  await account.getByRole('button', { name: 'Sign out', exact: true }).click()
   await vault.getByRole('button', { name: 'Sign in' }).waitFor()
   await account.getByLabel('Password', { exact: true }).fill(second)
   await account.getByRole('button', { name: 'Sign in' }).click()

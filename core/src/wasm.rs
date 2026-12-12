@@ -70,6 +70,13 @@ pub fn read_backup(file: &[u8], now: f64) -> JsResult<Backup> {
     crate::import::read_backup(file, now as i64).map(Backup).map_err(|error| fail(error.into()))
 }
 
+/// What to call this browser in the account's list of sign-ins, from its
+/// `navigator.userAgent`: "Firefox on macOS".
+#[wasm_bindgen]
+pub fn browser_name(user_agent: &str) -> String {
+    client::browser_name(user_agent)
+}
+
 /// Fails, with the reason, unless the answer is a good one.
 #[wasm_bindgen]
 pub fn check(response: &str) -> JsResult<()> {
@@ -82,8 +89,8 @@ pub struct SignIn(client::SignIn);
 #[wasm_bindgen]
 impl SignIn {
     #[wasm_bindgen(constructor)]
-    pub fn new(server: &str, username: &str) -> SignIn {
-        SignIn(client::SignIn::new(server, username))
+    pub fn new(server: &str, username: &str, device: &str) -> SignIn {
+        SignIn(client::SignIn::new(server, username, device))
     }
 
     pub fn params_request(&self) -> JsResult<String> {
@@ -177,6 +184,22 @@ impl Session {
 
     pub fn logout_others_request(&self) -> JsResult<String> {
         to_json(&self.0.logout_others_request())
+    }
+
+    /// Asks for the account's sign-ins; `device` is this browser's name.
+    pub fn devices_request(&self, device: &str) -> JsResult<String> {
+        to_json(&self.0.devices_request(device))
+    }
+
+    /// `[{ id, name, signedInAt, lastUsedAt, current }]`, this browser
+    /// first; `null` from a server too old to keep the list.
+    pub fn devices(&self, response: &str) -> JsResult<String> {
+        sent(self.0.devices(&answer(response)?))
+    }
+
+    /// Ends one other sign-in from the list.
+    pub fn end_device_request(&self, id: &str) -> JsResult<String> {
+        to_json(&self.0.end_device_request(id))
     }
 
     pub fn history_request(&self, id: &str) -> JsResult<String> {

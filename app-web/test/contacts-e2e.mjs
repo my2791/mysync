@@ -289,9 +289,9 @@ try {
   // there leaves nothing of the account's data in the browser.
   const leaving = await b.context.newPage()
   await leaving.goto(`${site}/account/`)
-  await leaving.getByRole('button', { name: 'Sign out' }).waitFor()
+  await leaving.getByRole('button', { name: 'Sign out', exact: true }).waitFor()
   assert.ok((await leaving.locator('main.account').innerText()).includes('Contacts'), 'the account page knows the contacts')
-  await leaving.getByRole('button', { name: 'Sign out' }).click()
+  await leaving.getByRole('button', { name: 'Sign out', exact: true }).click()
   await leaving.close()
   await b.page.getByRole('button', { name: 'Sign in' }).waitFor()
   await eventually(async () => assert.deepEqual(await b.page.evaluate(async () => [(await indexedDB.databases()).length, Object.keys(JSON.parse(localStorage.getItem('mysync.session'))).sort()]), [0, ['server', 'username']]), 'nothing of the account is left')

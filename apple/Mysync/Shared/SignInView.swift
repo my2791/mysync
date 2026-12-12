@@ -147,7 +147,7 @@ struct SignInView: View {
                         // Signing in comes after, as on any other device.
                         try check(response: await send(try registerRequest(server: server, username: username, password: password)))
                     }
-                    let steps = SignIn(server: serverUrl(text: server), username: username)
+                    let steps = SignIn(server: serverUrl(text: server), username: username, device: deviceName)
                     let params = await send(steps.paramsRequest())
                     let login = await send(try steps.loginRequest(password: password, code: code, params: params))
                     return try steps.session(login: login)
@@ -166,6 +166,16 @@ struct SignInView: View {
                 message = error.localizedDescription
             }
         }
+    }
+}
+
+/// What the account's list of sign-ins calls this device: "iPhone" or
+/// "iPad". The mysync apps on it share one sign-in, so no app is named.
+var deviceName: String {
+    switch UIDevice.current.userInterfaceIdiom {
+    case .pad: return "iPad"
+    case .mac: return "Mac"
+    default: return "iPhone"
     }
 }
 

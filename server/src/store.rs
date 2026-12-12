@@ -7,8 +7,8 @@
 use crate::totp;
 use mysync_core::crypto::{self, KdfParams};
 use mysync_core::protocol::{
-    Accepted, LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, ServerItem, SyncRequest,
-    SyncResponse,
+    Accepted, LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, ServerItem, SessionEntry,
+    SyncRequest, SyncResponse,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -78,7 +78,14 @@ impl Default for Page {
 }
 
 /// The newest layout of the tables this program knows; see `migrate`.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+/// How stale a session's "last used" may get before it is written again:
+/// a write on every request would cost each sync a second trip to the disk.
+const LAST_USED_STEP: i64 = 5 * 60 * 1000;
+
+/// The most characters of a device's name that are kept.
+const DEVICE_CHARS: usize = 60;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -252,22 +259,89 @@ impl Store {
             conn.execute("UPDATE users SET totp_last_step = ?1 WHERE id = ?2", params![step, user_id])?;
         }
         let token = crypto::generate_key().map_err(|e| StoreError::Internal(e.to_string()))?;
+        let id = crypto::random_bytes::<12>().map_err(|e| StoreError::Internal(e.to_string()))?;
+        let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+        let now = now();
         conn.execute(
-            "INSERT INTO sessions (token_hash, user_id, created_at) VALUES (?1, ?2, ?3)",
-            params![hash(&token).to_vec(), user_id, now()],
+            "INSERT INTO sessions (token_hash, user_id, created_at, id, device, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?3)",
+            params![hash(&token).to_vec(), user_id, now, id, device_name(&request.device)],
         )?;
         Ok(LoginResponse { token: crypto::encode(&token), wrapped_master_key })
     }
 
     /// The account a session token belongs to.
     pub fn authenticate(&self, token: &str) -> Result<i64> {
-        let token = crypto::decode_key(token).map_err(|_| StoreError::Unauthorized)?;
-        self.conn()
-            .query_row("SELECT user_id FROM sessions WHERE token_hash = ?1", params![hash(&token).to_vec()], |r| {
-                r.get(0)
+        let token = hash(&crypto::decode_key(token).map_err(|_| StoreError::Unauthorized)?).to_vec();
+        let conn = self.conn();
+        let (user_id, last_used): (i64, i64) = conn
+            .query_row("SELECT user_id, last_used_at FROM sessions WHERE token_hash = ?1", params![token], |r| {
+                Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?
-            .ok_or(StoreError::Unauthorized)
+            .ok_or(StoreError::Unauthorized)?;
+        let now = now();
+        if now - last_used >= LAST_USED_STEP {
+            conn.execute("UPDATE sessions SET last_used_at = ?1 WHERE token_hash = ?2", params![now, token])?;
+        }
+        Ok(user_id)
+    }
+
+    /// Every sign-in of the account: the one that asks, `token`, first, then
+    /// the others, the most recently used first. A `device` name is taken
+    /// for the one that asks if it has none yet, as those have that signed
+    /// in before the server kept names.
+    pub fn sessions(&self, user_id: i64, token: &str, device: &str) -> Result<Vec<SessionEntry>> {
+        let token = hash(&crypto::decode_key(token).map_err(|_| StoreError::Unauthorized)?).to_vec();
+        let conn = self.conn();
+        let device = device_name(device);
+        if !device.is_empty() {
+            conn.execute(
+                "UPDATE sessions SET device = ?1 WHERE token_hash = ?2 AND user_id = ?3 AND device = ''",
+                params![device, token, user_id],
+            )?;
+        }
+        let mut statement = conn.prepare(
+            "SELECT id, device, created_at, last_used_at, token_hash = ?2 AS current FROM sessions
+             WHERE user_id = ?1 ORDER BY current DESC, last_used_at DESC, created_at DESC",
+        )?;
+        let rows = statement.query_map(params![user_id, token], |r| {
+            Ok(SessionEntry {
+                id: r.get(0)?,
+                device: r.get(1)?,
+                created_at: r.get(2)?,
+                last_used_at: r.get(3)?,
+                current: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Ends one other sign-in of the account, the one the list calls `id`.
+    /// Never the one that asks, `token`: that is what signing out is for,
+    /// and a slip here must not lock the device that is being used.
+    pub fn end_session(&self, user_id: i64, token: &str, id: &str) -> Result<()> {
+        let token = hash(&crypto::decode_key(token).map_err(|_| StoreError::Unauthorized)?).to_vec();
+        let conn = self.conn();
+        let found: Option<bool> = conn
+            .query_row(
+                "SELECT token_hash = ?3 FROM sessions WHERE user_id = ?1 AND id = ?2",
+                params![user_id, id, token],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match found {
+            Some(true) => Err(StoreError::Invalid("this is the sign-in you are using: sign out instead")),
+            // One that is gone already is as ended as it was asked to be.
+            None => Ok(()),
+            Some(false) => {
+                conn.execute(
+                    "DELETE FROM sessions WHERE user_id = ?1 AND id = ?2 AND token_hash != ?3",
+                    params![user_id, id, token],
+                )?;
+                Ok(())
+            }
+        }
     }
 
     /// The account's name, and whether two-step sign-in is on.
@@ -520,6 +594,20 @@ fn migrate(conn: &Connection) -> Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 2 {
+        // Sessions get a name to be listed and ended by, the device's own
+        // word for itself, and the time they were last used. Those that
+        // exist already stay signed in, without a device name.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE sessions ADD COLUMN id TEXT NOT NULL DEFAULT '';
+             ALTER TABLE sessions ADD COLUMN device TEXT NOT NULL DEFAULT '';
+             ALTER TABLE sessions ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0;
+             UPDATE sessions SET id = lower(hex(randomblob(12)));
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -544,6 +632,11 @@ fn end_others(conn: &Connection, user_id: i64, token: &[u8]) -> Result<()> {
         params![user_id, hash(token).to_vec()],
     )?;
     Ok(())
+}
+
+/// A device's name as it is kept: one short line.
+fn device_name(said: &str) -> String {
+    said.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(DEVICE_CHARS).collect()
 }
 
 fn new_epoch() -> Result<Vec<u8>> {

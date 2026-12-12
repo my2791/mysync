@@ -10,3 +10,9 @@
 .account nav.apps { padding: 0; }
 .account .synced { display: flex; flex-direction: column; gap: 0.15rem; }
 .account .synced a { color: var(--accent); }
+.account section.signed-in { flex-direction: column; align-items: stretch; gap: 0.7rem; }
+.account .devices { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.account .devices li { display: flex; align-items: center; gap: 1rem; padding: 0.55rem 0; border-top: 1px solid var(--line); }
+.account .devices li > span { display: flex; flex-direction: column; gap: 0.15rem; flex: 1; min-width: 0; }
+.account .devices em { font-style: normal; font-weight: 500; font-size: 0.75rem; color: var(--accent); border: 1px solid currentColor; border-radius: 999px; padding: 0.05rem 0.5rem; margin-left: 0.5rem; white-space: nowrap; }
+.account section.signed-in > button { align-self: flex-start; }

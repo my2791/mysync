@@ -553,7 +553,7 @@ try {
   // Signing out is on the account page; the notes follow it.
   const leaving = await b.context.newPage()
   await leaving.goto(`${origin}/account/`)
-  await leaving.getByRole('button', { name: 'Sign out' }).click()
+  await leaving.getByRole('button', { name: 'Sign out', exact: true }).click()
   await leaving.close()
   await b.page.getByRole('button', { name: 'Sign in' }).waitFor()
   await b.page.getByLabel('Password', { exact: true }).fill(newPassword)

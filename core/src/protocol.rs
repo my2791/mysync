@@ -18,6 +18,10 @@ pub struct LoginRequest {
     /// The code from the authenticator app, where two-step sign-in is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp: Option<String>,
+    /// What to call the device that signs in, such as "Firefox on macOS" or
+    /// "iPhone"; shown in the account's list of sign-ins.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
 }
 
 /// A new password: new keys derived from it, and the same master key wrapped
@@ -34,6 +38,22 @@ pub struct PasswordRequest {
 pub struct LoginResponse {
     pub token: String,
     pub wrapped_master_key: String,
+}
+
+/// One sign-in of the account, as its list of them shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEntry {
+    /// Names the sign-in when it is to be ended. Not the session's token.
+    pub id: String,
+    /// What the device called itself; empty when it never said.
+    pub device: String,
+    /// Milliseconds since 1970, by the server's clock.
+    pub created_at: i64,
+    /// When it last asked for anything, to within a few minutes; 0 when the
+    /// server has not seen it since it began to keep track.
+    pub last_used_at: i64,
+    /// The one that asked for the list.
+    pub current: bool,
 }
 
 /// One item as the server holds it: an id, a revision number and a blob it
