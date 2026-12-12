@@ -324,6 +324,12 @@ impl Replica {
         Ok(ops)
     }
 
+    /// The account's key, for what an app keeps beside the records and
+    /// wants sealed the same way.
+    pub(crate) fn key(&self) -> &Key {
+        &self.key
+    }
+
     pub fn list(&self) -> Vec<ItemView> {
         self.entries.iter().filter(|(_, e)| !e.deleted).map(|(id, e)| view(id, e)).collect()
     }

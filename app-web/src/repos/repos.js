@@ -1,15 +1,17 @@
 // The accounts with GitHub and GitLab on this device: the same replica and
 // sync as the notes app (notes.js), with what the core knows about
-// repositories on top. The repositories themselves are not kept: they are
-// asked of the providers, straight from this browser. The core writes each
+// repositories on top. The repositories themselves are not synced: they are
+// asked of the providers, straight from this browser, and what they last
+// said is kept here, sealed, so that the app opens with it at once. The core writes each
 // request and reads each answer, and a token never leaves it but in a
 // request to the provider it is for.
 
 import { core, send } from '../api.js'
+import { loadRepoCache, saveRepoCache } from '../storage.js'
 import { Synced } from '../sync.js'
 
-// 50 repositories come at a time; an account with more than this many has
-// the rest left out, and the screen says so.
+// The repositories come 50 or 100 at a time; an account with more than this
+// many pages has the rest left out, and the screen says so.
 const PAGES = 40
 
 export class Repos extends Synced {
@@ -38,8 +40,10 @@ export class Repos extends Synced {
   /**
    * Asks the account's provider for its repositories: `{ login, repos, cut }`,
    * `cut` when there are more than were read. Fails with the reason in words.
+   * They come a page at a time: `some(repos)` is told those read so far
+   * after each page but the last.
    */
-  async load(id) {
+  async load(id, some = () => {}) {
     const repos = []
     let login = ''
     let after = ''
@@ -50,15 +54,37 @@ export class Repos extends Synced {
       login = read.login || login
       if (!read.next) return { login, repos, cut: false }
       after = read.next
+      some(repos.slice())
     }
     return { login, repos, cut: true }
   }
 
   /**
    * Every repository by name, with how its copies compare; `loaded` is
-   * `[{ account, repos }]`, the accounts that could be read.
+   * `[{ account, repos, partial }]`, the accounts that could be read,
+   * `partial` for one that is still being read.
    */
   overview(loaded) {
     return JSON.parse(this.replica.repo_overview(JSON.stringify(loaded)))
+  }
+
+  /**
+   * What the providers said when they were last read in this browser:
+   * `[{ account, login, at, cut, repos }]`, for the accounts that are still
+   * there. Nothing after signing out, or for another mysync account.
+   */
+  cache() {
+    try {
+      return JSON.parse(this.replica.open_repo_cache(loadRepoCache()))
+    } catch {
+      return []
+    }
+  }
+
+  /** Keeps what the providers said, sealed with the account's key. */
+  keep(cached) {
+    try {
+      saveRepoCache(this.replica.seal_repo_cache(JSON.stringify(cached)))
+    } catch {}
   }
 }

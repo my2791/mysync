@@ -62,11 +62,15 @@ async function openRepos(session) {
   let filter = 'all'
   /**
    * What each account's provider said, by the account's id: `{ state:
-   * 'loading' | 'ok' | 'error', repos, login, cut, error, at, run }`. An
-   * account that fails keeps the repositories it showed before.
+   * 'loading' | 'ok' | 'error', repos, partial, login, cut, error, at, run }`.
+   * An account that fails keeps the repositories it showed before; `partial`
+   * says that `repos` are only those read so far, the first time it is read.
+   * It starts with what was read the last time the app was open.
    */
-  const loads = new Map()
+  const loads = new Map(repos.cache().map(({ account, ...read }) => [account, { ...read, state: 'ok', error: '', partial: false, run: 0 }]))
   let run = 0
+  /** Keeps what is read in full for the next time the app is opened. */
+  const keep = () => repos.keep([...loads].filter(([, load]) => load.repos && !load.partial).map(([account, { login, at, cut, repos }]) => ({ account, login: login || '', at: at || 0, cut: !!cut, repos })))
 
   const status = statusButton(repos)
   const search = h('input', { type: 'search', placeholder: 'Search', 'aria-label': 'Search repositories', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', oninput: () => renderRows() })
@@ -108,7 +112,7 @@ async function openRepos(session) {
 
   /** The accounts that have been read at least once, as the core compares them. */
   const rows = () => {
-    const loaded = repos.accounts().filter((account) => loads.get(account.id)?.repos).map((account) => ({ account: account.id, repos: loads.get(account.id).repos }))
+    const loaded = repos.accounts().filter((account) => loads.get(account.id)?.repos).map((account) => ({ account: account.id, repos: loads.get(account.id).repos, partial: !!loads.get(account.id).partial }))
     return repos.overview(loaded)
   }
 
@@ -118,13 +122,22 @@ async function openRepos(session) {
       const mine = ++run
       const before = loads.get(id)
       loads.set(id, { ...before, state: 'loading', run: mine })
-      repos.load(id).then(
-        (read) => ({ ...read, state: 'ok', error: '', at: Date.now() }),
-        (error) => ({ ...before, state: 'error', error: error?.message || String(error) }),
+      // Read for the first time, its repositories show as they come; one
+      // that shows some already keeps them until all the new ones are here.
+      const first = !before?.repos || before.partial
+      const some = (soFar) => {
+        if (!first || loads.get(id)?.run !== mine) return
+        loads.set(id, { ...loads.get(id), repos: soFar, partial: true })
+        render()
+      }
+      repos.load(id, some).then(
+        (read) => ({ ...read, state: 'ok', error: '', partial: false, at: Date.now() }),
+        (error) => ({ ...loads.get(id), state: 'error', error: error?.message || String(error) }),
       ).then((result) => {
         // Asked again meanwhile, or the account is gone: this answer is old.
         if (loads.get(id)?.run !== mine) return
         loads.set(id, { ...result, run: mine })
+        if (result.state === 'ok') keep()
         render()
       })
     }
@@ -134,7 +147,9 @@ async function openRepos(session) {
   /** Follows what a sync or an edit did to the accounts: new ones are read, gone ones forgotten. */
   function follow(changed = []) {
     const accounts = repos.accounts()
-    for (const id of [...loads.keys()]) if (!accounts.some((account) => account.id === id)) loads.delete(id)
+    const gone = [...loads.keys()].filter((id) => !accounts.some((account) => account.id === id))
+    for (const id of gone) loads.delete(id)
+    if (gone.length) keep()
     const fresh = accounts.filter((account) => !loads.has(account.id) || changed.includes(account.id)).map((account) => account.id)
     if (fresh.length) refresh(fresh)
     else render()
@@ -151,7 +166,7 @@ async function openRepos(session) {
     accountList.replaceChildren(...accounts.map((account) => {
       const load = loads.get(account.id)
       const said = load?.state === 'error' ? h('span.meta.problem', {}, load.error)
-        : load?.state === 'loading' && !load.repos ? h('span.meta', {}, 'Reading…')
+        : load?.state === 'loading' && (!load.repos || load.partial) ? h('span.meta', {}, load.repos ? `Reading… ${load.repos.length} so far` : 'Reading…')
         : load?.repos ? h('span.meta', {}, `${howMany(load.repos.length, 'repository', 'repositories')}${load.cut ? ' and more' : ''}${load.login ? ` · ${load.login}` : ''}`)
         : h('span.meta', {}, ' ')
       return h('li', {},
@@ -203,7 +218,7 @@ async function openRepos(session) {
     const reading = accounts.some((account) => loads.get(account.id)?.state === 'loading')
     refreshButton.disabled = reading || !accounts.length
     refreshButton.textContent = reading ? 'Reading…' : 'Refresh'
-    const times = accounts.map((account) => loads.get(account.id)?.at).filter(Boolean)
+    const times = accounts.map((account) => !loads.get(account.id)?.partial && loads.get(account.id)?.at).filter(Boolean)
     updated.replaceChildren(...(times.length ? ['Read ', when(Math.min(...times))] : []))
 
     const failed = accounts.filter((account) => loads.get(account.id)?.state === 'error')
@@ -328,7 +343,7 @@ async function openRepos(session) {
     dialog.append(
       h('header.bar', {}, h('strong', {}, 'Settings'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')),
       h('div.body', {},
-        h('div.option', {}, h('span', {}, h('strong', {}, 'Accounts'), h('span.hint', {}, 'Your accounts with GitHub and GitLab are in the list on the left; choose one to change its name or its token, or to remove it. The repositories are read from your own device and are not kept anywhere.'))),
+        h('div.option', {}, h('span', {}, h('strong', {}, 'Accounts'), h('span.hint', {}, 'Your accounts with GitHub and GitLab are in the list on the left; choose one to change its name or its token, or to remove it. The repositories are read from your own device, straight from GitHub and GitLab; what they last said is kept in this browser, encrypted, so that the list is there at once the next time.'))),
         h('hr'),
         accountSetting(),
         h('hr'),
@@ -373,14 +388,17 @@ async function openRepos(session) {
     await shut()
     leaveSignedOut('myrepos', session)
   })
-  // Back at the front after a while: what the providers said is old.
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible' || repos.stopped) return
+  // What the providers said a while ago is asked again: on opening, and
+  // when the app is back at the front.
+  const refreshOld = () => {
     const old = repos.accounts().filter((account) => {
       const load = loads.get(account.id)
       return load && load.state !== 'loading' && Date.now() - (load.at || 0) > STALE
     })
     if (old.length) refresh(old.map((account) => account.id))
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && !repos.stopped) refreshOld()
   })
 
   claimTab(session, async () => {
@@ -390,6 +408,7 @@ async function openRepos(session) {
 
   show(shell)
   follow()
+  refreshOld()
   repos.start()
   // For tests and for debugging in the console.
   window.myrepos = { repos, refresh }

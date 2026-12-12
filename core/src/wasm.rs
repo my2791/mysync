@@ -621,10 +621,24 @@ impl Replica {
     }
 
     /// Every repository by name, with how its copies compare; `loaded_json`
-    /// is `[{ account, repos }]`, the accounts that were read.
+    /// is `[{ account, repos, partial }]`, the accounts that were read,
+    /// `partial` for one that is still being read.
     pub fn repo_overview(&self, loaded_json: &str) -> JsResult<String> {
         let loaded: Vec<repos::Loaded> = serde_json::from_str(loaded_json)?;
         to_json(&self.0.repo_overview(&loaded))
+    }
+
+    /// Seals what the providers last said, for the app to keep in the
+    /// browser; `cached_json` is `[{ account, login, at, cut, repos }]`.
+    pub fn seal_repo_cache(&self, cached_json: &str) -> JsResult<String> {
+        let cached: Vec<repos::Cached> = serde_json::from_str(cached_json)?;
+        Ok(self.0.seal_repo_cache(&cached)?)
+    }
+
+    /// What `seal_repo_cache` sealed, for the accounts that are still
+    /// there; an empty list when it cannot be read.
+    pub fn open_repo_cache(&self, sealed: &str) -> JsResult<String> {
+        to_json(&self.0.open_repo_cache(sealed))
     }
 
     /// Every login as a CSV file; nothing in it is encrypted.

@@ -23,8 +23,12 @@ use std::collections::BTreeMap;
 const ACCOUNT: &str = "repo-account";
 const GITHUB: &str = "github";
 const GITLAB: &str = "gitlab";
-/// How many repositories are asked for at once.
-const PAGE: u32 = 50;
+/// How many repositories are asked for at once. GitHub works out the
+/// checks of each as it answers, and is slow with more; GitLab is not.
+const GITHUB_PAGE: u32 = 50;
+const GITLAB_PAGE: u32 = 100;
+/// What the cache of the repositories is sealed for.
+const CACHE: &[u8] = b"mysync repos cache";
 
 /// Whether an item of this kind is the repositories app's.
 pub(crate) fn is_theirs(kind: &str) -> bool {
@@ -103,6 +107,25 @@ pub struct RepoPage {
 pub struct Loaded {
     /// The account's id.
     pub account: String,
+    pub repos: Vec<Repo>,
+    /// Not all of them yet: the account is still being read. Nothing is
+    /// said to be missing from it.
+    pub partial: bool,
+}
+
+/// What an account's provider last said, kept on the device between runs
+/// so that the app opens with it at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cached {
+    /// The account's id.
+    pub account: String,
+    /// Whose token it is, as the provider knows them.
+    pub login: String,
+    /// When it was read, in milliseconds since 1970.
+    pub at: i64,
+    /// There are more repositories than were read.
+    pub cut: bool,
     pub repos: Vec<Repo>,
 }
 
@@ -388,6 +411,7 @@ fn overview(loaded: &[Loaded], names: &BTreeMap<String, String>) -> Vec<Row> {
         .map(|mut copies| {
             let missing: Vec<String> = loaded
                 .iter()
+                .filter(|account| !account.partial)
                 .map(|account| &account.account)
                 .filter(|id| !copies.iter().any(|copy| &copy.account == *id))
                 .cloned()
@@ -430,7 +454,7 @@ fn overview(loaded: &[Loaded], names: &BTreeMap<String, String>) -> Vec<Row> {
                 let not = if parts.is_empty() { "Not on" } else { "not on" };
                 parts.push(format!("{not} {}", listed(&absent)));
             }
-            if parts.is_empty() && loaded.len() > 1 {
+            if parts.is_empty() && copies.len() > 1 {
                 parts.push(if loaded.len() == 2 { "Same on both" } else { "Same everywhere" }.into());
             }
             Row {
@@ -438,7 +462,7 @@ fn overview(loaded: &[Loaded], names: &BTreeMap<String, String>) -> Vec<Row> {
                 state: match () {
                     () if !alike => "behind",
                     () if !missing.is_empty() => "missing",
-                    () if loaded.len() > 1 => "same",
+                    () if copies.len() > 1 => "same",
                     () => "only",
                 },
                 behind: !alike,
@@ -520,7 +544,8 @@ impl Replica {
         let item = self.repo_account_item(id)?;
         let account = RepoAccount::of(&item);
         let query = if account.provider == GITLAB { GITLAB_QUERY } else { GITHUB_QUERY };
-        let body = json!({ "query": query, "variables": { "first": PAGE, "after": after } });
+        let first = if account.provider == GITLAB { GITLAB_PAGE } else { GITHUB_PAGE };
+        let body = json!({ "query": query, "variables": { "first": first, "after": after } });
         Ok(Request {
             method: "POST",
             url: account.endpoint(),
@@ -532,6 +557,26 @@ impl Replica {
     /// Reads the provider's answer to [`Replica::repos_request`].
     pub fn repos_page(&self, id: &str, response: &Response) -> client::Result<RepoPage> {
         read_page(&RepoAccount::of(&self.repo_account_item(id)?), response)
+    }
+
+    /// Seals what the providers last said, for the app to keep on the
+    /// device: the names of private repositories are in it, so it is
+    /// encrypted with the account's key like everything else.
+    pub fn seal_repo_cache(&self, cached: &[Cached]) -> Result<String> {
+        let plain = serde_json::to_vec(cached).map_err(|error| Error::Invalid(error.to_string()))?;
+        crate::crypto::seal_text(self.key(), CACHE, &plain)
+    }
+
+    /// What [`Replica::seal_repo_cache`] sealed, without what belongs to
+    /// an account that is gone. Nothing when it cannot be read, as after
+    /// signing in to another account: it is only a cache.
+    pub fn open_repo_cache(&self, sealed: &str) -> Vec<Cached> {
+        let cached: Vec<Cached> = crate::crypto::open_text(self.key(), CACHE, sealed)
+            .ok()
+            .and_then(|plain| serde_json::from_slice(&plain).ok())
+            .unwrap_or_default();
+        let accounts = self.repo_accounts();
+        cached.into_iter().filter(|cached| accounts.iter().any(|account| account.id == cached.account)).collect()
     }
 
     /// Every repository of the accounts that were read, by name, with how
@@ -730,6 +775,7 @@ mod tests {
                     repo("solo", "x", 1),
                     repo("fresh", "x", 1),
                 ],
+                partial: false,
             },
             Loaded {
                 account: lab.clone(),
@@ -739,6 +785,7 @@ mod tests {
                     repo("fresh", "", 0),
                     repo("only-lab", "y", 1),
                 ],
+                partial: false,
             },
         ];
         let rows = replica.repo_overview(&loaded);
@@ -761,8 +808,8 @@ mod tests {
 
         // Two different commits of the same moment cannot be told apart.
         let tied = [
-            Loaded { account: hub.clone(), repos: vec![repo("engine", "a", 10)] },
-            Loaded { account: lab.clone(), repos: vec![repo("engine", "b", 10)] },
+            Loaded { account: hub.clone(), repos: vec![repo("engine", "a", 10)], partial: false },
+            Loaded { account: lab.clone(), repos: vec![repo("engine", "b", 10)], partial: false },
         ];
         let rows = replica.repo_overview(&tied);
         assert_eq!(
@@ -776,13 +823,60 @@ mod tests {
 
         // A third account: behind in one, absent from another.
         let third = replica.save_repo_account(None, &typed("gitlab", "git.example.org", "Home", "t"), 1).unwrap();
-        let three =
-            [loaded[0].clone(), loaded[1].clone(), Loaded { account: third, repos: vec![repo("notes", "same", 5)] }];
+        let three = [
+            loaded[0].clone(),
+            loaded[1].clone(),
+            Loaded { account: third, repos: vec![repo("notes", "same", 5)], partial: false },
+        ];
         let rows = replica.repo_overview(&three);
         let row = |name: &str| rows.iter().find(|row| row.name == name).unwrap();
         assert_eq!(row("engine").text, "GitLab is behind; not on Home");
         assert_eq!(row("Notes").text, "Same everywhere");
         assert_eq!(row("solo").text, "Not on GitLab and Home");
+    }
+
+    #[test]
+    fn an_account_still_being_read_is_not_missing_anything() {
+        let mut replica = replica();
+        let hub = replica.save_repo_account(None, &typed("github", "", "", "t"), 1).unwrap();
+        let lab = replica.save_repo_account(None, &typed("gitlab", "", "", "t"), 1).unwrap();
+        let loaded = [
+            Loaded { account: hub, repos: vec![repo("engine", "a", 1), repo("notes", "b", 1)], partial: false },
+            Loaded { account: lab.clone(), repos: vec![repo("engine", "a", 1)], partial: true },
+        ];
+        let rows = replica.repo_overview(&loaded);
+        assert_eq!((rows[0].state, rows[0].text.as_str()), ("same", "Same on both"));
+        assert_eq!((rows[1].state, rows[1].text.as_str(), rows[1].missing.len()), ("only", "", 0));
+        // Once all of it is read, what is not there is missing.
+        let done = [loaded[0].clone(), Loaded { partial: false, ..loaded[1].clone() }];
+        let rows = replica.repo_overview(&done);
+        assert_eq!(
+            (rows[1].state, rows[1].text.as_str(), rows[1].missing.clone()),
+            ("missing", "Not on GitLab", vec![lab])
+        );
+    }
+
+    #[test]
+    fn the_cache_is_sealed_and_only_this_account_opens_it() {
+        let mut replica = replica();
+        let hub = replica.save_repo_account(None, &typed("github", "", "", "t"), 1).unwrap();
+        let gone = replica.save_repo_account(None, &typed("gitlab", "", "", "t"), 1).unwrap();
+        let cached = |account: &str| Cached {
+            account: account.into(),
+            login: "ada".into(),
+            at: 5,
+            cut: false,
+            repos: vec![repo("secret-engine", "a", 1)],
+        };
+        let sealed = replica.seal_repo_cache(&[cached(&hub), cached(&gone)]).unwrap();
+        assert!(!sealed.contains("secret-engine"));
+        assert_eq!(replica.open_repo_cache(&sealed).len(), 2);
+        // What an account that is gone had is not brought back.
+        replica.delete_repo_account(&gone, 2).unwrap();
+        assert_eq!(replica.open_repo_cache(&sealed), [cached(&hub)]);
+        // Another key, or anything else, opens nothing.
+        assert!(super::tests::replica().open_repo_cache(&sealed).is_empty());
+        assert!(replica.open_repo_cache("not a cache").is_empty());
     }
 
     #[test]

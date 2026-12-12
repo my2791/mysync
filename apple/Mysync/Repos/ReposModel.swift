@@ -58,6 +58,8 @@ struct RepoLoad: Equatable {
     /// Its repositories; nil until it has answered once. An account that
     /// fails keeps the ones it showed before.
     var repos: [Repo]?
+    /// `repos` are only those read so far: it is being read for the first time.
+    var partial = false
     /// Whose token it is, as the provider knows them.
     var login = ""
     /// There are more repositories than were read.
@@ -71,9 +73,10 @@ struct RepoLoad: Equatable {
 
 /// The accounts with GitHub and GitLab on this device, on top of the replica
 /// and the sync the apps share (SyncedModel), and what their providers say
-/// of the repositories. The repositories are not kept: they are asked of
+/// of the repositories. The repositories are not synced: they are asked of
 /// the providers, straight from this device, with the requests the core
-/// writes. The web app's counterpart is app-web/src/repos.
+/// writes, and what they last said is kept here, sealed, so that the app
+/// opens with it at once. The web app's counterpart is app-web/src/repos.
 @MainActor
 final class ReposModel: SyncedModel {
     override var app: SyncedApp { .repos }
@@ -89,6 +92,8 @@ final class ReposModel: SyncedModel {
     /// its copies compare.
     @Published private(set) var rows: [RepoRow] = []
     private var runs = 0
+    /// What was kept from the last run has been taken in.
+    private var opened = false
 
     func account(_ id: String) -> RepoAccount? {
         accounts.first { $0.id == id }
@@ -98,7 +103,7 @@ final class ReposModel: SyncedModel {
     var reading: Bool { loads.values.contains { $0.reading } }
 
     /// When the oldest of what is shown was read.
-    var readAt: Date? { accounts.compactMap { loads[$0.id]?.at }.min() }
+    var readAt: Date? { accounts.compactMap { loads[$0.id]?.partial == true ? nil : loads[$0.id]?.at }.min() }
 
     func count(_ filter: RepoFilter) -> Int {
         rows.filter(filter.takes).count
@@ -120,35 +125,71 @@ final class ReposModel: SyncedModel {
         change { try replica.deleteRepoAccount(id: id, now: now()) }
     }
 
-    /// Asks the providers again: every account, or only `ids`.
+    /// Asks the providers again: every account, or only `ids`. An account
+    /// read for the first time shows its repositories as they come; one
+    /// that shows some already keeps them until all the new ones are here.
     func read(_ ids: [String]? = nil) {
         for id in ids ?? accounts.map(\.id) {
             runs += 1
             let run = runs
             var load = loads[id] ?? RepoLoad()
+            let first = load.repos == nil || load.partial
             load.reading = true
             load.run = run
             loads[id] = load
             let replica = replica
             Task { [weak self] in
-                let result = await ReposModel.fetch(replica, id)
-                // Asked again meanwhile, or the account is gone: this answer is old.
-                guard let self, var load = self.loads[id], load.run == run else { return }
-                load.reading = false
-                switch result {
-                case let .success(read):
-                    load.repos = read.repos
-                    load.login = read.login
-                    load.cut = read.cut
-                    load.problem = ""
-                    load.at = Date()
-                case let .failure(error):
-                    load.problem = words(error)
+                var read = Read()
+                var after: String?
+                do {
+                    for _ in 0..<repoPages {
+                        let page = try await ReposModel.page(replica, id, after)
+                        read.repos += page.repos
+                        if !page.login.isEmpty { read.login = page.login }
+                        guard let next = page.next else {
+                            self?.finish(id, run, .success(read))
+                            return
+                        }
+                        after = next
+                        if first { self?.some(id, run, read.repos) }
+                    }
+                    read.cut = true
+                    self?.finish(id, run, .success(read))
+                } catch {
+                    self?.finish(id, run, .failure(error))
                 }
-                self.loads[id] = load
-                self.compare()
             }
         }
+    }
+
+    /// Some of an account's repositories have come, and more are on their way.
+    private func some(_ id: String, _ run: Int, _ repos: [Repo]) {
+        guard var load = loads[id], load.run == run else { return }
+        load.repos = repos
+        load.partial = true
+        loads[id] = load
+        compare()
+    }
+
+    /// An account's provider has answered in full, or failed.
+    private func finish(_ id: String, _ run: Int, _ result: Result<Read, Error>) {
+        // Asked again meanwhile, or the account is gone: this answer is old.
+        guard var load = loads[id], load.run == run else { return }
+        load.reading = false
+        switch result {
+        case let .success(read):
+            load.repos = read.repos
+            load.partial = false
+            load.login = read.login
+            load.cut = read.cut
+            load.problem = ""
+            load.at = Date()
+        case let .failure(error):
+            load.problem = words(error)
+        }
+        loads[id] = load
+        if load.problem.isEmpty { keep() }
+        compare()
     }
 
     /// Asks again what was read more than a while ago.
@@ -160,32 +201,52 @@ final class ReposModel: SyncedModel {
         if !old.isEmpty { read(old) }
     }
 
-    /// All of an account's repositories, a page at a time.
-    private nonisolated static func fetch(_ replica: Replica, _ id: String) async -> Result<Read, Error> {
-        var read = Read()
-        var after: String?
-        do {
-            for _ in 0..<repoPages {
-                let request = try replica.reposRequest(id: id, after: after)
-                let answer = await send(request)
-                let page = try replica.reposPage(id: id, response: answer)
-                read.repos += page.repos
-                if !page.login.isEmpty { read.login = page.login }
-                guard let next = page.next else { return .success(read) }
-                after = next
-            }
-            read.cut = true
-            return .success(read)
-        } catch {
-            return .failure(error)
+    /// One page of an account's repositories.
+    private nonisolated static func page(_ replica: Replica, _ id: String, _ after: String?) async throws -> RepoPage {
+        let request = try replica.reposRequest(id: id, after: after)
+        let answer = await send(request)
+        return try replica.reposPage(id: id, response: answer)
+    }
+
+    /// Where what the providers last said is kept between runs, sealed by
+    /// the core with the account's key: it names private repositories.
+    private static let cacheKey = "repos.cache"
+
+    /// Keeps what was read in full for the next time the app is opened.
+    private func keep() {
+        let cached = loads.compactMap { id, load -> CachedRepos? in
+            guard let repos = load.repos, !load.partial else { return nil }
+            let at = Int64((load.at ?? .distantPast).timeIntervalSince1970 * 1000)
+            return CachedRepos(account: id, login: load.login, at: max(at, 0), cut: load.cut, repos: repos)
         }
+        if let sealed = try? replica.sealRepoCache(cached: cached) {
+            UserDefaults.standard.set(sealed, forKey: Self.cacheKey)
+        }
+    }
+
+    /// Takes in what was read the last time the app was open, so that the
+    /// list is there at once. Nothing after signing in to another account.
+    private func openKept() {
+        guard let sealed = UserDefaults.standard.string(forKey: Self.cacheKey) else { return }
+        for cached in replica.openRepoCache(sealed: sealed) where loads[cached.account] == nil {
+            loads[cached.account] = RepoLoad(
+                repos: cached.repos, login: cached.login, cut: cached.cut,
+                at: Date(timeIntervalSince1970: Double(cached.at) / 1000)
+            )
+        }
+    }
+
+    /// Signing out takes what was kept of the repositories with it.
+    override func signOut() {
+        UserDefaults.standard.removeObject(forKey: Self.cacheKey)
+        super.signOut()
     }
 
     /// Puts the copies side by side: only the accounts that have answered,
     /// so that nothing is said to be missing from one that could not be read.
     private func compare() {
         let loaded = accounts.compactMap { account in
-            loads[account.id]?.repos.map { LoadedRepos(account: account.id, repos: $0) }
+            loads[account.id].flatMap { load in load.repos.map { LoadedRepos(account: account.id, repos: $0, partial: load.partial) } }
         }
         rows = replica.repoOverview(loaded: loaded)
     }
@@ -195,9 +256,18 @@ final class ReposModel: SyncedModel {
     override func refresh() {
         super.refresh()
         accounts = replica.repoAccounts()
-        for id in loads.keys where account(id) == nil { loads[id] = nil }
+        let opening = !opened
+        if opening {
+            opened = true
+            openKept()
+        }
+        let gone = loads.keys.filter { account($0) == nil }
+        for id in gone { loads[id] = nil }
+        if !gone.isEmpty { keep() }
         let fresh = accounts.map(\.id).filter { loads[$0] == nil }
         if !fresh.isEmpty { read(fresh) }
+        // What was kept from a while ago is asked again.
+        if opening { readIfOld() }
         compare()
     }
 

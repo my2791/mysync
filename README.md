@@ -159,7 +159,10 @@ how the checks went, and whether a copy is up to date, behind or missing.
 It only informs: nothing is ever changed at a provider. An account is an
 encrypted item like any other, so the tokens sync between your devices
 sealed, and the mysync server never sees one; the repositories are asked of
-GitHub and GitLab straight from the browser and are not stored. A copy is
+GitHub and GitLab straight from the browser. What they last said is kept on
+the device, sealed with the account's key, so that the app opens with the
+list at once and asks again only after ten minutes; an account read for the
+first time shows its repositories as they come. A copy is
 "behind" when its latest commit is older than another copy's. The iOS app
 **Myrepos** is the same on a phone.
 

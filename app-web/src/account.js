@@ -2,7 +2,7 @@
 
 import { SignIn, check, register_request, registration_open, registration_request } from './core/mysync_core.js'
 import { core, send } from './api.js'
-import { deleteRecords, forgetSynced, loadSession, saveSession, setUnsent, unsentIn } from './storage.js'
+import { deleteRecords, forgetRepoCache, forgetSynced, loadSession, saveSession, setUnsent, unsentIn } from './storage.js'
 
 // Stretching the password takes a second or two and blocks the page while it
 // runs; this lets a "working" message appear first.
@@ -101,6 +101,7 @@ export function maySignOut() {
 export async function signOut(session, link) {
   endSession(link)
   saveSession({ server: session.server, username: session.username })
+  forgetRepoCache()
   const removals = Object.keys(APPS).map((app) => {
     setUnsent(app, 0)
     forgetSynced(app)
