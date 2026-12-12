@@ -1,6 +1,7 @@
 # Publishes the web apps as one site, the GitHub Pages site of this
 # repository: the notes at notes/, the password vault at vault/, the tasks at
-# tasks/, the contacts at contacts/ and the account page at account/.
+# tasks/, the contacts at contacts/, the repositories at repos/ and the
+# account page at account/.
 #
 # One-time setup: Settings > Pages > Source: "GitHub Actions", and there the
 # site's own address, if it has one, with its DNS record. On the server, set

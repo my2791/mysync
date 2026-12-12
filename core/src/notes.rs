@@ -421,7 +421,10 @@ impl Replica {
         let login = |id: &String| {
             self.get(id).is_some_and(|item| {
                 let kind = item.content.kind.as_str();
-                kind == "login" || crate::tasks::is_theirs(kind) || crate::contacts::is_theirs(kind)
+                kind == "login"
+                    || crate::tasks::is_theirs(kind)
+                    || crate::contacts::is_theirs(kind)
+                    || crate::repos::is_theirs(kind)
             })
         };
         let refused = outcome.refused.iter().filter(|id| !login(id)).count();

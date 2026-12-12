@@ -6,6 +6,7 @@ use crate::client;
 use crate::contacts;
 use crate::crypto;
 use crate::notes::{self, Query};
+use crate::repos;
 use crate::tables;
 use crate::tasks;
 use crate::vault;
@@ -589,6 +590,41 @@ impl Replica {
     /// Every contact as a vCard file; nothing in it is encrypted.
     pub fn export_contacts_vcf(&self) -> String {
         self.0.export_contacts_vcf()
+    }
+
+    /// The accounts whose repositories are shown, without their tokens.
+    pub fn repo_accounts(&self) -> JsResult<String> {
+        to_json(&self.0.repo_accounts())
+    }
+
+    /// Writes an account with GitHub or GitLab, a new one when `id` is
+    /// empty; `typed_json` is `{ provider, host, name, token }`. Says which
+    /// account it is.
+    pub fn save_repo_account(&mut self, id: &str, typed_json: &str, now: f64) -> JsResult<String> {
+        let typed: repos::Typed = serde_json::from_str(typed_json)?;
+        self.0.save_repo_account((!id.is_empty()).then_some(id), &typed, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    pub fn delete_repo_account(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.delete_repo_account(id, now as i64)?)
+    }
+
+    /// The request that lists an account's repositories, to send to the
+    /// provider; `after` is the `next` of the answer before, empty at first.
+    pub fn repos_request(&self, id: &str, after: &str) -> JsResult<String> {
+        to_json(&self.0.repos_request(id, (!after.is_empty()).then_some(after))?)
+    }
+
+    /// Reads the provider's answer: `{ login, repos, next }`.
+    pub fn repos_page(&self, id: &str, response: &str) -> JsResult<String> {
+        sent(self.0.repos_page(id, &answer(response)?))
+    }
+
+    /// Every repository by name, with how its copies compare; `loaded_json`
+    /// is `[{ account, repos }]`, the accounts that were read.
+    pub fn repo_overview(&self, loaded_json: &str) -> JsResult<String> {
+        let loaded: Vec<repos::Loaded> = serde_json::from_str(loaded_json)?;
+        to_json(&self.0.repo_overview(&loaded))
     }
 
     /// Every login as a CSV file; nothing in it is encrypted.
