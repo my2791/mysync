@@ -53,6 +53,7 @@ jobs:
       - name: End-to-end test in a browser
         run: |
           cargo build --release -p mysync-server
+          sh scripts/ci-apt-prep.sh
           (cd app-web && npx playwright install --with-deps chromium)
           MYSYNC_BIN=target/release/mysync node app-web/test/e2e.mjs
           MYSYNC_BIN=target/release/mysync node app-web/test/vault-e2e.mjs
