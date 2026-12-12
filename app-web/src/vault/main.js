@@ -293,7 +293,7 @@ async function openVault(session) {
       label: detail.label,
       input: detail.long
         ? h('textarea', { name: detail.key, rows: '7', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', 'data-1p-ignore': true, 'data-lpignore': 'true', class: detail.secret ? 'secret-input' : '' }, detail.value)
-        : h('input', { type: 'text', name: detail.key, autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', 'data-1p-ignore': true, 'data-lpignore': 'true', class: detail.secret ? 'secret-input' : '', value: detail.value, ...(detail.key === 'port' ? { inputmode: 'numeric', placeholder: '22' } : {}) }),
+        : h('input', { type: 'text', name: detail.key, autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', 'data-1p-ignore': true, 'data-lpignore': 'true', class: detail.secret ? 'secret-input' : '', value: detail.value, ...(detail.key === 'port' ? { inputmode: 'numeric', placeholder: '22' } : {}), ...(/^passport(Issued|Expires)$/.test(detail.key) ? { placeholder: 'Such as 2031-04-30' } : {}) }),
     }))
     const line = (key) => details.find((detail) => detail.key === key)?.input
     // An SSH key is made here or taken from a file; the public key of one

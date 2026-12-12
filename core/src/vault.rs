@@ -49,25 +49,58 @@ const CARD_LINES: &[(&str, &str, bool)] = &[
 
 /// What an identity holds.
 const IDENTITY_LINES: &[(&str, &str, bool)] = &[
-    ("title", "Title", false),
-    ("firstName", "First name", false),
-    ("middleName", "Middle name", false),
-    ("lastName", "Last name", false),
-    ("identityUsername", "Username", false),
-    ("company", "Company", false),
-    ("email", "Email", false),
-    ("phone", "Phone", false),
-    ("address1", "Address", false),
-    ("address2", "Address, line 2", false),
-    ("address3", "Address, line 3", false),
-    ("city", "City", false),
-    ("state", "State or province", false),
-    ("postalCode", "Postal code", false),
-    ("country", "Country", false),
+    (FULL_NAME, "Full name", false),
     ("ssn", "Social security number", true),
     ("passportNumber", "Passport number", true),
-    ("licenseNumber", "Licence number", true),
+    ("passportIssued", "Passport issue date", false),
+    ("passportExpires", "Passport expiry date", false),
+    ("taxRegistryNumber", "Tax registry number", true),
+    ("taxId", "Tax ID", true),
 ];
+const FULL_NAME: &str = "fullName";
+
+/// The name of an identity was once kept in parts; one that still is reads as one name.
+const IDENTITY_NAME_PARTS: &[&str] = &["firstName", "middleName", "lastName"];
+
+/// What an identity once held and no longer asks for. What is still written
+/// in one of these is read as part of the notes, and is kept there the next
+/// time the identity is saved, so nothing that was filled in is lost.
+const IDENTITY_PAST_LINES: &[(&str, &str)] = &[
+    ("title", "Title"),
+    ("identityUsername", "Username"),
+    ("company", "Company"),
+    ("email", "Email"),
+    ("phone", "Phone"),
+    ("address1", "Address"),
+    ("address2", "Address, line 2"),
+    ("address3", "Address, line 3"),
+    ("city", "City"),
+    ("state", "State or province"),
+    ("postalCode", "Postal code"),
+    ("country", "Country"),
+    ("licenseNumber", "Licence number"),
+];
+
+/// The parts of a name as one name.
+fn full_name_of(value: impl Fn(&str) -> String) -> String {
+    let parts: Vec<String> = IDENTITY_NAME_PARTS.iter().map(|key| value(key).trim().to_string()).collect();
+    parts.iter().filter(|part| !part.is_empty()).map(String::as_str).collect::<Vec<_>>().join(" ")
+}
+
+/// The notes of an identity with what it no longer has a line for written under them.
+fn with_past_lines(notes: &str, value: impl Fn(&str) -> String) -> String {
+    let mut all = notes.trim_end().to_string();
+    for (key, label) in IDENTITY_PAST_LINES {
+        let value = value(key);
+        if !value.trim().is_empty() {
+            if !all.is_empty() {
+                all.push('\n');
+            }
+            all.push_str(&format!("{label}: {}", value.trim()));
+        }
+    }
+    all
+}
 
 /// What an SSH key holds: the server it is for, and the pair.
 const SSH_LINES: &[(&str, &str, bool)] = &[
@@ -104,7 +137,7 @@ fn lines_of(kind: &str) -> &'static [(&'static str, &'static str, bool)] {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Detail {
-    /// Which line it is: `number`, `firstName`.
+    /// Which line it is: `number`, `fullName`.
     pub key: String,
     /// What to call it.
     pub label: String,
@@ -226,11 +259,19 @@ impl Login {
         for detail in &mut details {
             detail.value = string(&detail.key);
         }
+        // An identity from before it had one name and fewer lines: its name
+        // is put together, and what has no line any more reads as notes.
+        let mut notes = string("notes");
+        if kind == IDENTITY {
+            if let Some(name) = details.iter_mut().find(|d| d.key == FULL_NAME && d.value.trim().is_empty()) {
+                name.value = full_name_of(string);
+            }
+            notes = with_past_lines(&notes, string);
+        }
         let detail = |key: &str| details.iter().find(|d| d.key == key).map_or("", |d| d.value.as_str());
         let joined = |parts: &[&str], with: &str| {
             parts.iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(with)
         };
-        let full_name = joined(&[detail("firstName"), detail("middleName"), detail("lastName")], " ");
         // Enough of a card's number to tell it from another, and no more.
         let digits: Vec<char> = detail("number").chars().filter(char::is_ascii_digit).collect();
         let ending = if digits.len() > 4 {
@@ -240,10 +281,7 @@ impl Login {
         };
         let (named, subtitle) = match kind {
             CARD => ([detail("brand"), detail("cardholder")], joined(&[detail("brand"), &ending], " ")),
-            IDENTITY => (
-                [full_name.as_str(), detail("email")],
-                if full_name.is_empty() { detail("email").into() } else { full_name.clone() },
-            ),
+            IDENTITY => ([detail(FULL_NAME), ""], detail(FULL_NAME).trim().into()),
             NOTE => (["", ""], String::new()),
             // Told from a login of the same site at a glance.
             PASSKEY => ([host.as_str(), account.as_str()], joined(&["Passkey", &account], " · ")),
@@ -278,7 +316,7 @@ impl Login {
             password: string("password"),
             url,
             totp: string("totp"),
-            notes: string("notes"),
+            notes,
             created_at: content.created_at,
             updated_at: content.updated_at,
             conflict_of: content.conflict_of.clone(),
@@ -473,6 +511,24 @@ impl Replica {
             fields.remove(TYPE);
         } else {
             fields.insert(TYPE.into(), kind.into());
+        }
+        if kind == IDENTITY {
+            // What an identity no longer has a line for is in its notes by now,
+            // as they were read, and its name is one name: the old places are
+            // emptied, so that nothing is written twice.
+            let stored = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+            if stored(FULL_NAME).trim().is_empty() {
+                let name = full_name_of(stored);
+                if !name.is_empty() {
+                    fields.insert(FULL_NAME.into(), name.into());
+                }
+            }
+            let past = IDENTITY_NAME_PARTS.iter().chain(IDENTITY_PAST_LINES.iter().map(|(key, _)| key));
+            for key in past {
+                if let Some(value) = fields.get_mut(*key) {
+                    *value = "".into();
+                }
+            }
         }
         for (name, value) in typed.fields(kind)? {
             fields.insert(name.into(), value.into());
@@ -960,6 +1016,7 @@ fn read_bitwarden(text: &str) -> Result<LoginFile> {
         let part = |name: &str| item.get(name).filter(|part| part.is_object());
         let mut notes = string(item.get("notes"));
         let mut entry = Typed { name: string(item.get("name")), ..Typed::default() };
+        let mut past = String::new();
         // The passkeys of a login: each becomes an entry of its own, beside the login.
         let mut keys = Vec::new();
         if let Some(login) = part("login") {
@@ -989,14 +1046,21 @@ fn read_bitwarden(text: &str) -> Result<LoginFile> {
         {
             entry.kind = kind.into();
             entry.details = details_of(kind);
-            for detail in &mut entry.details {
-                // Bitwarden's names, where they are not the ones used here.
-                let theirs = match detail.key.as_str() {
+            // Bitwarden's names, where they are not the ones used here.
+            let theirs = |key: &str| {
+                string(part.get(match key {
                     "cardholder" => "cardholderName",
                     "identityUsername" => "username",
                     key => key,
-                };
-                detail.value = string(part.get(theirs)).trim().into();
+                }))
+            };
+            for detail in &mut entry.details {
+                detail.value = if detail.key == FULL_NAME { full_name_of(theirs) } else { theirs(&detail.key) };
+                detail.value = detail.value.trim().into();
+            }
+            // What an identity has no line for here goes under its notes.
+            if kind == IDENTITY {
+                past = with_past_lines("", theirs);
             }
         } else if let Some(key) = part("sshKey") {
             // Bitwarden keeps the pair and not the server it is for.
@@ -1016,7 +1080,7 @@ fn read_bitwarden(text: &str) -> Result<LoginFile> {
         for field in item.get("fields").and_then(Value::as_array).into_iter().flatten() {
             notes = format!("{notes}\n{}: {}", string(field.get("name")), string(field.get("value")));
         }
-        entry.notes = notes.trim().into();
+        entry.notes = format!("{}\n{past}", notes.trim()).trim().into();
         file.logins.push(entry);
         file.logins.extend(keys);
     }
@@ -1350,8 +1414,22 @@ mod tests {
             ("4".into(), "2030".into(), "123".into())
         );
         assert_eq!(card.notes, "daily limit 500");
-        assert_eq!((value(identity, "identityUsername"), value(identity, "ssn")), ("annlee".into(), "756.1234".into()));
-        assert_eq!((value(identity, "city"), value(identity, "middleName")), ("Bern".into(), String::new()));
+        assert_eq!((value(identity, "fullName"), value(identity, "ssn")), ("Ann Lee".into(), "756.1234".into()));
+        assert_eq!((value(identity, "passportNumber"), value(identity, "taxId")), ("X123".into(), String::new()));
+        assert!(identity.details.iter().map(|d| d.label.as_str()).eq([
+            "Full name",
+            "Social security number",
+            "Passport number",
+            "Passport issue date",
+            "Passport expiry date",
+            "Tax registry number",
+            "Tax ID"
+        ]));
+        // What an identity has no line for is kept in its notes.
+        assert_eq!(
+            identity.notes,
+            "Title: Dr\nUsername: annlee\nEmail: ann@example.org\nPhone: +41 31 000\nAddress: 1 Main St\nCity: Bern\nPostal code: 3000\nCountry: CH"
+        );
         assert!(card.details.iter().filter(|d| d.secret).map(|d| d.key.as_str()).eq(["number", "code"]));
 
         // What is shown is searched; what is hidden is not.
@@ -1383,7 +1461,9 @@ mod tests {
 
         // A CSV has logins and notes only: the rest goes out as notes that lose nothing.
         let csv = replica.export_logins_csv();
-        assert!(csv.contains(",note,Me,\"Title: Dr\nFirst name: Ann\nLast name: Lee\n"));
+        assert!(csv.contains(
+            ",note,Me,\"Full name: Ann Lee\nSocial security number: 756.1234\nPassport number: X123\nTitle: Dr\n"
+        ));
         assert!(csv.contains("Number: 4111 1111 1111 1111\n") && csv.contains("\ndaily limit 500\","));
         let read = read_logins(csv.as_bytes()).unwrap();
         assert_eq!(replica.login_import_summary(&read).headline, "1 login, 3 notes in this file.");
@@ -1436,10 +1516,11 @@ mod tests {
             .unwrap();
         assert_eq!(what_changed(false, Some(&read(&replica, &all)), Some(Some(&before))), "Changed: name, phone");
 
-        // An identity's email is one of its lines, not a login's email.
+        // An identity is not signed in with: it has no email of a login's kind.
         let me = Typed {
             kind: "identity".into(),
-            details: vec![Detail { key: "email".into(), value: "me@example.org".into(), ..Detail::default() }],
+            email: "me@example.org".into(),
+            details: vec![Detail { key: "fullName".into(), value: "Ann Lee".into(), ..Detail::default() }],
             ..Typed::default()
         };
         let me = replica.save_login(None, &me, 4).unwrap();
@@ -1453,6 +1534,84 @@ mod tests {
         assert!(csv.contains(",login,,,,,shop.example,+41 77 222,"));
         let back = read_logins(csv.as_bytes()).unwrap();
         assert_eq!(replica.login_import_summary(&back).fresh, 1, "only the identity, which went out as a note");
+    }
+
+    #[test]
+    fn an_identity_from_before_keeps_what_it_no_longer_has_a_line_for() {
+        let mut replica = replica();
+        // As an identity was stored when it had a line for each of these.
+        let mut fields = Fields::new();
+        for (key, value) in [
+            ("type", "identity"),
+            ("name", "Me"),
+            ("notes", "born in Bern"),
+            ("title", "Dr"),
+            ("firstName", "Ann"),
+            ("middleName", ""),
+            ("lastName", "Lee"),
+            ("email", "ann@example.org"),
+            ("city", "Bern"),
+            ("ssn", "756.1234"),
+            ("licenseNumber", "L-9"),
+        ] {
+            fields.insert(key.into(), value.into());
+        }
+        let id = replica.create(KIND, fields, 1).unwrap();
+        let value = |login: &Login, key: &str| login.details.iter().find(|d| d.key == key).unwrap().value.clone();
+
+        // It reads as it is now: one name, and the rest under its notes.
+        let before = replica.login(&id).unwrap();
+        assert_eq!(before.details.len(), IDENTITY_LINES.len());
+        assert_eq!((value(&before, "fullName"), before.subtitle.as_str()), ("Ann Lee".into(), "Ann Lee"));
+        assert_eq!(before.notes, "born in Bern\nTitle: Dr\nEmail: ann@example.org\nCity: Bern\nLicence number: L-9");
+        assert_eq!(replica.find_logins("ann@example.org").len(), 1);
+
+        // The file it came from brings nothing new.
+        let file = json!({ "encrypted": false, "items": [{ "type": 4, "name": "Me", "notes": "born in Bern",
+            "identity": { "title": "Dr", "firstName": "Ann", "lastName": "Lee", "email": "ann@example.org",
+            "city": "Bern", "ssn": "756.1234", "licenseNumber": "L-9" } }] })
+        .to_string();
+        assert_eq!(replica.login_import_summary(&read_logins(file.as_bytes()).unwrap()).fresh, 0);
+
+        // Saved as the form shows it, it is written the new way, once.
+        let mut details = before.details.clone();
+        details.iter_mut().find(|d| d.key == "taxId").unwrap().value = "T-1".into();
+        let typed = Typed {
+            kind: "identity".into(),
+            name: "Me".into(),
+            notes: before.notes.clone(),
+            details,
+            ..Typed::default()
+        };
+        replica.save_login(Some(&id), &typed, 2).unwrap();
+        let after = replica.login(&id).unwrap();
+        assert_eq!(
+            (after.notes.as_str(), value(&after, "fullName"), value(&after, "taxId")),
+            (before.notes.as_str(), "Ann Lee".into(), "T-1".into())
+        );
+        let stored = replica.get(&id).unwrap().content.fields;
+        assert_eq!(stored["notes"], before.notes.as_str());
+        assert_eq!(
+            (stored["fullName"].as_str(), stored["firstName"].as_str(), stored["city"].as_str()),
+            (Some("Ann Lee"), Some(""), Some(""))
+        );
+
+        // A name that is emptied stays empty: the parts do not come back.
+        let mut typed = typed;
+        typed.details.iter_mut().find(|d| d.key == "fullName").unwrap().value = String::new();
+        replica.save_login(Some(&id), &typed, 3).unwrap();
+        assert_eq!(value(&replica.login(&id).unwrap(), "fullName"), "");
+
+        // One saved without its lines, as an app that leaves them out would, keeps its name.
+        let mut fields = Fields::new();
+        for (key, value) in [("type", "identity"), ("firstName", "Bea"), ("lastName", "Roy"), ("country", "CH")] {
+            fields.insert(key.into(), value.into());
+        }
+        let other = replica.create(KIND, fields, 4).unwrap();
+        let notes = replica.login(&other).unwrap().notes;
+        replica.save_login(Some(&other), &Typed { notes, ..Typed::default() }, 5).unwrap();
+        let other = replica.login(&other).unwrap();
+        assert_eq!((value(&other, "fullName"), other.notes.as_str()), ("Bea Roy".into(), "Country: CH"));
     }
 
     #[test]

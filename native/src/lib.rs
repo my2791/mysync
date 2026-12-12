@@ -285,7 +285,7 @@ pub struct NoteVersion {
 /// One line of a card, an identity or an SSH key in the vault.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct LoginDetail {
-    /// Which line it is: `number`, `firstName`.
+    /// Which line it is: `number`, `fullName`.
     pub key: String,
     /// What to call it.
     pub label: String,

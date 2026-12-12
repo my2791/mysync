@@ -69,7 +69,7 @@ struct LoginEditView: View {
                                 }
                             } else {
                                 LabeledContent(detail.label) {
-                                    TextField(detail.label, text: $detail.value, prompt: Text(detail.key == "port" ? "22" : ""))
+                                    TextField(detail.label, text: $detail.value, prompt: Text(detail.key == "port" ? "22" : detail.key.hasPrefix("passport") && detail.key != "passportNumber" ? "2031-04-30" : ""))
                                         .font(detail.secret ? .body.monospaced() : .body)
                                         .multilineTextAlignment(.trailing)
                                         .keyboardType(detail.key == "port" ? .numberPad : .default)
