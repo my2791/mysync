@@ -3,10 +3,11 @@
 //!
 //! The vault keeps keys; it does not serve them to an SSH program the way an
 //! agent does. What it can do for "connect" is name the server, as an
-//! `ssh://` address an SSH app opens and as a command for a terminal.
+//! `ssh://` address an SSH app opens and as a command for a terminal, and
+//! hand the key to the SSH client an app has built in (`signing_key`).
 
 use crate::{crypto, Error, Result};
-use ssh_key::private::{Ed25519Keypair, KeypairData};
+use ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData};
 use ssh_key::{LineEnding, PrivateKey};
 
 /// A pair of keys, each as OpenSSH writes it to a file.
@@ -47,6 +48,53 @@ pub fn tidy_private_key(text: &str) -> String {
     } else {
         format!("{text}\n")
     }
+}
+
+/// The private half of a pair, bare: what a program that speaks SSH itself
+/// signs in with.
+pub struct SigningKey {
+    /// `ed25519`, `p256` or `p384`.
+    pub algorithm: &'static str,
+    /// An Ed25519 key's 32-byte seed, or an ECDSA key's number.
+    pub secret: zeroize::Zeroizing<Vec<u8>>,
+}
+
+/// Whether a passphrase protects this private key. Not for a key that is not
+/// in OpenSSH's format: nothing here reads those.
+pub fn needs_passphrase(private_key: &str) -> bool {
+    PrivateKey::from_openssh(tidy_private_key(private_key)).is_ok_and(|key| key.is_encrypted())
+}
+
+/// The key to sign in with, out of a private key in OpenSSH's format; the
+/// passphrase is for a key that is protected by one. Says in words why not:
+/// another format, a wrong passphrase, or a kind of key (RSA, DSA) that the
+/// apps' SSH client does not sign with.
+pub fn signing_key(private_key: &str, passphrase: &str) -> Result<SigningKey> {
+    let refused = |why: &str| Error::Refused(why.to_string());
+    let text = tidy_private_key(private_key);
+    if text.is_empty() {
+        return Err(refused("This entry has no private key."));
+    }
+    let mut key = PrivateKey::from_openssh(&text).map_err(|_| {
+        refused("The private key is not in OpenSSH's format (it begins with -----BEGIN OPENSSH PRIVATE KEY-----).")
+    })?;
+    if key.is_encrypted() {
+        if passphrase.is_empty() {
+            return Err(refused("The private key is protected by a passphrase."));
+        }
+        key = key.decrypt(passphrase).map_err(|_| refused("That is not the key's passphrase."))?;
+    }
+    let (algorithm, secret) = match key.key_data() {
+        KeypairData::Ed25519(pair) => ("ed25519", pair.private.to_bytes().to_vec()),
+        KeypairData::Ecdsa(EcdsaKeypair::NistP256 { private, .. }) => ("p256", private.as_slice().to_vec()),
+        KeypairData::Ecdsa(EcdsaKeypair::NistP384 { private, .. }) => ("p384", private.as_slice().to_vec()),
+        _ => {
+            return Err(refused(
+                "This kind of key cannot be used here: the built-in SSH client signs with Ed25519 and ECDSA (P-256, P-384) keys only.",
+            ))
+        }
+    };
+    Ok(SigningKey { algorithm, secret: zeroize::Zeroizing::new(secret) })
 }
 
 /// How to reach a server.
@@ -132,6 +180,49 @@ u6rHuEGLCDT27N0AAAAAAQIDBAUGBwg=
         );
         assert_eq!(public_key_of("-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----"), None);
         assert_eq!(public_key_of(""), None);
+    }
+
+    #[test]
+    fn the_key_to_sign_in_with_is_read() {
+        let why = |key: &str, passphrase: &str| signing_key(key, passphrase).err().map(|error| error.to_string());
+        // A key the vault made: its seed, from which the same public key comes.
+        let pair = generate_key("ann").unwrap();
+        let key = signing_key(&pair.private_key.replace('\n', "\r\n"), "").unwrap();
+        assert_eq!((key.algorithm, key.secret.len()), ("ed25519", 32));
+        let again = PrivateKey::new(
+            KeypairData::from(Ed25519Keypair::from_seed(key.secret.as_slice().try_into().unwrap())),
+            "ann",
+        );
+        assert_eq!(again.unwrap().public_key().to_openssh().unwrap(), pair.public_key);
+        assert!(!needs_passphrase(&pair.private_key));
+
+        // The same key behind a passphrase.
+        let protected = PrivateKey::from_openssh(&pair.private_key).unwrap();
+        let kdf = ssh_key::Kdf::Bcrypt { salt: vec![7; 16], rounds: 16 };
+        let protected = protected.encrypt_with(ssh_key::Cipher::Aes256Ctr, kdf, 1234, "open sesame").unwrap();
+        let protected = protected.to_openssh(LineEnding::LF).unwrap().to_string();
+        assert!(needs_passphrase(&protected));
+        assert_eq!(why(&protected, "").unwrap(), "The private key is protected by a passphrase.");
+        assert_eq!(why(&protected, "sesame").unwrap(), "That is not the key's passphrase.");
+        assert_eq!(signing_key(&protected, "open sesame").unwrap().secret, key.secret);
+
+        let ecdsa = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNl
+Y2RzYS1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQRoqJ8lBJxwJS2XpuB2
+wjuGu8oWCCwHWi7+4/TfRxbMFo/RFFlALrFLaFIXpm8JG13i0CJCwdd9772HEAcU
+Y1m/AAAAoBTZRksU2UZLAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAy
+NTYAAABBBGionyUEnHAlLZem4HbCO4a7yhYILAdaLv7j9N9HFswWj9EUWUAusUto
+UhembwkbXeLQIkLB133vvYcQBxRjWb8AAAAgezBwoA7OYK/75KQinTTn0zGtieg3
+u6rHuEGLCDT27N0AAAAAAQIDBAUGBwg=
+-----END OPENSSH PRIVATE KEY-----";
+        let key = signing_key(ecdsa, "").unwrap();
+        assert_eq!((key.algorithm, key.secret.len()), ("p256", 32));
+
+        assert_eq!(why("", "").unwrap(), "This entry has no private key.");
+        assert!(why("-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----", "")
+            .unwrap()
+            .contains("OpenSSH's format"));
+        assert!(!needs_passphrase("-----BEGIN RSA PRIVATE KEY-----"));
     }
 
     #[test]

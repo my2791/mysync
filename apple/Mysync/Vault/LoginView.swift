@@ -12,6 +12,8 @@ struct LoginView: View {
     @State private var showingPassword = false
     @State private var editing = false
     @State private var showingHistory = false
+    /// A shell on an SSH key's server, while its screen is up.
+    @State private var shell: SSHShell?
 
     var body: some View {
         // Read at every change, so that a sync shows at once.
@@ -65,20 +67,26 @@ struct LoginView: View {
                     if !login.totp.isEmpty { OneTimeCodeRow(key: login.totp) { copied("Code", $0) } }
                 }
                 }
-                // An SSH key's server: opened in an SSH app, if this device has one.
+                // An SSH key's server: a shell on it right here, with this key;
+                // or handed to another SSH app, if this device has one.
                 if login.kind == "ssh", !login.command.isEmpty, let link = login.link.flatMap(URL.init(string:)) {
                     Section {
                         Button {
-                            connect(link, login.command)
+                            shell = SSHShell(vault: vault, login: login)
                         } label: {
                             Label("Connect", systemImage: "terminal")
+                        }
+                        Button {
+                            connect(link, login.command)
+                        } label: {
+                            Label("Open in another SSH app", systemImage: "arrow.up.forward.app")
                         }
                         Field(label: "Command", value: login.command, monospaced: true) {
                             copy(login.command)
                             vault.say("Command copied.")
                         }
                     } footer: {
-                        Text("Connect opens the server in an SSH app on this device. The vault keeps the key; give it to that app once, by copying the private key into it.")
+                        Text("Connect opens a shell on the server here, signed in with this key, straight from this device. The shell ends when the vault locks. Another SSH app has to be given the key once, by copying the private key into it.")
                     }
                 }
                 // The lines of a card, an identity or an SSH key that are filled in.
@@ -140,6 +148,9 @@ struct LoginView: View {
         }
         .sheet(isPresented: $showingHistory) {
             LoginHistoryView(vault: vault, id: id)
+        }
+        .fullScreenCover(item: $shell) { shell in
+            SSHScreen(shell: shell)
         }
         .onChange(of: login == nil) { gone in
             // Deleted on another device.

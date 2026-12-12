@@ -102,13 +102,16 @@ fn with_past_lines(notes: &str, value: impl Fn(&str) -> String) -> String {
     all
 }
 
-/// What an SSH key holds: the server it is for, and the pair.
+/// What an SSH key holds: the server it is for, the pair, and the server's
+/// own key (as in a `known_hosts` file, without the name), which an app with
+/// an SSH client built in remembers from the first time it connects.
 const SSH_LINES: &[(&str, &str, bool)] = &[
     ("host", "Host", false),
     ("port", "Port", false),
     ("sshUsername", "Username", false),
     ("publicKey", "Public key", false),
     (PRIVATE_KEY, "Private key", true),
+    ("hostKey", "Server key", false),
 ];
 const PRIVATE_KEY: &str = "privateKey";
 
@@ -1661,7 +1664,8 @@ mod tests {
                 ("Port", false, false),
                 ("Username", false, false),
                 ("Public key", false, false),
-                ("Private key", true, true)
+                ("Private key", true, true),
+                ("Server key", false, false)
             ]
         );
         // Found by its server, never by what is in the private key.

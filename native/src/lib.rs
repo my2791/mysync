@@ -1304,6 +1304,32 @@ pub fn generate_ssh_key(comment: String) -> Result<SshKeyPair> {
     Ok(SshKeyPair { private_key: pair.private_key, public_key: pair.public_key })
 }
 
+/// The private half of a pair of SSH keys, bare: what the vault's own SSH
+/// client signs in with.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SshSigningKey {
+    /// `ed25519`, `p256` or `p384`.
+    pub algorithm: String,
+    /// An Ed25519 key's 32-byte seed, or an ECDSA key's number.
+    pub secret: Vec<u8>,
+}
+
+/// Whether a passphrase protects this private key: ask for it before `ssh_signing_key`.
+#[uniffi::export]
+pub fn ssh_key_needs_passphrase(private_key: String) -> bool {
+    mysync_core::ssh::needs_passphrase(&private_key)
+}
+
+/// The key to sign in with, out of an SSH key's private key; the passphrase
+/// is empty for a key that has none. Throws, in words fit to show, for a key
+/// in another format than OpenSSH's, a wrong passphrase, and a kind of key
+/// (RSA) the SSH client does not sign with.
+#[uniffi::export]
+pub fn ssh_signing_key(private_key: String, passphrase: String) -> Result<SshSigningKey> {
+    let key = mysync_core::ssh::signing_key(&private_key, &passphrase)?;
+    Ok(SshSigningKey { algorithm: key.algorithm.to_string(), secret: key.secret.to_vec() })
+}
+
 /// The one-time code a login's key gives now; nothing when the key cannot be read.
 #[uniffi::export]
 pub fn totp_code(key: String, now: i64) -> Option<OneTimeCode> {
@@ -2340,6 +2366,11 @@ mod tests {
         let key = replica.save_login(None, TypedLogin { kind: "ssh".into(), details, ..typed("", "") }, 6).unwrap();
         let key = replica.login(key).unwrap();
         assert_eq!((key.link.as_deref(), key.command.as_str()), (Some("ssh://ann@example.org"), "ssh ann@example.org"));
+        // What the app's own SSH client signs in with.
+        assert!(!ssh_key_needs_passphrase(pair.private_key.clone()));
+        let signing = ssh_signing_key(pair.private_key.clone(), String::new()).unwrap();
+        assert_eq!((signing.algorithm.as_str(), signing.secret.len()), ("ed25519", 32));
+        assert!(ssh_signing_key("no key".into(), String::new()).is_err());
         assert_eq!(key.details[3].value, pair.public_key);
     }
 }
