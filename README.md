@@ -156,7 +156,7 @@ sites or on a server of your own. The repositories are matched by name,
 whoever owns them, and each shows its copies side by side: the latest commit
 of the default branch, when it was pushed, open pull or merge requests and
 how the checks went, and whether a copy is up to date, behind or missing.
-It only informs: nothing is ever changed at a provider. An account is an
+It only informs, but for the one thing below. An account is an
 encrypted item like any other, so the tokens sync between your devices
 sealed, and the mysync server never sees one; the repositories are asked of
 GitHub and GitLab straight from the browser. What they last said is kept on
@@ -165,6 +165,19 @@ list at once and asks again only after ten minutes; an account read for the
 first time shows its repositories as they come. A copy is
 "behind" when its latest commit is older than another copy's. The iOS app
 **Myrepos** is the same on a phone.
+
+A copy that is behind can be brought up to date with another, on request:
+the default branch, moved forward only, and the tags it lacks
+(`core/src/repo_update.rs`). The iOS app does it itself, in git's own
+protocol over HTTPS: it asks the copy that is ahead for exactly the commits
+the other lacks, as one pack, and hands that pack on as it came, so the
+phone never holds the repository and no git library is needed. Nothing is
+overwritten: the provider that is ahead is first asked whether the other is
+only behind. The target's token must be allowed to write (GitHub: Contents
+read and write; GitLab: `write_repository`), the source's to read the
+contents (GitLab: `read_repository`). A browser may not talk to a provider
+that way, so the web app shows the same thing as a line for a terminal, with
+no token in it.
 
 **Account page.** `account/` is the place to create an account, change its
 password, turn two-step sign-in on or off, sign out, and sign out every

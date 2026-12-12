@@ -154,6 +154,7 @@ const eventually = async (check, what) => {
 }
 async function device(name, origin, viewport = { width: 1100, height: 700 }) {
   const context = await browser.newContext({ viewport })
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: site })
   // Nothing but the site and its server is reached for real.
   await context.route((url) => url.origin !== site && url.origin !== api, provider)
   const page = await context.newPage()
@@ -275,6 +276,28 @@ try {
   await saved(a.page)
   await a.page.locator('.status', { hasText: 'All changes saved' }).waitFor()
   await shot(a.page, '3-overview')
+
+  // A copy that is behind can be brought up to date: the page cannot do it
+  // itself, and gives the line for a terminal, with no token in it.
+  await a.page.locator('.repo', { has: a.page.locator('h3', { hasText: /^engine$/ }) }).getByRole('button', { name: 'Bring up to date…' }).click()
+  const bring = a.page.locator('dialog.bring')
+  const line = "dir=$(mktemp -d) && git clone --bare --single-branch --branch 'main' 'https://github.com/ada/engine.git' \"$dir\" && git -C \"$dir\" push 'https://gitlab.com/backup/engine.git' 'refs/heads/main:refs/heads/main' 'refs/tags/*:refs/tags/*'; rm -rf \"$dir\""
+  assert.equal(await bring.locator('.command').innerText(), line)
+  assert.ok((await bring.locator('.what').innerText()).includes('backup/engine at GitLab up to date with GitHub'))
+  assert.ok(!(await bring.innerText()).includes('secret'))
+  await shot(a.page, '3b-bring-up-to-date')
+  // The other way round is a choice away: choosing the same copy on both
+  // sides swaps them.
+  await bring.getByLabel('From').selectOption({ label: 'GitLab · backup/engine' })
+  assert.equal(await bring.getByLabel('To').evaluate((select) => select.selectedOptions[0].label), 'GitHub · ada/engine')
+  assert.ok((await bring.locator('.command').innerText()).includes("'https://gitlab.com/backup/engine.git' \"$dir\" && git -C \"$dir\" push 'https://github.com/ada/engine.git'"))
+  await bring.getByLabel('To').selectOption({ label: 'GitLab · backup/engine' })
+  await bring.getByRole('button', { name: 'Copy command' }).click()
+  await a.page.getByText('The command is copied. Paste it into a terminal.').waitFor()
+  assert.equal(await a.page.evaluate(() => navigator.clipboard.readText()), line)
+  assert.equal(await bring.count(), 0)
+  // Copies that are the same, or alone, have nothing to bring.
+  assert.equal(await a.page.getByRole('button', { name: 'Bring up to date…' }).count(), 2)
 
   // The list narrows to what is out of date, and to what is searched for.
   await a.page.locator('.filters button', { hasText: 'Out of date' }).click()

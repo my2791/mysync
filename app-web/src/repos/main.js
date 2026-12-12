@@ -234,7 +234,7 @@ async function openRepos(session) {
       return body.replaceChildren(h('div.welcome', {},
         h('h2', {}, repos.fetching ? 'Fetching your accounts…' : 'No accounts yet'),
         h('p', {}, 'Add your accounts with GitHub and GitLab, as many as you have. Their repositories are listed here by name, each with its copies side by side: whether a copy is up to date with the others, behind, or missing.'),
-        h('p.hint', {}, 'Each account needs a read-only token. It is encrypted with your password like everything else in mysync, and used only from your own devices, straight to GitHub or GitLab.'),
+        h('p.hint', {}, 'Each account needs a token; one that may only read is enough to look. It is encrypted with your password like everything else in mysync, and used only from your own devices, straight to GitHub or GitLab.'),
         h('button.primary', { type: 'button', onclick: () => editAccount(null) }, 'Add account'),
       ))
     }
@@ -249,7 +249,8 @@ async function openRepos(session) {
     }
     body.replaceChildren(...found.map((row) =>
       h('article.repo', { 'data-state': row.state },
-        h('header', {}, h('h3', {}, row.name), row.text && h('span.state', { 'data-state': row.state }, row.text)),
+        h('header', {}, h('h3', {}, row.name), row.text && h('span.state', { 'data-state': row.state }, row.text),
+          row.behind && row.copies.length > 1 && h('button.link.update', { type: 'button', onclick: () => bringUpToDate(row) }, 'Bring up to date…')),
         ...row.copies.map((copy) => copyLine(copy, byId.get(copy.account))),
         ...row.missing.map((id) => h('div.copy.absent', { 'data-state': 'missing' },
           h('span.where', {}, byId.get(id)?.name || 'Account'),
@@ -287,10 +288,10 @@ async function openRepos(session) {
       const page = gitlab ? `${site}/-/user_settings/personal_access_tokens` : `${site}/settings/personal-access-tokens`
       hint.replaceChildren(
         gitlab
-          ? 'A personal access token with only the read_api scope. '
-          : 'A fine-grained token with read-only access to Contents, Metadata, Pull requests and Commit statuses of all repositories; or a classic token with the repo scope. ',
+          ? 'A personal access token with the read_api scope. To bring copies up to date from the iPhone app, add read_repository, and write_repository where copies are to be written. '
+          : 'A fine-grained token with read-only access to Contents, Metadata, Pull requests and Commit statuses of all repositories; or a classic token with the repo scope. To bring its copies up to date from the iPhone app, Contents needs to be read and write. ',
         h('a', { href: page, target: '_blank', rel: 'noopener noreferrer' }, `Make one at ${PROVIDERS[provider.value]}`),
-        '. Nothing is ever changed with it: the app only reads.',
+        '. The app only reads with it, unless you ask it to bring a copy up to date.',
       )
     }
     provider.onchange = describe
@@ -335,6 +336,83 @@ async function openRepos(session) {
     dialog.addEventListener('close', close)
     dialog.showModal()
     ;(account ? token : name).focus()
+  }
+
+  /**
+   * How to bring one copy of a repository up to date with another: which
+   * one with which is chosen here, and the rest is a line for a terminal.
+   */
+  function bringUpToDate(row) {
+    const byId = new Map(repos.accounts().map((account) => [account.id, account]))
+    const who = (copy) => byId.get(copy.account)?.name || 'Account'
+    const dialog = h('dialog.settings.bring')
+    const close = () => dialog.remove()
+    // The newest copy is the one the others follow, unless told otherwise.
+    let from = Math.max(0, row.copies.findIndex((copy) => copy.state === 'newest'))
+    let to = row.copies.findIndex((copy, index) => index !== from && ['behind', 'empty'].includes(copy.state))
+    if (to < 0) to = from === 0 ? 1 : 0
+    const choice = (label, chosen) => h('select', { 'aria-label': label }, row.copies.map((copy, index) => h('option', { value: index, selected: index === chosen }, `${who(copy)} · ${copy.path}`)))
+    const fromSelect = choice('From', from)
+    const toSelect = choice('To', to)
+    const what = h('p.what')
+    const command = h('pre.command', { tabindex: '0' })
+    const copyButton = h('button.primary', { type: 'button' }, 'Copy command')
+    const hint = h('p.hint')
+    const describe = () => {
+      const [source, target] = [row.copies[from], row.copies[to]]
+      let line = ''
+      let problem = ''
+      try {
+        line = repos.updateCommand({ account: source.account, path: source.path }, { account: target.account, path: target.path }, source.branch)
+      } catch (error) {
+        problem = error?.message || String(error)
+      }
+      what.textContent = problem || `Brings the branch ${source.branch} and the tags of ${target.path} at ${who(target)} up to date with ${who(source)}.`
+      command.textContent = line
+      command.classList.toggle('hidden', !line)
+      copyButton.disabled = !line
+      hint.textContent = line
+        ? `Paste it into a terminal on a computer where git is signed in to both. Nothing is overwritten: git refuses when ${who(target)} has commits that ${who(source)} does not have. A browser may not talk to GitHub or GitLab in git's own way, so this page cannot do it itself; the iPhone app can.`
+        : ''
+    }
+    // Choosing the same copy on both sides swaps them.
+    fromSelect.onchange = () => {
+      const chosen = Number(fromSelect.value)
+      if (chosen === to) { to = from; toSelect.value = String(to) }
+      from = chosen
+      describe()
+    }
+    toSelect.onchange = () => {
+      const chosen = Number(toSelect.value)
+      if (chosen === from) { from = to; fromSelect.value = String(from) }
+      to = chosen
+      describe()
+    }
+    copyButton.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(command.textContent)
+        say('The command is copied. Paste it into a terminal.')
+        close()
+      } catch {
+        // No clipboard here: the line is selected, to copy by hand.
+        getSelection().selectAllChildren(command)
+      }
+    }
+    describe()
+    dialog.append(
+      h('header.bar', {}, h('strong', {}, `Bring ${row.name} up to date`), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')),
+      h('div.body.fields', {},
+        h('label', {}, 'From', fromSelect),
+        h('label', {}, 'To', toSelect),
+        what,
+        command,
+        hint,
+        h('div.actions', {}, h('span.spacer'), copyButton),
+      ),
+    )
+    shell.append(dialog)
+    dialog.addEventListener('close', close)
+    dialog.showModal()
   }
 
   function showSettings() {

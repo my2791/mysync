@@ -9,7 +9,9 @@
 //! records [`Replica::drain_persist`] hands it, and it carries each
 //! [`Request`] to the server and brings the [`Response`] back.
 
-use mysync_core::{client, contacts, crypto, import, notes, passkeys, reports, repos, tables, tasks, vault};
+use mysync_core::{
+    client, contacts, crypto, import, notes, passkeys, repo_update, reports, repos, tables, tasks, vault,
+};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 uniffi::setup_scaffolding!();
@@ -385,6 +387,110 @@ pub struct RepoRow {
     /// The state in words: "GitLab is behind".
     pub text: String,
     pub copies: Vec<RepoCopy>,
+}
+
+/// One copy of a repository: the account it is in and its path there.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RepoPlace {
+    /// The account's id.
+    pub account: String,
+    /// With its owner: `ada/engine`.
+    pub path: String,
+}
+
+impl From<RepoPlace> for repo_update::Place {
+    fn from(place: RepoPlace) -> repo_update::Place {
+        repo_update::Place { account: place.account, path: place.path }
+    }
+}
+
+/// A tag to add, and the commit or tag object it names.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RepoTag {
+    pub name: String,
+    pub id: String,
+}
+
+/// What bringing a copy of a repository up to date would do. The app shows
+/// `text` and `note` and hands the plan back for each step.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RepoPlan {
+    /// There is nothing to do: the copy has it all.
+    pub nothing: bool,
+    /// What it would do, or why there is nothing to do, in a sentence.
+    pub text: String,
+    /// What is left alone, in a sentence; empty when nothing is.
+    pub note: String,
+    pub branch: String,
+    /// The commit the branch is at in the copy behind; empty when it is not there.
+    pub old: String,
+    /// The commit it is brought to; empty when the branch stays as it is.
+    pub new: String,
+    /// Whether the copy is only behind has to be asked before anything is sent.
+    pub check: bool,
+    pub tags: Vec<RepoTag>,
+    pub haves: Vec<String>,
+    pub ofs_delta: bool,
+}
+
+impl From<repo_update::Plan> for RepoPlan {
+    fn from(plan: repo_update::Plan) -> RepoPlan {
+        RepoPlan {
+            nothing: plan.nothing,
+            text: plan.text,
+            note: plan.note,
+            branch: plan.branch,
+            old: plan.old,
+            new: plan.new,
+            check: plan.check,
+            tags: plan.tags.into_iter().map(|(name, id)| RepoTag { name, id }).collect(),
+            haves: plan.haves,
+            ofs_delta: plan.ofs_delta,
+        }
+    }
+}
+
+impl From<RepoPlan> for repo_update::Plan {
+    fn from(plan: RepoPlan) -> repo_update::Plan {
+        repo_update::Plan {
+            nothing: plan.nothing,
+            text: plan.text,
+            note: plan.note,
+            branch: plan.branch,
+            old: plan.old,
+            new: plan.new,
+            check: plan.check,
+            tags: plan.tags.into_iter().map(|tag| (tag.name, tag.id)).collect(),
+            haves: plan.haves,
+            ofs_delta: plan.ofs_delta,
+        }
+    }
+}
+
+/// A request in git's protocol, to a provider. Unlike a [`Request`] its
+/// body is not text, and its answer can be too large to keep in memory.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct GitRequest {
+    pub method: String,
+    pub url: String,
+    /// The whole `Authorization` header.
+    pub authorization: String,
+    pub content_type: Option<String>,
+    pub accept: String,
+    pub body: Option<Vec<u8>>,
+}
+
+impl From<repo_update::GitRequest> for GitRequest {
+    fn from(request: repo_update::GitRequest) -> GitRequest {
+        GitRequest {
+            method: request.method.into(),
+            url: request.url,
+            authorization: request.authorization,
+            content_type: request.content_type.map(String::from),
+            accept: request.accept.into(),
+            body: request.body,
+        }
+    }
 }
 
 /// What to send to the server.
@@ -1774,6 +1880,77 @@ impl Replica {
                 repos: cached.repos.into_iter().map(Repo::from).collect(),
             })
             .collect()
+    }
+
+    /// The question of what a copy of a repository has: its branches and
+    /// tags. `writing` for the copy that is to be brought up to date, so
+    /// that a token that may only read is found out before anything is
+    /// fetched.
+    pub fn repo_refs_request(&self, place: RepoPlace, writing: bool) -> Result<GitRequest> {
+        Ok(lock(&self.0).repo_refs_request(&place.into(), writing)?.into())
+    }
+
+    /// Works out what bringing `to` up to date with `from` would do, from
+    /// their answers to [`Replica::repo_refs_request`]: the status and the
+    /// body of each. `branch` is the default branch of `from`, `to_branch`
+    /// that of `to`, empty when it has nothing in it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repo_update_plan(
+        &self,
+        from: RepoPlace,
+        to: RepoPlace,
+        branch: String,
+        to_branch: String,
+        from_status: u16,
+        from_refs: Vec<u8>,
+        to_status: u16,
+        to_refs: Vec<u8>,
+    ) -> Result<RepoPlan> {
+        let plan = lock(&self.0).repo_update_plan(
+            &from.into(),
+            &to.into(),
+            &branch,
+            &to_branch,
+            (from_status, &from_refs),
+            (to_status, &to_refs),
+        )?;
+        Ok(plan.into())
+    }
+
+    /// The question, to the provider of `from`, of whether `to` is only
+    /// behind: to send when the plan says `check`.
+    pub fn repo_ancestry_request(&self, from: RepoPlace, plan: RepoPlan) -> Result<Request> {
+        Ok(lock(&self.0).repo_ancestry_request(&from.into(), &plan.into())?.into())
+    }
+
+    /// Reads the answer to [`Replica::repo_ancestry_request`]: fails, with
+    /// the reason in words, when `to` has commits that `from` does not have.
+    pub fn repo_ancestry(&self, from: RepoPlace, to: RepoPlace, plan: RepoPlan, response: Response) -> Result<()> {
+        Ok(lock(&self.0).repo_ancestry(&from.into(), &to.into(), &plan.into(), &response.into())?)
+    }
+
+    /// Asks `from` for what `to` lacks, as one pack. The answer is for a
+    /// file: it can be large.
+    pub fn repo_fetch_request(&self, from: RepoPlace, plan: RepoPlan) -> Result<GitRequest> {
+        Ok(lock(&self.0).repo_fetch_request(&from.into(), &plan.into())?.into())
+    }
+
+    /// Where the pack starts in the answer to [`Replica::repo_fetch_request`],
+    /// of which `head` is the first few hundred bytes.
+    pub fn repo_pack_start(&self, from: RepoPlace, status: u16, head: Vec<u8>) -> Result<u64> {
+        Ok(lock(&self.0).repo_pack_start(&from.into(), status, &head)?)
+    }
+
+    /// Hands `to` what was fetched: the `body` is what to send first, with
+    /// the pack right behind it.
+    pub fn repo_push_request(&self, to: RepoPlace, plan: RepoPlan) -> Result<GitRequest> {
+        Ok(lock(&self.0).repo_push_request(&to.into(), &plan.into())?.into())
+    }
+
+    /// Reads what `to` answered to [`Replica::repo_push_request`]: what was
+    /// done, in a sentence.
+    pub fn repo_push_result(&self, to: RepoPlace, plan: RepoPlan, status: u16, body: Vec<u8>) -> Result<String> {
+        Ok(lock(&self.0).repo_push_result(&to.into(), &plan.into(), status, &body)?)
     }
 
     /// A new note; gives back its id. `now` is milliseconds since 1970.

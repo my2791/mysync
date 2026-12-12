@@ -69,6 +69,16 @@ export class Repos extends Synced {
   }
 
   /**
+   * Bringing the copy `to` up to date with the copy `from`, both `{ account,
+   * path }`, as a line for a terminal: a browser may not talk to GitHub or
+   * GitLab in git's own way, so this app cannot do it itself. `branch` is
+   * the default branch of `from`. No token is in it.
+   */
+  updateCommand(from, to, branch) {
+    return core(() => this.replica.repo_update_command(JSON.stringify(from), JSON.stringify(to), branch))
+  }
+
+  /**
    * What the providers said when they were last read in this browser:
    * `[{ account, login, at, cut, repos }]`, for the accounts that are still
    * there. Nothing after signing out, or for another mysync account.

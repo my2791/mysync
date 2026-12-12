@@ -39,6 +39,9 @@ select { font: inherit; color: var(--text); border: 1px solid var(--line); backg
 .state { font-size: 0.85rem; color: var(--muted); }
 .state::before { content: '●'; margin-right: 0.35rem; color: var(--accent); }
 .state[data-state='behind'] { color: var(--warn-text); }
+.repo .update { margin-left: auto; font-size: 0.85rem; }
+dialog.bring .what { margin: 0; }
+dialog.bring .command { margin: 0; padding: 0.6rem 0.7rem; font: 0.8rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; -webkit-user-select: all; user-select: all; }
 .state[data-state='behind']::before, .state[data-state='missing']::before { color: #c98a00; }
 
 .copy { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr) auto; gap: 0.2rem 0.8rem; align-items: start; padding: 0.55rem 0.85rem; border-top: 1px solid var(--line); font-size: 0.9rem; }

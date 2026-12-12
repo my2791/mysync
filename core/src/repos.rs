@@ -21,8 +21,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 const ACCOUNT: &str = "repo-account";
-const GITHUB: &str = "github";
-const GITLAB: &str = "gitlab";
+pub(crate) const GITHUB: &str = "github";
+pub(crate) const GITLAB: &str = "gitlab";
 /// How many repositories are asked for at once. GitHub works out the
 /// checks of each as it answers, and is slow with more; GitLab is not.
 const GITHUB_PAGE: u32 = 50;
@@ -157,11 +157,11 @@ pub struct Row {
     pub copies: Vec<Copy>,
 }
 
-fn text(item: &ItemView, name: &str) -> String {
+pub(crate) fn text(item: &ItemView, name: &str) -> String {
     item.content.fields.get(name).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-fn provider_name(provider: &str) -> &'static str {
+pub(crate) fn provider_name(provider: &str) -> &'static str {
     if provider == GITLAB {
         "GitLab"
     } else {
@@ -169,7 +169,7 @@ fn provider_name(provider: &str) -> &'static str {
     }
 }
 
-fn own_site(provider: &str) -> &'static str {
+pub(crate) fn own_site(provider: &str) -> &'static str {
     if provider == GITLAB {
         "https://gitlab.com"
     } else {
@@ -206,7 +206,7 @@ fn host(typed: &str, provider: &str) -> Result<String> {
 }
 
 impl RepoAccount {
-    fn of(item: &ItemView) -> RepoAccount {
+    pub(crate) fn of(item: &ItemView) -> RepoAccount {
         let provider = if text(item, "provider") == GITLAB { GITLAB } else { GITHUB };
         let stored = text(item, "host");
         RepoAccount {
@@ -336,7 +336,7 @@ fn gitlab_repo(node: &Value) -> Repo {
     }
 }
 
-fn failure(status: u16, message: String) -> Failure {
+pub(crate) fn failure(status: u16, message: String) -> Failure {
     Failure { status, message, unreachable: status == 0, code_required: false, wrong_code: false }
 }
 
@@ -477,7 +477,7 @@ fn overview(loaded: &[Loaded], names: &BTreeMap<String, String>) -> Vec<Row> {
 }
 
 impl Replica {
-    fn repo_account_item(&self, id: &str) -> Result<ItemView> {
+    pub(crate) fn repo_account_item(&self, id: &str) -> Result<ItemView> {
         self.get(id).filter(|item| item.content.kind == ACCOUNT).ok_or(Error::NotFound(id.into()))
     }
 
