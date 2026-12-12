@@ -8,13 +8,17 @@
 use crate::vault::Login;
 use crate::Replica;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{LazyLock, Mutex};
+use zxcvbn::matching::patterns::MatchPattern;
+use zxcvbn::zxcvbn;
 
 /// One report, ready to show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
-    /// Stays the same from one version of the apps to the next: `duplicates`.
+    /// Stays the same from one version of the apps to the next: `duplicates`, `weak`.
     pub id: String,
     pub title: String,
     /// What the report looks for, in a sentence.
@@ -39,7 +43,7 @@ impl Replica {
     pub fn login_reports(&self) -> Vec<Report> {
         // A card or a note has no account and no password to share.
         let logins: Vec<Login> = self.logins().into_iter().filter(|login| login.kind == crate::vault::LOGIN).collect();
-        vec![duplicates(&logins)]
+        vec![duplicates(&logins), weak(&logins)]
     }
 }
 
@@ -119,6 +123,130 @@ fn duplicates(logins: &[Login]) -> Report {
     }
 }
 
+/// How hard a password is to guess, as zxcvbn judges it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Strength {
+    /// 0 (guessed at once) to 4 (strong).
+    score: u8,
+    /// How many tries a guesser needs, roughly.
+    guesses: u64,
+    /// What makes it easy to guess, in a few words that hold nothing of it.
+    reason: String,
+}
+
+/// The lowest score that is not listed as weak.
+const STRONG_ENOUGH: u8 = 3;
+
+/// What a guesser who knows the login would try first: its username, email,
+/// phone, site and name, whole and in their parts.
+fn known(login: &Login) -> Vec<String> {
+    let mut known: Vec<String> = Vec::new();
+    for whole in [&login.username, &login.email, &login.phone, &login.host, &login.name] {
+        let whole = whole.trim().to_lowercase();
+        let parts: Vec<&str> =
+            whole.split(|c: char| !c.is_alphanumeric()).filter(|part| part.chars().count() > 2).collect();
+        for word in std::iter::once(whole.as_str()).chain(parts) {
+            if !word.is_empty() && !known.iter().any(|k| k == word) {
+                known.push(word.into());
+            }
+        }
+    }
+    known
+}
+
+/// Passwords already judged, by a hash of the password and of what is known
+/// of its login: judging one takes about a millisecond, and the apps ask for
+/// the reports at every change. No password is kept here.
+static JUDGED: LazyLock<Mutex<HashMap<[u8; 32], Strength>>> = LazyLock::new(Mutex::default);
+
+fn strength(login: &Login) -> Strength {
+    let known = known(login);
+    let mut hash = Sha256::new();
+    for part in std::iter::once(&login.password).chain(&known) {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    let key: [u8; 32] = hash.finalize().into();
+    if let Some(judged) = JUDGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
+        return judged.clone();
+    }
+    let known: Vec<&str> = known.iter().map(String::as_str).collect();
+    let judged = zxcvbn(&login.password, &known);
+    // What the easiest guess is made of, each kind said once, in the password's order.
+    let mut made_of: Vec<&str> = Vec::new();
+    for piece in judged.sequence() {
+        let kind = match &piece.pattern {
+            // The crate does not let its list of dictionaries out, only their names.
+            MatchPattern::Dictionary(word) => match format!("{:?}", word.dictionary_name).as_str() {
+                "UserInputs" => "the login's own username, site or name",
+                "Passwords" => "a common password",
+                "FemaleNames" | "MaleNames" | "Surnames" => "a name",
+                _ => "a common word",
+            },
+            MatchPattern::Spatial(_) => "a keyboard pattern",
+            MatchPattern::Repeat(_) => "repeated characters",
+            MatchPattern::Sequence(_) => "a run like abc or 123",
+            MatchPattern::Regex(_) => "a year",
+            MatchPattern::Date(_) => "a date",
+            // Whatever is left has no pattern; alone, it is only too short.
+            _ => "a few more characters",
+        };
+        if !made_of.contains(&kind) {
+            made_of.push(kind);
+        }
+    }
+    let reason = if made_of == ["a few more characters"] || made_of.is_empty() {
+        "Too short to be hard to guess".to_string()
+    } else {
+        let said = made_of.join(" plus ");
+        said[..1].to_uppercase() + &said[1..]
+    };
+    let strength = Strength { score: u8::from(judged.score()), guesses: judged.guesses(), reason };
+    JUDGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, strength.clone());
+    strength
+}
+
+/// Logins whose password is easy to guess, the weakest first. A login
+/// without a password has none to judge. No password is in what it says,
+/// only in the logins themselves.
+fn weak(logins: &[Login]) -> Report {
+    let mut found: Vec<(Strength, &Login)> = logins
+        .iter()
+        .filter(|login| !login.password.is_empty())
+        .map(|login| (strength(login), login))
+        .filter(|(strength, _)| strength.score < STRONG_ENOUGH)
+        .collect();
+    found.sort_by_key(|(strength, _)| (strength.score, strength.guesses));
+    let groups: Vec<Group> = found
+        .into_iter()
+        .map(|(strength, login)| Group {
+            title: format!(
+                "{} · score {} of 4",
+                match strength.score {
+                    0 => "Very weak",
+                    1 => "Weak",
+                    _ => "Fair",
+                },
+                strength.score
+            ),
+            detail: format!("{}. Change it for a longer, random one.", strength.reason),
+            logins: vec![login.clone()],
+        })
+        .collect();
+    Report {
+        id: "weak".into(),
+        title: "Weak passwords".into(),
+        about: "Passwords that are easy to guess: short ones, common words, names, dates, keyboard patterns, and ones made of the login's own username or site. Each is scored from 0 to 4 (by zxcvbn); those below 3 are listed, the weakest first."
+            .into(),
+        summary: if groups.is_empty() {
+            "No weak passwords found.".into()
+        } else {
+            format!("{}.", count(groups.len(), "weak password", "weak passwords"))
+        },
+        groups,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +317,57 @@ mod tests {
         let found = report(&replica);
         assert_eq!(found.summary, "3 logins saved more than once.");
         assert!(found.groups[2].detail.contains("different passwords"));
+    }
+
+    #[test]
+    fn weak_passwords_are_found() {
+        let mut replica = Replica::load(crypto::generate_key().unwrap(), std::iter::empty()).unwrap();
+        let report = |replica: &Replica| replica.login_reports().into_iter().find(|r| r.id == "weak").unwrap();
+        assert_eq!(report(&replica).summary, "No weak passwords found.");
+
+        replica.save_login(None, &typed("Fair", "ann", "Summer2024!", "fair.example"), 1).unwrap();
+        replica.save_login(None, &typed("Worst", "ann", "password", "worst.example"), 1).unwrap();
+        replica.save_login(None, &typed("Keys", "ann", "zxcvfr4321", "keys.example"), 1).unwrap();
+        replica.save_login(None, &typed("Own", "annabella", "mybankannabella", "https://mybank.example"), 1).unwrap();
+        replica.save_login(None, &typed("Name", "ann", "jennifer1987", "name.example"), 1).unwrap();
+        replica.save_login(None, &typed("Short", "ann", "k9$Zq", "short.example"), 1).unwrap();
+        // A login with a key for one-time codes is judged like any other.
+        let with_code = Typed { totp: "JBSWY3DPEHPK3PXP".into(), ..typed("Code", "ann", "abc123", "code.example") };
+        replica.save_login(None, &with_code, 1).unwrap();
+        // Nothing to say about these: a strong one, one without a password, a card, one in the bin.
+        replica.save_login(None, &typed("Strong", "ann", "vR7#kq2Lw9!xTz4m", "strong.example"), 1).unwrap();
+        replica.save_login(None, &typed("Words", "ann", "correct horse battery staple", "words.example"), 1).unwrap();
+        replica.save_login(None, &typed("None", "ann", "", "none.example"), 1).unwrap();
+        let binned = replica.save_login(None, &typed("Gone", "x", "password", "gone.example"), 1).unwrap();
+        replica.trash_login(&binned, 2).unwrap();
+
+        let found = report(&replica);
+        assert_eq!(found.summary, "7 weak passwords.");
+        let said: Vec<_> =
+            found.groups.iter().map(|g| (g.logins[0].name.as_str(), g.title.as_str(), g.detail.as_str())).collect();
+        // The weakest first.
+        let scores: Vec<_> = found.groups.iter().map(|g| g.title.clone()).collect();
+        let mut sorted = scores.clone();
+        sorted.sort_by_key(|title| title.chars().find(char::is_ascii_digit));
+        assert_eq!(scores, sorted, "{said:?}");
+        let of = |name: &str| *said.iter().find(|(n, _, _)| *n == name).unwrap_or_else(|| panic!("{name} in {said:?}"));
+        assert_eq!(of("Worst").1, "Very weak · score 0 of 4");
+        assert_eq!(of("Worst").2, "A common password. Change it for a longer, random one.");
+        assert!(of("Fair").2.starts_with("A common password plus a few more characters."), "{said:?}");
+        assert!(of("Name").2.starts_with("A name plus a year."), "{said:?}");
+        assert!(of("Short").2.starts_with("Too short to be hard to guess."), "{said:?}");
+        assert!(of("Keys").2.starts_with("A keyboard pattern"), "{said:?}");
+        assert!(of("Own").2.contains("he login's own username, site or name"), "{said:?}");
+        assert!(found.groups.iter().all(|g| g.logins.len() == 1));
+        let all =
+            serde_json::to_string(&found.groups.iter().map(|g| (&g.title, &g.detail)).collect::<Vec<_>>()).unwrap();
+        for password in ["Summer", "2024", "zxcv", "abc123", "annabella", "jennifer", "1987"] {
+            assert!(!all.contains(password), "no password is in the words");
+        }
+
+        // A password changed for a good one leaves the report.
+        let worst = replica.find_logins("worst")[0].id.clone();
+        replica.save_login(Some(&worst), &typed("Worst", "ann", "hK8$pW3nQz!7Lm2c", "worst.example"), 3).unwrap();
+        assert_eq!(report(&replica).summary, "6 weak passwords.");
     }
 }
