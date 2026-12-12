@@ -69,6 +69,8 @@ pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<
         .route("/v1/login", post(login))
         .route("/v1/logout", post(logout))
         .route("/v1/logout/others", post(logout_others))
+        .route("/v1/sessions", get(sessions))
+        .route("/v1/sessions/{id}/end", post(end_session))
         .route("/v1/account", get(account))
         .route("/v1/password", post(password))
         .route("/v1/totp/setup", post(totp_setup))
@@ -237,13 +239,11 @@ async fn login(
     let address = client_address(&headers, &extensions);
     match app.guarded(&address, &request.username, || app.store.login(&request)) {
         Ok(login) => {
-            app.alert(
-                "new sign-in",
-                &request.username,
-                "A device signed in to your mysync account.",
-                &address,
-                &headers,
-            );
+            let what = match request.device.trim() {
+                "" => "A device signed in to your mysync account.".to_string(),
+                device => format!("A device signed in to your mysync account: {}.", plain(device)),
+            };
+            app.alert("new sign-in", &request.username, &what, &address, &headers);
             Json(login).into_response()
         }
         Err(response) => response,
@@ -260,6 +260,27 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> ApiResult {
 async fn logout_others(State(app): State<App>, headers: HeaderMap) -> ApiResult {
     let (user, _) = app.session(&headers)?;
     app.store.logout_others(user, token(&headers)?)?;
+    Ok(Json(json!({})).into_response())
+}
+
+#[derive(Deserialize)]
+struct SessionsQuery {
+    /// What the device that asks calls itself; kept if it has no name yet.
+    #[serde(default)]
+    device: String,
+}
+
+/// The account's sign-ins, the one that asks first.
+async fn sessions(State(app): State<App>, headers: HeaderMap, Query(query): Query<SessionsQuery>) -> ApiResult {
+    let (user, _) = app.session(&headers)?;
+    let sessions = app.store.sessions(user, token(&headers)?, &query.device)?;
+    Ok(Json(json!({ "sessions": sessions })).into_response())
+}
+
+/// Ends one other sign-in, for a device that is lost or no longer used.
+async fn end_session(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    let (user, _) = app.session(&headers)?;
+    app.store.end_session(user, token(&headers)?, &id)?;
     Ok(Json(json!({})).into_response())
 }
 

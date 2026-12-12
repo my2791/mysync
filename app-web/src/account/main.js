@@ -3,7 +3,7 @@
 // sign-in is the site's: signed in here is signed in to the apps.
 
 import init, { Session } from '../core/mysync_core.js'
-import { accountState, createAccount, maySignOut, signIn, signOut, signOutOthers, signedOutByServer } from '../account.js'
+import { accountState, createAccount, devices, endDevice, maySignOut, signIn, signOut, signOutOthers, signedOutByServer } from '../account.js'
 import { passwordForm, signInForm, twoStepForm } from '../account-forms.js'
 import { h } from '../dom.js'
 import { appMenu } from '../menu.js'
@@ -83,19 +83,68 @@ async function showAccount(session, notice = '') {
     accountState(link).then((state) => setStored(state.items), () => {})
   })
 
-  const othersButton = h('button', { type: 'button' }, 'Sign them out')
+  // Signed out by the server, here or from another device's list.
+  const failed = (error) => {
+    if (error?.status === 401) {
+      signedOutByServer(session)
+      leave('You were signed out. Sign in again.')
+    } else say(error?.message || String(error))
+  }
+
+  // Every sign-in of the account, this browser's first; each of the others
+  // can be ended from here.
+  const deviceList = h('ul.devices', {}, h('li.hint', {}, 'Checking…'))
+  const othersButton = h('button', { type: 'button', hidden: true }, 'Sign out all others')
+  const when = (at) => syncedWhen(at).replace(/^at /, 'today at ')
+  const setDevices = (list) => {
+    // A server from before the list: the others can still be ended together.
+    if (!list) {
+      deviceList.replaceChildren(h('li.hint', {}, 'This server does not list sign-ins yet. For a phone that is lost or a browser left signed in, you can still end every sign-in but this one.'))
+      othersButton.hidden = false
+      return
+    }
+    othersButton.hidden = list.length < 2
+    deviceList.replaceChildren(...list.map((device) => {
+      const used = device.current ? 'in use now' : device.lastUsedAt ? `last used ${when(device.lastUsedAt)}` : 'not used since the server began keeping track'
+      const row = h('li', {},
+        h('span', {},
+          h('strong', {}, device.name, device.current ? h('em', {}, 'This browser') : null),
+          h('span.hint', {}, `Signed in ${when(device.signedInAt)} · ${used}`),
+        ),
+      )
+      if (!device.current) {
+        const button = h('button', { type: 'button', 'aria-label': `Sign out ${device.name}` }, 'Sign out')
+        button.onclick = async () => {
+          if (!confirm(`Sign out ${device.name}?\n\nIt keeps its notes, logins, tasks and contacts, and asks for your password again. This browser stays signed in.`)) return
+          button.disabled = true
+          try {
+            await endDevice(link, device.id)
+            say(`${device.name} is signed out.`)
+            await showDevices()
+          } catch (error) {
+            button.disabled = false
+            failed(error)
+          }
+        }
+        row.append(button)
+      }
+      return row
+    }))
+  }
+  const showDevices = () => devices(link).then(setDevices, (error) => {
+    if (error?.status === 401) return failed(error)
+    deviceList.replaceChildren(h('li.hint', {}, 'Cannot be checked right now.'))
+  })
+
   othersButton.onclick = async () => {
     if (!confirm('Sign out every other device and browser?\n\nThey keep their notes, logins, tasks and contacts, and ask for your password again.')) return
     othersButton.disabled = true
     try {
       await signOutOthers(link)
       say('Your other devices and browsers are signed out. This one stays signed in.')
+      await showDevices()
     } catch (error) {
-      if (error?.status === 401) {
-        signedOutByServer(session)
-        return leave('You were signed out. Sign in again.')
-      }
-      say(error?.message || String(error))
+      failed(error)
     }
     othersButton.disabled = false
   }
@@ -110,8 +159,9 @@ async function showAccount(session, notice = '') {
     h('section', {}, h('span', {}, h('strong', {}, 'Two-step sign-in'), twoStepState), twoStepButton),
     h('section', {}, h('span', {}, h('strong', {}, 'This browser'), synced)),
     h('section', {}, h('span', {}, h('strong', {}, 'On the server'), stored)),
-    h('section', {},
-      h('span', {}, h('strong', {}, 'Other devices'), h('span.hint', {}, 'For a phone that is lost or a browser left signed in: ends every sign-in but this one. If someone may know your password, change it instead.')),
+    h('section.signed-in', {},
+      h('span', {}, h('strong', {}, 'Signed in'), h('span.hint', {}, 'Every device and browser signed in to your account. Sign out a phone that is lost or a browser you no longer use. If someone may know your password, change it instead.')),
+      deviceList,
       othersButton,
     ),
     said,
@@ -125,6 +175,7 @@ async function showAccount(session, notice = '') {
     const state = await accountState(link)
     setTwoStep(state.twoStep)
     setStored(state.items)
+    await showDevices()
   } catch (error) {
     if (error?.status === 401) {
       signedOutByServer(session)

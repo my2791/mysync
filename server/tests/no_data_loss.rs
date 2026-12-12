@@ -34,8 +34,14 @@ fn account(store: &Store) -> i64 {
     let request =
         RegisterRequest { username: "u".into(), kdf, auth_key: auth_key.clone(), wrapped_master_key: "w".into() };
     store.register(&request).unwrap();
-    let login =
-        store.login(&mysync_core::protocol::LoginRequest { username: "u".into(), auth_key, totp: None }).unwrap();
+    let login = store
+        .login(&mysync_core::protocol::LoginRequest {
+            username: "u".into(),
+            auth_key,
+            totp: None,
+            device: String::new(),
+        })
+        .unwrap();
     store.authenticate(&login.token).unwrap()
 }
 

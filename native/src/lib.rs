@@ -130,6 +130,20 @@ pub struct SavedView {
     pub count: u32,
 }
 
+/// One sign-in of the account, for its list of them.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    /// Milliseconds since 1970, by the server's clock.
+    pub signed_in_at: i64,
+    /// To within a few minutes; None when the server has not seen it since
+    /// it began to keep track.
+    pub last_used_at: Option<i64>,
+    /// The sign-in that asked: this device.
+    pub current: bool,
+}
+
 /// The account's settings, the same on every device.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Settings {
@@ -1209,8 +1223,9 @@ pub struct SignIn(Mutex<client::SignIn>);
 #[uniffi::export]
 impl SignIn {
     #[uniffi::constructor]
-    pub fn new(server: String, username: String) -> Arc<SignIn> {
-        Arc::new(SignIn(Mutex::new(client::SignIn::new(&server, &username))))
+    /// `device` is what the account's list of sign-ins calls this one: "iPhone".
+    pub fn new(server: String, username: String, device: String) -> Arc<SignIn> {
+        Arc::new(SignIn(Mutex::new(client::SignIn::new(&server, &username, &device))))
     }
 
     pub fn params_request(&self) -> Request {
@@ -1857,6 +1872,35 @@ impl Session {
     /// Ends every other sign-in of the account; this one stays.
     pub fn logout_others_request(&self) -> Request {
         self.0.logout_others_request().into()
+    }
+
+    /// Asks for the account's sign-ins; read with [`Session::devices`].
+    /// `device` is this device's name, as at signing in.
+    pub fn devices_request(&self, device: String) -> Request {
+        self.0.devices_request(&device).into()
+    }
+
+    /// The account's sign-ins, this one first. None from a server too old
+    /// to keep the list.
+    pub fn devices(&self, response: Response) -> Result<Option<Vec<Device>>> {
+        let devices = self.0.devices(&response.into())?;
+        Ok(devices.map(|devices| {
+            devices
+                .into_iter()
+                .map(|device| Device {
+                    id: device.id,
+                    name: device.name,
+                    signed_in_at: device.signed_in_at,
+                    last_used_at: device.last_used_at,
+                    current: device.current,
+                })
+                .collect()
+        }))
+    }
+
+    /// Ends one other sign-in from the list; the server refuses to end this one.
+    pub fn end_device_request(&self, id: String) -> Request {
+        self.0.end_device_request(&id).into()
     }
 
     pub fn history_request(&self, id: String) -> Request {

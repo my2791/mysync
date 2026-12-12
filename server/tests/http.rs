@@ -201,6 +201,109 @@ async fn signing_out_everywhere_else_ends_the_other_sessions_only() {
 }
 
 #[tokio::test]
+async fn sign_ins_are_listed_and_ended_one_at_a_time_but_never_the_one_in_use() {
+    let app = app(Registration::Open);
+    call(&app, "POST", "/v1/register", None, registration("ada", &[1; 32])).await;
+    let sign_in = |device: &'static str| {
+        let app = app.clone();
+        async move {
+            let mut body = credentials("ada", 1);
+            if !device.is_empty() {
+                body["device"] = json!(device);
+            }
+            call(&app, "POST", "/v1/login", None, body).await.1["token"].as_str().unwrap().to_string()
+        }
+    };
+    let phone = sign_in("iPhone").await;
+    let browser = sign_in("Firefox on macOS\r\n").await;
+    // An app from before devices had names.
+    let old = sign_in("").await;
+    let somebody = signed_in(&app, "grace", 3).await;
+
+    assert_eq!(call(&app, "GET", "/v1/sessions", None, json!({})).await.0, StatusCode::UNAUTHORIZED);
+    let list = |token: String, query: &'static str| {
+        let app = app.clone();
+        async move {
+            let (status, body) = call(&app, "GET", &format!("/v1/sessions{query}"), Some(&token), json!({})).await;
+            assert_eq!(status, StatusCode::OK);
+            body["sessions"].as_array().unwrap().clone()
+        }
+    };
+    let seen = list(phone.clone(), "").await;
+    let names: Vec<(&str, bool)> =
+        seen.iter().map(|s| (s["device"].as_str().unwrap(), s["current"].as_bool().unwrap())).collect();
+    // The one that asks comes first; another account's are not there.
+    assert_eq!(names[0], ("iPhone", true));
+    assert_eq!(names.len(), 3);
+    assert!(names.contains(&("Firefox on macOS", false)) && names.contains(&("", false)));
+    assert!(seen.iter().all(|s| s["created_at"].as_i64() > Some(0) && s["last_used_at"].as_i64() > Some(0)));
+    // What names a sign-in is not what signs it in.
+    assert!(seen.iter().all(|s| s["id"].as_str().unwrap().len() == 24 && s.get("token").is_none()));
+
+    // A sign-in without a name takes the one it gives when it asks; one with a name keeps it.
+    let seen = list(old.clone(), "?device=Safari%20on%20iPad").await;
+    assert_eq!(seen[0]["device"], "Safari on iPad");
+    let old_id = seen[0]["id"].as_str().unwrap().to_string();
+    let seen = list(phone.clone(), "?device=Something%20else").await;
+    assert_eq!(seen[0]["device"], "iPhone");
+    let phone_id = seen[0]["id"].as_str().unwrap().to_string();
+
+    let end = |token: String, id: String| {
+        let app = app.clone();
+        async move { call(&app, "POST", &format!("/v1/sessions/{id}/end"), Some(&token), json!({})).await.0 }
+    };
+    let sync = json!({ "since": 0, "changes": [] });
+    // The one in use is refused, and stays.
+    assert_eq!(end(phone.clone(), phone_id.clone()).await, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&app, "POST", "/v1/sync", Some(&phone), sync.clone()).await.0, StatusCode::OK);
+    // Another account cannot end it either: to it, there is no such sign-in.
+    assert_eq!(end(somebody.clone(), phone_id.clone()).await, StatusCode::OK);
+    assert_eq!(call(&app, "POST", "/v1/sync", Some(&phone), sync.clone()).await.0, StatusCode::OK);
+    assert_eq!(end(String::new(), old_id.clone()).await, StatusCode::UNAUTHORIZED);
+
+    // One other is ended, and only that one; ending it twice is no error.
+    assert_eq!(end(phone.clone(), old_id.clone()).await, StatusCode::OK);
+    assert_eq!(end(phone.clone(), old_id).await, StatusCode::OK);
+    assert_eq!(call(&app, "POST", "/v1/sync", Some(&old), sync.clone()).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&app, "POST", "/v1/sync", Some(&browser), sync.clone()).await.0, StatusCode::OK);
+    assert_eq!(call(&app, "POST", "/v1/sync", Some(&somebody), sync).await.0, StatusCode::OK);
+    assert_eq!(list(phone, "").await.len(), 2);
+}
+
+#[test]
+fn sessions_from_before_the_list_stay_signed_in_and_get_listed() {
+    let dir = std::env::temp_dir().join(format!("mysync-sessions-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mysync.sqlite");
+    let auth_key = [1; 32];
+    let token = {
+        let store = Store::open(&path, Registration::Open).unwrap();
+        store.register(&serde_json::from_value(registration("ada", &auth_key)).unwrap()).unwrap();
+        store.login(&serde_json::from_value(credentials("ada", 1)).unwrap()).unwrap().token
+    };
+    // The database as the program before this one left it.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN id;
+             ALTER TABLE sessions DROP COLUMN device;
+             ALTER TABLE sessions DROP COLUMN last_used_at;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, Registration::Open).unwrap();
+    let user = store.authenticate(&token).unwrap();
+    let sessions = store.sessions(user, &token, "").unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!((sessions[0].device.as_str(), sessions[0].current, sessions[0].id.len()), ("", true, 24));
+    // Using it was just noted.
+    assert!(sessions[0].last_used_at > 0);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_new_password_replaces_the_old_and_ends_other_sessions() {
     let app = app(Registration::Open);
     let here = signed_in(&app, "ada", 1).await;

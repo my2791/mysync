@@ -76,8 +76,9 @@ its records on the device, unsent changes included; without the key nobody
 can read them, and signing in again brings them back.
 
 All the apps open the same account screen from their settings: changing the
-password, two-step sign-in, signing out and signing the other devices out
-are there and nowhere else. Each
+password, two-step sign-in, the list of every device and browser signed in
+(each of the others can be signed out from it, or all of them at once) and
+signing out are there and nowhere else. Each
 app syncs once more when it leaves the screen.
 
 While an app is out of sight it syncs now and then by iOS's background

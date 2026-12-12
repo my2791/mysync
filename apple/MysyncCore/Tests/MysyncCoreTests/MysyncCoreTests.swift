@@ -146,6 +146,25 @@ final class MysyncCoreTests: XCTestCase {
         XCTAssertTrue(try restarted.tasksDue(today: "2026-12-01").map(\.id).contains(fee))
         XCTAssertTrue(restarted.tasksOpen().map(\.id).contains(fee))
 
+        // The account lists its sign-ins, this one first; another is ended
+        // from the list, this one cannot be.
+        let lost = Session(info: try await signIn(server, username, password))
+        let list = await send(session.devicesRequest(device: "Swift test"))
+        let listed = try XCTUnwrap(try session.devices(response: list))
+        XCTAssertTrue(listed.count >= 2)
+        XCTAssertTrue(listed[0].current)
+        XCTAssertEqual(listed[0].name, "Swift test")
+        XCTAssertEqual(listed.filter(\.current).count, 1)
+        let refused = await send(session.endDeviceRequest(id: listed[0].id))
+        XCTAssertEqual(refused.status, 400)
+        let lostList = await send(lost.devicesRequest(device: ""))
+        let lostOnes = try XCTUnwrap(try lost.devices(response: lostList))
+        try check(response: await send(session.endDeviceRequest(id: lostOnes[0].id)))
+        let lostNow = await send(lost.accountRequest())
+        XCTAssertEqual(lostNow.status, 401)
+        let hereNow = await send(session.accountRequest())
+        XCTAssertEqual(hereNow.status, 200)
+
         // Signed out, the device is told so, and keeps its notes.
         try check(response: await send(session.logoutRequest()))
         do {
@@ -158,7 +177,7 @@ final class MysyncCoreTests: XCTestCase {
     }
 
     private func signIn(_ server: String, _ username: String, _ password: String) async throws -> SessionInfo {
-        let steps = SignIn(server: server, username: username)
+        let steps = SignIn(server: server, username: username, device: "Swift test")
         let params = await send(steps.paramsRequest())
         let login = await send(try steps.loginRequest(password: password, code: "", params: params))
         return try steps.session(login: login)

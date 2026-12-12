@@ -1,6 +1,6 @@
 // Accounts: the steps are the core's (client.rs); this carries them out.
 
-import { SignIn, check, register_request, registration_open, registration_request } from './core/mysync_core.js'
+import { SignIn, browser_name, check, register_request, registration_open, registration_request } from './core/mysync_core.js'
 import { core, send } from './api.js'
 import { deleteRecords, forgetRepoCache, forgetSynced, loadSession, saveSession, setUnsent, unsentIn } from './storage.js'
 
@@ -8,12 +8,15 @@ import { deleteRecords, forgetRepoCache, forgetSynced, loadSession, saveSession,
 // runs; this lets a "working" message appear first.
 const nextFrame = () => new Promise((resolve) => setTimeout(resolve, 30))
 
+/** What the account's list of sign-ins calls this browser: "Firefox on macOS". */
+const deviceName = () => browser_name(navigator.userAgent)
+
 /**
  * `code` is the one from the authenticator app. Where it is needed and
  * missing, the error has `data.code_required`.
  */
 export async function signIn(server, username, password, code = '') {
-  const steps = new SignIn(server, username)
+  const steps = new SignIn(server, username, deviceName())
   try {
     const params = await send(steps.params_request())
     await nextFrame()
@@ -75,6 +78,21 @@ export async function twoStepDisable(link, code) {
  */
 export async function signOutOthers(link) {
   const answer = await send(link.logout_others_request())
+  core(() => check(answer))
+}
+
+/**
+ * The account's sign-ins, this browser's first: `[{ id, name, signedInAt,
+ * lastUsedAt, current }]`; null from a server too old to keep the list.
+ */
+export async function devices(link) {
+  const answer = await send(link.devices_request(deviceName()))
+  return JSON.parse(core(() => link.devices(answer)))
+}
+
+/** Ends one other sign-in from the list. That device keeps what it holds. */
+export async function endDevice(link, id) {
+  const answer = await send(link.end_device_request(id))
   core(() => check(answer))
 }
 

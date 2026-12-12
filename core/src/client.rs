@@ -8,7 +8,9 @@
 use crate::contacts::{self, Contact};
 use crate::crypto::{self, KdfParams};
 use crate::notes::Note;
-use crate::protocol::{LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, SyncResponse};
+use crate::protocol::{
+    LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, SessionEntry, SyncResponse,
+};
 use crate::vault::{self, Login};
 use crate::{Replica, SyncOutcome};
 use serde::{Deserialize, Serialize};
@@ -155,6 +157,65 @@ pub fn registration_open(response: &Response) -> bool {
     response.read::<Value>().is_ok_and(|info| info.get("registration_open") == Some(&Value::Bool(true)))
 }
 
+/// What to call a browser in the account's list of sign-ins, from what it
+/// says of itself (its `User-Agent`): "Firefox on macOS". Browsers dress up
+/// as one another, so the order of the checks matters.
+pub fn browser_name(user_agent: &str) -> String {
+    let has = |word: &str| user_agent.contains(word);
+    let browser = if has("Firefox/") || has("FxiOS/") {
+        "Firefox"
+    } else if has("Edg/") || has("EdgiOS/") || has("EdgA/") {
+        "Edge"
+    } else if has("OPR/") {
+        "Opera"
+    } else if has("Chrome/") || has("CriOS/") || has("Chromium/") {
+        "Chrome"
+    } else if has("Safari/") {
+        "Safari"
+    } else {
+        "Browser"
+    };
+    let system = if has("iPhone") {
+        "iPhone"
+    } else if has("iPad") {
+        "iPad"
+    } else if has("Android") {
+        "Android"
+    } else if has("Mac OS X") || has("Macintosh") {
+        "macOS"
+    } else if has("Windows") {
+        "Windows"
+    } else if has("CrOS") {
+        "ChromeOS"
+    } else if has("Linux") || has("X11") {
+        "Linux"
+    } else {
+        ""
+    };
+    if system.is_empty() {
+        browser.into()
+    } else {
+        format!("{browser} on {system}")
+    }
+}
+
+/// One sign-in of the account, for its list of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    /// Names the sign-in to [`Session::end_device_request`].
+    pub id: String,
+    /// What to show it as.
+    pub name: String,
+    /// When it signed in: milliseconds since 1970, by the server's clock.
+    pub signed_in_at: i64,
+    /// When it last reached the server, to within a few minutes. None when
+    /// the server has not seen it since it began to keep track.
+    pub last_used_at: Option<i64>,
+    /// The sign-in that asked: this device.
+    pub current: bool,
+}
+
 /// The fewest characters a password may have.
 const PASSWORD_CHARS: usize = 10;
 
@@ -189,12 +250,20 @@ pub fn register_request(server: &str, username: &str, password: &str) -> Result<
 pub struct SignIn {
     server: String,
     username: String,
+    device: String,
     wrap_key: Option<crypto::Key>,
 }
 
 impl SignIn {
-    pub fn new(server: &str, username: &str) -> SignIn {
-        SignIn { server: server_url(server), username: tidy_username(username), wrap_key: None }
+    /// `device` is what the account's list of sign-ins will call this one:
+    /// "iPhone", or what [`browser_name`] makes of a browser.
+    pub fn new(server: &str, username: &str, device: &str) -> SignIn {
+        SignIn {
+            server: server_url(server),
+            username: tidy_username(username),
+            device: device.trim().into(),
+            wrap_key: None,
+        }
     }
 
     pub fn params_request(&self) -> Request {
@@ -213,6 +282,7 @@ impl SignIn {
             username: self.username.clone(),
             auth_key: crypto::encode(&keys.auth_key),
             totp: (!code.is_empty()).then(|| code.into()),
+            device: self.device.clone(),
         };
         Request::post(&self.server, "/v1/login", &login)
     }
@@ -399,6 +469,40 @@ impl Session {
         Request { method: "POST", ..self.get("/v1/logout/others") }
     }
 
+    /// Asks for the account's sign-ins; read with [`Session::devices`].
+    /// `device` is this device's name, as at signing in: a sign-in older
+    /// than the list has none, and takes this one.
+    pub fn devices_request(&self, device: &str) -> Request {
+        self.get(&format!("/v1/sessions?device={}", percent_encode(device.trim())))
+    }
+
+    /// The account's sign-ins, this one first. None from a server too old
+    /// to keep the list.
+    pub fn devices(&self, response: &Response) -> Result<Option<Vec<Device>>> {
+        #[derive(Deserialize)]
+        struct Answer {
+            sessions: Vec<SessionEntry>,
+        }
+        if response.status == 404 || response.status == 405 {
+            return Ok(None);
+        }
+        let devices = response.read::<Answer>()?.sessions.into_iter().map(|entry| Device {
+            id: entry.id,
+            name: if entry.device.trim().is_empty() { "Unnamed device".into() } else { entry.device },
+            signed_in_at: entry.created_at,
+            last_used_at: (entry.last_used_at > 0).then_some(entry.last_used_at),
+            current: entry.current,
+        });
+        Ok(Some(devices.collect()))
+    }
+
+    /// Ends one other sign-in from the list. That device keeps what it
+    /// holds and sends it after signing in again. The server refuses to end
+    /// the sign-in that asks.
+    pub fn end_device_request(&self, id: &str) -> Request {
+        Request { method: "POST", ..self.get(&format!("/v1/sessions/{}/end", percent_encode(id))) }
+    }
+
     /// Every version of a note the server has; read with [`Session::history`].
     pub fn history_request(&self, id: &str) -> Request {
         self.get(&format!("/v1/items/{}/revisions", percent_encode(id)))
@@ -562,9 +666,65 @@ mod tests {
         assert_eq!(server_url(" sync.example.org// "), "https://sync.example.org");
         assert_eq!(server_url("HTTP://localhost:3100"), "HTTP://localhost:3100");
         assert_eq!(server_url(" "), "");
-        let request = SignIn::new("s.example/", " Dà vide ").params_request();
+        let request = SignIn::new("s.example/", " Dà vide ", "").params_request();
         assert_eq!(request.url, "https://s.example/v1/auth/params?username=d%C3%A0%20vide");
         assert_eq!((request.method, request.token, request.body), ("GET", None, None));
+    }
+
+    #[test]
+    fn browsers_are_named_for_the_list_of_sign_ins() {
+        let name = browser_name;
+        assert_eq!(
+            name("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0"),
+            "Firefox on macOS"
+        );
+        assert_eq!(
+            name("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15"),
+            "Safari on macOS"
+        );
+        assert_eq!(
+            name("Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Mobile/15E148 Safari/604.1"),
+            "Safari on iPhone"
+        );
+        assert_eq!(
+            name("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0"),
+            "Edge on Windows"
+        );
+        assert_eq!(
+            name("Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36"),
+            "Chrome on Android"
+        );
+        assert_eq!(
+            name(
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+            ),
+            "Chrome on Linux"
+        );
+        assert_eq!(name(""), "Browser");
+    }
+
+    #[test]
+    fn the_list_of_sign_ins_is_read() {
+        let session = session();
+        let request = session.devices_request(" Firefox on macOS ");
+        assert_eq!(request.url, "https://s.example/v1/sessions?device=Firefox%20on%20macOS");
+        assert_eq!((request.method, request.token.as_deref()), ("GET", Some("t")));
+        let end = session.end_device_request("ab/c");
+        assert_eq!((end.method, end.url.as_str()), ("POST", "https://s.example/v1/sessions/ab%2Fc/end"));
+        let body = json!({ "sessions": [
+            { "id": "a", "device": "iPhone", "created_at": 5, "last_used_at": 9, "current": true },
+            { "id": "b", "device": " ", "created_at": 3, "last_used_at": 0, "current": false },
+        ] });
+        let devices = session.devices(&answer(200, &body.to_string())).unwrap().unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!((devices[0].name.as_str(), devices[0].last_used_at, devices[0].current), ("iPhone", Some(9), true));
+        assert_eq!(
+            (devices[1].name.as_str(), devices[1].last_used_at, devices[1].current),
+            ("Unnamed device", None, false)
+        );
+        // A server from before the list.
+        assert_eq!(session.devices(&answer(404, "")).unwrap(), None);
+        assert!(session.devices(&answer(401, "{}")).is_err());
     }
 
     #[test]

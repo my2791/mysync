@@ -23,6 +23,18 @@ struct Account {
         try check(response: await send(session.logoutOthersRequest()))
     }
 
+    /// Every sign-in of the account, this device's first; nil from a server
+    /// too old to keep the list.
+    func devices() async throws -> [Device]? {
+        try session.devices(response: await send(session.devicesRequest(device: deviceName)))
+    }
+
+    /// Ends one other sign-in from the list. That device keeps what it
+    /// holds; the server refuses to end the one this device uses.
+    func endDevice(_ device: Device) async throws {
+        try check(response: await send(session.endDeviceRequest(id: device.id)))
+    }
+
     /// What the server says of the account: whether two-step sign-in is on,
     /// and how many items it holds (nil from a server too old to say).
     func state() async throws -> (twoStep: Bool, items: UInt64?) {
@@ -69,6 +81,11 @@ struct AccountView: View {
     @State private var confirmingSignOut = false
     @State private var confirmingOthers = false
     @State private var othersProblem = ""
+    /// The account's sign-ins, this device's first; nil until the server
+    /// has said, and from a server too old to keep the list.
+    @State private var devices: [Device]?
+    /// The sign-in about to be ended, while the question is up.
+    @State private var ending: Device?
     /// When each app last synced on this device.
     @State private var synced: [SyncedApp: Date] = [:]
 
@@ -129,14 +146,37 @@ struct AccountView: View {
                 }
             }
             Section {
-                Button {
-                    confirmingOthers = true
-                } label: {
-                    Label("Sign out other devices", systemImage: "iphone.slash")
+                ForEach(devices ?? [], id: \.id) { device in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(device.name)
+                            Text(deviceLine(device))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if device.current {
+                            Text("This device").font(.footnote).foregroundStyle(Color.mysync)
+                        } else {
+                            // The one in use has no button: it is not ended from the list.
+                            Button("Sign out") { ending = device }
+                                .buttonStyle(.bordered)
+                                .accessibilityLabel("Sign out \(device.name)")
+                        }
+                    }
                 }
+                if devices.map({ $0.count > 1 }) ?? true {
+                    Button {
+                        confirmingOthers = true
+                    } label: {
+                        Label("Sign out all other devices", systemImage: "iphone.slash")
+                    }
+                }
+            } header: {
+                Text("Signed in")
             } footer: {
                 Text(othersProblem.isEmpty
-                    ? "For a phone that is lost or a browser left signed in: ends every sign-in but this one. If someone may know your password, change it instead."
+                    ? "Every device and browser signed in to your account. Sign out a phone that is lost or a browser you no longer use. If someone may know your password, change it instead."
                     : othersProblem)
             }
             Section {
@@ -164,7 +204,18 @@ struct AccountView: View {
         } message: {
             Text("They keep their notes, logins and tasks, and ask for your password again. This device stays signed in.")
         }
+        .alert(
+            "Sign out \(ending?.name ?? "")?",
+            isPresented: Binding(get: { ending != nil }, set: { if !$0 { ending = nil } }),
+            presenting: ending
+        ) { device in
+            Button("Sign out", role: .destructive) { Task { await end(device) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("It keeps its notes, logins and tasks, and asks for your password again. This device stays signed in.")
+        }
         .task { await checkTwoStep() }
+        .task { await checkDevices() }
         .task {
             // The app syncs while the screen is open: it follows.
             while !Task.isCancelled {
@@ -179,9 +230,37 @@ struct AccountView: View {
             try await account.signOutOthers()
             othersProblem = ""
             finished("Your other devices are signed out.")
+            await checkDevices()
         } catch {
             othersProblem = "That did not work (\(words(error)))."
         }
+    }
+
+    private func end(_ device: Device) async {
+        do {
+            try await account.endDevice(device)
+            othersProblem = ""
+            finished("\(device.name) is signed out.")
+            await checkDevices()
+        } catch {
+            othersProblem = "That did not work (\(words(error)))."
+        }
+    }
+
+    /// The list stays as it was when the server cannot be asked.
+    private func checkDevices() async {
+        if let listed = try? await account.devices() { devices = listed }
+    }
+
+    /// When a sign-in began and when it was last used, in one line.
+    private func deviceLine(_ device: Device) -> String {
+        let when = { (at: Int64) -> String in
+            let said = syncedWhen(Date(timeIntervalSince1970: Double(at) / 1000))
+            return said.hasPrefix("at ") ? "today \(said)" : said
+        }
+        let used = device.current ? "in use now"
+            : device.lastUsedAt.map { "last used \(when($0))" } ?? "not used since the server began keeping track"
+        return "Signed in \(when(device.signedInAt)) · \(used)"
     }
 
     private func finished(_ text: String) {
