@@ -1,0 +1,70 @@
+@import '../style.css';
+
+select { font: inherit; color: var(--text); border: 1px solid var(--line); background: var(--bg); border-radius: 8px; padding: 0.5rem 0.7rem; }
+.sidebar .bar input[type='search'] { flex: 1; padding: 0.4rem 0.7rem; }
+.sidebar footer .link { text-decoration: none; }
+
+/* The sidebar: what to show, then whose repositories they are. */
+.lists { flex: 1; min-height: 0; overflow-y: auto; }
+.lists .notes { flex: none; overflow: visible; }
+.filters .title { display: flex; justify-content: space-between; gap: 0.5rem; font-weight: 500; }
+.filters .selected .title { font-weight: 600; }
+.filters .count { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+.section { margin: 0.9rem 1rem 0.2rem; font-size: 0.75rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+.accounts .meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.accounts .meta.problem { color: var(--danger); white-space: normal; }
+.add { padding: 0.4rem 1rem 0.8rem; }
+.add button { font-size: 0.85rem; background: var(--bg); }
+
+/* The list is always there beside the sidebar; on a phone the two take turns. */
+@media (min-width: 721px) {
+  .shell[data-open='list'] .pane { display: flex; }
+}
+.heading-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.updated { font-size: 0.85rem; color: var(--muted); white-space: nowrap; }
+.banner p { margin: 0; }
+.banner p + p { margin-top: 0.3rem; }
+.banner .link { color: inherit; }
+
+.repos { flex: 1; min-height: 0; overflow-y: auto; padding: 1rem; display: flex; flex-direction: column; gap: 0.7rem; }
+.repos > * { width: 100%; max-width: 54rem; margin: 0 auto; flex-shrink: 0; }
+.nothing { color: var(--muted); padding: 1rem 0; }
+.welcome { display: flex; flex-direction: column; align-items: flex-start; gap: 0.8rem; padding: 8dvh 0 0; max-width: 34rem; }
+.welcome h2 { margin: 0; font-size: 1.4rem; letter-spacing: -0.01em; }
+.welcome p { margin: 0; }
+
+.repo { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
+.repo > header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.2rem 0.7rem; padding: 0.6rem 0.85rem; }
+.repo h3 { margin: 0; font-size: 1.05rem; overflow-wrap: anywhere; }
+.state { font-size: 0.85rem; color: var(--muted); }
+.state::before { content: '●'; margin-right: 0.35rem; color: var(--accent); }
+.state[data-state='behind'] { color: var(--warn-text); }
+.state[data-state='behind']::before, .state[data-state='missing']::before { color: #c98a00; }
+
+.copy { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr) auto; gap: 0.2rem 0.8rem; align-items: start; padding: 0.55rem 0.85rem; border-top: 1px solid var(--line); font-size: 0.9rem; }
+.copy .where { font-weight: 600; overflow-wrap: anywhere; }
+.copy .what { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; }
+.copy .path { overflow-wrap: anywhere; }
+.copy a { color: var(--accent); }
+.copy .tag { margin-left: 0.4rem; font-size: 0.75rem; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 0.4rem; }
+.copy .commit { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copy .commit.none { color: var(--muted); }
+.copy code { font: 0.85em var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 0.25rem; }
+.copy .facts { display: flex; flex-wrap: wrap; gap: 0 0.4rem; font-size: 0.8rem; color: var(--muted); }
+.copy .facts > span + span::before { content: '· '; }
+.copy .facts .requests { color: var(--text); }
+.copy .marks { display: flex; flex-direction: column; align-items: flex-end; gap: 0.25rem; }
+.mark { font-size: 0.75rem; font-weight: 600; border-radius: 999px; padding: 0.05rem 0.55rem; white-space: nowrap; border: 1px solid var(--line); color: var(--muted); background: var(--bg); }
+.mark[data-kind='behind'], .mark[data-kind='empty'], .mark[data-kind='missing'], .mark[data-kind='differs'], .mark[data-kind='running'] { background: var(--warn-bg); color: var(--warn-text); border-color: transparent; }
+.mark[data-kind='failed'] { color: var(--danger); border-color: currentColor; }
+.mark[data-kind='newest'], .mark[data-kind='passed'] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+
+dialog.settings .fields .actions { display: flex; gap: 0.5rem; align-items: center; }
+dialog.settings .fields .message:empty { display: none; }
+.signin .link { align-self: flex-start; font-size: 0.9rem; }
+
+@media (max-width: 720px) {
+  .copy { grid-template-columns: minmax(0, 1fr) auto; }
+  .copy .where { grid-column: 1 / -1; }
+  .updated { display: none; }
+}
