@@ -145,6 +145,47 @@ Keychain group, the App Group and AutoFill Credential Provider. Without
 the App Group (an unsigned build, or a team that cannot register it) the
 vault works as before and the extension says to open myvault first.
 
+### A shell on an SSH key's server
+
+An SSH key in the vault that names a server has a **Connect** button: it
+opens a terminal on that server inside myvault, signed in with the entry's
+private key. The connection goes from the iPhone or iPad straight to the
+server; nothing of it passes through the mysync server, and the key stays in
+the app. (On the web there is no such shell: a web page cannot open a
+connection to port 22, so the web vault keeps its `ssh://` link and the
+command to copy.)
+
+- The key must be in OpenSSH's format, Ed25519 (what the vault makes) or
+  ECDSA P-256/P-384. **RSA keys are not signed with**, and the server must
+  have an Ed25519 or ECDSA key of its own and a reasonably current
+  OpenSSH: the SSH library speaks nothing older. A key behind a passphrase
+  works; the passphrase is asked for at every connect and kept nowhere.
+  Signing in with a password is not offered.
+- The first time, the server's key is shown by its fingerprint (as `ssh`
+  does) and asked about. Once trusted it is kept in the entry, in the line
+  **Server key**, and so on every device; a server that then shows another
+  key is refused. After setting a server up anew, empty that line. The line
+  can also be filled in by hand beforehand, with the server's
+  `/etc/ssh/ssh_host_ed25519_key.pub`.
+- Over the keyboard is a row with Esc, Ctrl, Tab and the arrows. Text a
+  server asks to put on the clipboard is not put there.
+- The shell lives while it is on the screen: closing it, or the vault
+  locking (a minute out of sight), ends it, and iOS cuts the connection of
+  an app in the background sooner or later anyway. For work that must
+  survive that, run `tmux` or `screen` on the server.
+- "Open in another SSH app" is what Connect used to do: it hands
+  `ssh://user@host` to an SSH app, which needs its own copy of the key.
+
+Two libraries do the work, both fetched by Xcode (Swift Package Manager)
+at a fixed version, for the Myvault target only: Apple's
+[SwiftNIO SSH](https://github.com/apple/swift-nio-ssh) 0.15.4 (Apache 2.0;
+it brings Apple's swift-nio, swift-crypto and swift-atomics, also Apache
+2.0) for the SSH, and [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm)
+1.5.1 (MIT) for the terminal. `Vault/SSHSession.swift` is the connection,
+`Vault/SSHShell.swift` the screen, `Vault/SSHTerminalView.swift` the one
+file that knows SwiftTerm. The first build after this fetches them, so it
+needs the internet once.
+
 The tasks app opens on what is due today, and what shows from today or a day before. A tick can be taken back for a few
 seconds, also for a task that repeats. It does not alert: what is due shows
 when the app is opened.

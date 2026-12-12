@@ -69,7 +69,7 @@ struct LoginEditView: View {
                                 }
                             } else {
                                 LabeledContent(detail.label) {
-                                    TextField(detail.label, text: $detail.value, prompt: Text(detail.key == "port" ? "22" : detail.key.hasPrefix("passport") && detail.key != "passportNumber" ? "2031-04-30" : ""))
+                                    TextField(detail.label, text: $detail.value, prompt: Text(detail.key == "port" ? "22" : detail.key == "hostKey" ? "Filled in on first connect" : detail.key.hasPrefix("passport") && detail.key != "passportNumber" ? "2031-04-30" : ""))
                                         .font(detail.secret ? .body.monospaced() : .body)
                                         .multilineTextAlignment(.trailing)
                                         .keyboardType(detail.key == "port" ? .numberPad : .default)
@@ -100,7 +100,7 @@ struct LoginEditView: View {
                             if case let .success(url) = result { readKey(url) }
                         }
                     } footer: {
-                        Text("A new pair is Ed25519. For a key you already have, choose its private key file or paste it: its public key is filled in when you save. Add the public key to the server’s authorized_keys.")
+                        Text("A new pair is Ed25519. For a key you already have, choose its private key file or paste it: its public key is filled in when you save. Add the public key to the server’s authorized_keys. The server key is the server’s own: Connect asks about it the first time and keeps it here.")
                     }
                 }
                 if isLogin {

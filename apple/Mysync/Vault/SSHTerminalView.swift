@@ -1,0 +1,69 @@
+import SwiftTerm
+import SwiftUI
+import UIKit
+
+/// The terminal a shell shows in: SwiftTerm's view, which draws what the
+/// server sends and turns the keyboard (with a row of Esc, Ctrl, Tab and
+/// arrows over it) into what a terminal sends. This file only ties it to
+/// the shell (`SSHShell`); it is the one file that knows SwiftTerm.
+struct SSHTerminalView: UIViewRepresentable {
+    let shell: SSHShell
+
+    func makeCoordinator() -> Wires { Wires(shell: shell) }
+
+    func makeUIView(context: Context) -> TerminalView {
+        let view = TerminalView(frame: .zero)
+        view.terminalDelegate = context.coordinator
+        view.nativeBackgroundColor = .black
+        view.nativeForegroundColor = UIColor(white: 0.92, alpha: 1)
+        view.backgroundColor = .black
+        // What the server sent before the view was there, and from now on.
+        shell.show = { [weak view] bytes in view?.feed(byteArray: bytes[...]) }
+        // The keyboard comes up by itself: a terminal is for typing.
+        DispatchQueue.main.async { [weak view] in _ = view?.becomeFirstResponder() }
+        return view
+    }
+
+    func updateUIView(_ view: TerminalView, context: Context) {}
+
+    static func dismantleUIView(_ view: TerminalView, coordinator: Wires) {
+        coordinator.shell.show = nil
+    }
+
+    /// What the terminal has to say, passed on to the shell.
+    final class Wires: NSObject, TerminalViewDelegate {
+        let shell: SSHShell
+
+        init(shell: SSHShell) {
+            self.shell = shell
+        }
+
+        func send(source: TerminalView, data: ArraySlice<UInt8>) {
+            let bytes = Array(data)
+            // The view calls on the main thread; said this way, the compiler knows too.
+            DispatchQueue.main.async { [shell] in shell.type(bytes) }
+        }
+
+        func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+            DispatchQueue.main.async { [shell] in shell.resized(columns: newCols, rows: newRows) }
+        }
+
+        func setTerminalTitle(source: TerminalView, title: String) {}
+
+        func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+
+        func scrolled(source: TerminalView, position: Double) {}
+
+        /// A link a program on the server marked as one: only web pages are opened.
+        func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+            guard let url = URL(string: link), url.scheme == "https" || url.scheme == "http" else { return }
+            UIApplication.shared.open(url)
+        }
+
+        /// A server may ask to put text on the clipboard. It is not let: the
+        /// clipboard is where passwords pass.
+        func clipboardCopy(source: TerminalView, content: Data) {}
+
+        func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    }
+}
