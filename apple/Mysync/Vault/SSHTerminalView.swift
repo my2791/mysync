@@ -11,7 +11,7 @@ struct SSHTerminalView: UIViewRepresentable {
 
     func makeCoordinator() -> Wires { Wires(shell: shell) }
 
-    func makeUIView(context: Context) -> TerminalView {
+    func makeUIView(context: Context) -> UIView {
         let view = TerminalView(frame: .zero)
         view.terminalDelegate = context.coordinator
         view.nativeBackgroundColor = .black
@@ -21,12 +21,33 @@ struct SSHTerminalView: UIViewRepresentable {
         shell.show = { [weak view] bytes in view?.feed(byteArray: bytes[...]) }
         // The keyboard comes up by itself: a terminal is for typing.
         DispatchQueue.main.async { [weak view] in _ = view?.becomeFirstResponder() }
-        return view
+
+        // The terminal ends where the keyboard begins, and the keyboard
+        // begins with the row of keys over it. With a keyboard attached to
+        // an iPad that row is all there is of it, at the foot of the screen,
+        // and the screen's own way of making room does not count it: the
+        // last line lay under the row. The system's guide for the keyboard
+        // does count it (and the home indicator, when there is no keyboard).
+        let holder = UIView()
+        holder.backgroundColor = .black
+        view.translatesAutoresizingMaskIntoConstraints = false
+        holder.addSubview(view)
+        let toFoot = view.bottomAnchor.constraint(equalTo: holder.bottomAnchor)
+        toFoot.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            view.topAnchor.constraint(equalTo: holder.topAnchor),
+            view.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+            view.bottomAnchor.constraint(lessThanOrEqualTo: holder.bottomAnchor),
+            view.bottomAnchor.constraint(lessThanOrEqualTo: holder.keyboardLayoutGuide.topAnchor),
+            toFoot,
+        ])
+        return holder
     }
 
-    func updateUIView(_ view: TerminalView, context: Context) {}
+    func updateUIView(_ view: UIView, context: Context) {}
 
-    static func dismantleUIView(_ view: TerminalView, coordinator: Wires) {
+    static func dismantleUIView(_ view: UIView, coordinator: Wires) {
         coordinator.shell.show = nil
     }
 
