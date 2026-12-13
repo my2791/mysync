@@ -218,3 +218,58 @@ test('warn before leaving an unprotected edit or dirty form and stop warning aft
   await client.writes
   assert.ok(leave())
 })
+
+test('damaged recovery data cannot block startup or replace good records', t => {
+  const { client, markers } = setup(t)
+  const log = () => recoveryLog(client.session, client.app)
+  assert.ok(log().replace(first))
+  const [key] = markers.keys()
+  const disk = [['a', 'committed']]
+  for (const bad of ['{', 'null', '{}', '[null]', '{"id":"x","ops":[{"key":"a"}]}']) {
+    markers.set(key, bad)
+    const reopened = log()
+    assert.deepEqual(reopened.overlay(disk), disk)
+    assert.deepEqual(reopened.ops, [])
+    assert.ok(reopened.replace(second))
+    assert.deepEqual(log().ops, second)
+  }
+})
+
+test('a failed backup replacement cannot undo a newer committed edit', t => {
+  const { client } = setup(t)
+  const log = committed => recoveryLog(client.session, client.app, committed)
+  const writer = log()
+  assert.ok(writer.replace(first))
+  t.mock.method(localStorage, 'setItem', () => { throw Error('quota exceeded') })
+  assert.equal(writer.replace([{ key: 'a', value: 'newer' }]), false)
+  // Before the transaction commits the earlier backup is still useful.
+  assert.deepEqual(log().ops, first)
+  // After commit, simulate a crash before localStorage cleanup.
+  const reopened = log(writer.id)
+  const disk = [['a', 'newer'], ['meta', 'cursor2']]
+  assert.deepEqual(reopened.overlay(disk), disk)
+  assert.deepEqual(reopened.ops, [])
+})
+
+test('a new tab can resume backups after the previous tab clears its copy', t => {
+  const { client } = setup(t)
+  const log = () => recoveryLog(client.session, client.app)
+  const previous = log()
+  assert.ok(previous.replace(first))
+  const current = log()
+  assert.ok(previous.replace([]))
+  assert.ok(current.replace(second))
+  assert.deepEqual(log().ops, second)
+  assert.equal(previous.replace(first), false)
+  assert.deepEqual(log().ops, second)
+})
+
+test('an earlier array-format backup remains recoverable after the update', t => {
+  const { client, markers } = setup(t)
+  const log = () => recoveryLog(client.session, client.app)
+  assert.ok(log().replace(first))
+  const [key] = markers.keys()
+  markers.set(key, JSON.stringify(second))
+  assert.deepEqual(log().ops, second)
+  assert.deepEqual(log().ops, second)
+})

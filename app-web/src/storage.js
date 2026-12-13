@@ -112,15 +112,40 @@ const databaseName = ({ server, username }, app) => `${app}:${username}@${new UR
 
 const recoveryKey = (session, app) => 'mysync.recovery.' + databaseName(session, app)
 
+// Kept in the same transaction as the records, outside the core's key space.
+const COMMITTED = 'web:committed-recovery'
+
+function readBackup(saved) {
+  if (!saved) return null
+  try {
+    const parsed = JSON.parse(saved)
+    // The first version of the recovery log stored a bare array.
+    const backup = Array.isArray(parsed) ? { id: 'legacy', ops: parsed } : parsed
+    if (!backup || typeof backup.id !== 'string' || !backup.id || !Array.isArray(backup.ops)) return null
+    for (const op of backup.ops) {
+      if (!op || typeof op.key !== 'string' || op.key === COMMITTED) return null
+      if (op.value !== null && typeof op.value !== 'string') return null
+    }
+    return backup
+  } catch {
+    // A truncated copy must not keep the intact database from opening.
+    return null
+  }
+}
+
 // A tab can disappear before even starting an IndexedDB transaction. Only
 // store the core's sealed records and deletions here, never editor contents.
-export function recoveryLog(session, app) {
+export function recoveryLog(session, app, committed) {
   const key = recoveryKey(session, app)
   let saved = localStorage.getItem(key)
-  const ops = saved ? JSON.parse(saved) : []
-  return {
+  const backup = readBackup(saved)
+  let id = backup?.id
+  const ops = id && id !== committed ? backup.ops : []
+  const log = {
+    get id() { return id },
     ops,
     overlay(entries) {
+      if (!ops.length) return entries
       const records = new Map(entries)
       for (const { key, value } of ops) {
         if (value === null) records.delete(key)
@@ -130,19 +155,32 @@ export function recoveryLog(session, app) {
     },
     replace(batch) {
       try {
-        // A tab that lost the account must not erase its successor's edits
-        // or recreate the backup after explicit sign-out.
-        if (loadSession()?.token !== session.token || localStorage.getItem(key) !== saved) return false
-        const next = batch.length ? JSON.stringify(batch) : null
-        if (next) localStorage.setItem(key, next)
-        else localStorage.removeItem(key)
-        saved = next
+        if (loadSession()?.token !== session.token) return false
+        // Another tab may have finished saving our starting copy. An empty
+        // slot is available again, but never overwrite a different backup.
+        const current = localStorage.getItem(key)
+        if (current !== null && current !== saved) return false
+        if (batch.length) {
+          const nextId = crypto.getRandomValues(new Uint32Array(4)).join('-')
+          const next = JSON.stringify({ id: nextId, ops: batch })
+          localStorage.setItem(key, next)
+          saved = next
+          id = nextId
+        } else {
+          localStorage.removeItem(key)
+          saved = null
+          id = undefined
+        }
         return true
       } catch {
+        // Keep the earlier copy and its ID until IndexedDB commits.
         return false
       }
     },
   }
+  if (saved && !ops.length) log.replace([])
+  else if (id === 'legacy') log.replace(ops)
+  return log
 }
 
 function request(req) {
@@ -159,14 +197,18 @@ export async function openRecords(session, app = 'mysync') {
   // Signing out removes the database. A page that is still open, or asleep
   // in the background, must not hold that up.
   db.onversionchange = () => db.close()
-  const recovery = recoveryLog(session, app)
+  let recovery
   return {
-    recovery,
+    get recovery() { return recovery },
     /** All records, as `[[key, value], ...]`. */
     async all() {
       const store = db.transaction('records').objectStore('records')
       const [keys, values] = await Promise.all([request(store.getAllKeys()), request(store.getAll())])
-      return recovery.overlay(keys.map((key, i) => [key, values[i]]))
+      const entries = keys.map((key, i) => [key, values[i]])
+      const marker = keys.indexOf(COMMITTED)
+      const committed = marker === -1 ? undefined : entries.splice(marker, 1)[0][1]
+      recovery = recoveryLog(session, app, committed)
+      return recovery.overlay(entries)
     },
     /** Applies `[{key, value}]` in one transaction; a null value removes. */
     apply(ops) {
@@ -177,6 +219,9 @@ export async function openRecords(session, app = 'mysync') {
           if (value === null) store.delete(key)
           else store.put(value, key)
         }
+        // Even if localStorage was full, this batch includes or supersedes
+        // the last successful backup. A crash before cleanup cannot replay it.
+        if (recovery?.id) store.put(recovery.id, COMMITTED)
         tx.oncomplete = () => resolve()
         tx.onerror = tx.onabort = () => reject(tx.error)
       })

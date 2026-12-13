@@ -706,6 +706,27 @@ try {
   await eventually(async () => assert.ok((await noteTexts(a.page)).includes('recover after closing')), 'the interrupted edit survives tab closure')
   await a.page.evaluate(() => window.mysync.notes.writes)
   assert.equal(await a.page.evaluate(() => Object.keys(localStorage).some(key => key.startsWith('mysync.recovery.'))), false)
+  // Leave a stale backup behind a newer IndexedDB commit. The tab dies
+  // before cleanup and reopens with no server available to fix a rollback.
+  await a.page.evaluate(async () => {
+    const { notes } = window.mysync
+    const id = notes.create({ text: 'earlier backup' })
+    const key = Object.keys(localStorage).find(k => k.startsWith('mysync.recovery.'))
+    if (!key) throw Error('missing recovery copy')
+    const saved = localStorage.getItem(key)
+    for (const method of ['setItem', 'removeItem']) {
+      const original = Storage.prototype[method]
+      Storage.prototype[method] = function (name, ...args) {
+        if (name === key) throw new DOMException('storage unavailable', 'QuotaExceededError')
+        return original.call(this, name, ...args)
+      }
+    }
+    notes.patch(id, { text: 'newer committed edit' })
+    if (!await notes.writes || localStorage.getItem(key) !== saved) throw Error('expected a stale backup')
+  })
+  await a.page.reload()
+  await eventually(async () => assert.ok((await noteTexts(a.page)).includes('newer committed edit')), 'a stale copy cannot undo a commit')
+  assert.ok(!(await noteTexts(a.page)).includes('earlier backup'))
   webDown = false
   await a.context.setOffline(false)
   await saved(a.page)
