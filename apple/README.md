@@ -12,10 +12,65 @@ Use the menu to upload a document, import a folder from iCloud Drive,
 create folders or open the recycle bin.
 Tap a file to export a decrypted copy through the system picker. Long press
 for rename, favorite and recycle actions. Tapping a binned item restores it
-at the root. The standalone target does not register a Files provider.
-History, previews, attachment linking and offline selection are currently
+at the root. History, previews, attachment linking and offline selection are currently
 web features. Verify imports, exports, sign-out and background sync on iOS
 before shipping.
+
+### Apple Files on iPhone and iPad
+
+Sign **Myfiles** and its embedded **MyfilesProvider** extension with the same
+team. Enable the App Group `group.xyz.matasci.myfiles` and the existing
+shared Keychain group on both App IDs. Launch myfiles and sign in. In
+Files → Browse → … → Edit, enable **myfiles** under Locations.
+
+Use Copy and Paste in either direction between iCloud Drive and myfiles.
+The provider supports browsing, downloads and additions. Use the app or web
+client for edits, replacements and deletions. A same-name destination is a
+collision. Rename one copy first. Files submits a folder before its children.
+Each item is acknowledged separately after server sync. If a copy stops,
+already confirmed items remain. Check for missing children before retrying
+or removing the source. A lost response can leave a committed item on the
+server. Refresh before retrying. The limit is 256 GiB per file.
+
+**Privacy and availability.** The extension uses a separate in-memory replica.
+File names and chunk keys are inside encrypted sync records. Only sealed chunks
+go to object storage. New listings and transfers require a reachable server,
+the current shared session and an unlocked device. The extension decrypts
+downloads one chunk at a time into a randomly named, fully protected file in
+the system provider temporary directory. It removes partial files on failure.
+After handoff, iOS manages local plaintext, including downloaded files, names,
+search indexes and previews. Files can show cached items offline or without
+calling the extension again. Use Remove Download where available. Copies
+exported to iCloud Drive or other apps follow their own storage policies.
+
+Signing out in myfiles revokes provider access and requests removal of the
+account's location. Signing out in a sibling app blocks new provider requests
+as soon as the shared session disappears. Reopen myfiles to remove the old
+location. Sign-out does not erase independent copies or guarantee secure
+erasure of system caches. Finish pending Files uploads before signing out.
+
+### Testing the provider
+
+Start the test server described below with `MYSYNC_OBJECTS` set to a writable
+temporary directory. From the repository root with Rust and Swift installed,
+run `MYSYNC_TEST_SERVER=http://127.0.0.1:3199 sh scripts/test-file-provider.sh`.
+It creates a disposable account and checks nested imports, downloads from
+another replica, collisions, a short source, denied access and an offline server.
+
+On a signed device, also verify the system integration.
+
+1. In iCloud Drive prepare a folder containing an empty folder, a nested
+   folder, a zero-byte file and a binary file larger than 4 MiB. Record the
+   relative paths and SHA-256 hashes on a Mac.
+2. Copy the folder to myfiles in Files. Sync the web app on a second device.
+   Compare its paths and download and hash the files. Copy the tree from
+   myfiles to a fresh directory in iCloud Drive and compare all paths and
+   hashes again. Check that a duplicate paste leaves the originals intact.
+3. In airplane mode try an uncached download and a paste. Verify Files shows
+   a pending transfer or error. Reconnect and check the actual server state.
+   Lock during a large transfer and verify new provider reads fail while locked.
+   Unlock and reopen myfiles. Sign out and verify the location disappears.
+   Sign in as a different account and check that no previous items appear.
 
 `MysyncCore/` is a Swift package holding the mysync core: the same Rust code
 the web app runs, with a Swift interface generated from `native/src/lib.rs`.
@@ -65,8 +120,10 @@ its folders, so a new Swift file needs no change to it.
 - `Shared/` is in all six: the replica on this device and its sync
   (`SyncedModel`, under each app's own model), the sign-in screen, the account screen (password,
   two-step sign-in, signing out) and the colours.
-- `Store/` is in all six and in the two extensions: the Keychain and
+- `Store/` is in all six and in the three extensions: the Keychain and
   the record store.
+- `FileProvider/` adds the myfiles location to Apple Files. `FileLibrary/` shares
+  the account check and encrypted transfers with Myfiles.
 - `ContactsProvider/` is the extension that hands the contacts to the
   iPhone's own Contacts app; see below.
 - `AutoFill/` is the extension that fills in the vault's passwords in

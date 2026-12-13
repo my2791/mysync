@@ -91,7 +91,7 @@ struct FileHomeView: View {
             .alert("Sign out?", isPresented: $leaving) {
                 Button("Sign out", role: .destructive, action: signOut)
                 Button("Cancel", role: .cancel) {}
-            } message: { Text("Unsynced changes on this device will be lost.") }
+            } message: { Text("This removes the myfiles location from Apple Files. Finish any copies first. Unsynced changes on this device will be lost.") }
             .alert("myfiles", isPresented: Binding(get: { files.failure != nil }, set: { if !$0 { files.failure = nil } })) {
                 Button("OK") { files.failure = nil }
             } message: { Text(files.failure ?? "") }

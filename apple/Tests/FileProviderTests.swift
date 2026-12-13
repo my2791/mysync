@@ -1,0 +1,99 @@
+import Foundation
+import MysyncCore
+
+/// Exercises the same create/sync/download path as the iOS provider, without
+/// an Apple ID. Use a disposable registration-enabled server with object storage.
+@main
+struct FileProviderTests {
+    static func main() async throws {
+        guard let server = ProcessInfo.processInfo.environment["MYSYNC_TEST_SERVER"] else {
+            fatalError("Set MYSYNC_TEST_SERVER to a test server")
+        }
+        let username = "files\(UInt32.random(in: 0 ... .max))"
+        let password = UUID().uuidString
+        try check(response: await send(try registerRequest(server: server, username: username, password: password)))
+        func client() async throws -> Transaction {
+            let steps = SignIn(server: server, username: username, device: "Files test")
+            let params = await send(steps.paramsRequest())
+            let login = await send(try steps.loginRequest(password: password, code: "", params: params))
+            let info = try steps.session(login: login)
+            return Transaction(info: info, replica: try Replica(masterKey: info.masterKey, records: [])) { info }
+        }
+
+        let provider = try await client()
+        let outer = try await provider.create(name: "Outer", parent: "", folder: true, url: nil,
+                                              size: nil, tree: provider.sync())
+        let inner = try await provider.create(name: "Inner", parent: outer.id, folder: true, url: nil,
+                                              size: nil, tree: provider.sync())
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let fixtures = ["empty": Data(), "large.bin": Data(repeating: 37, count: 4 * 1024 * 1024) + Data([99])]
+        for (name, bytes) in fixtures {
+            try bytes.write(to: source)
+            _ = try await provider.create(name: name, parent: inner.id, folder: false, url: source,
+                                          size: Int64(bytes.count), tree: provider.sync())
+        }
+        do {
+            _ = try await provider.create(name: "LARGE.bin", parent: inner.id, folder: false, url: source,
+                                          size: nil, tree: provider.sync())
+            fatalError("Accepted a name collision")
+        } catch TransferFailure.collision { }
+        do {
+            _ = try await provider.create(name: "short", parent: inner.id, folder: false, url: source,
+                                          size: 123, tree: provider.sync())
+            fatalError("Accepted a truncated source")
+        } catch CocoaError.fileReadCorruptFile { }
+
+        let other = try await client()
+        let tree = try await other.sync()
+        let root = try tree.folder("")
+        let nested = try tree.folder(outer.id)
+        let files = try tree.folder(inner.id)
+        precondition(root.map(\.id) == [outer.id] && nested.map(\.id) == [inner.id])
+        precondition(Set(files.map { $0.fields.name }) == Set(fixtures.keys))
+        for record in files {
+            var copy = Data()
+            try await other.download(record) { copy.append($0) }
+            precondition(copy == fixtures[record.fields.name])
+        }
+
+        guard let large = files.first(where: { $0.fields.name == "large.bin" }) else {
+            fatalError("Missing multi-chunk file")
+        }
+        var delivered = 0
+        let interrupted = FileTransfer {
+            guard delivered == 0 else { throw URLError(.userAuthenticationRequired) }
+            return other.info
+        }
+        do {
+            let manifest = try other.replica.fileManifest(id: large.id, key: large.fields.data?.key ?? "")
+            try await interrupted.download(manifest) { delivered += $0.count }
+            fatalError("Reported a partial transfer as successful")
+        } catch URLError.userAuthenticationRequired {
+            precondition(delivered == 4 * 1024 * 1024)
+        }
+
+        let locked = Transaction(info: other.info, replica: other.replica) { throw URLError(.userAuthenticationRequired) }
+        do {
+            _ = try await locked.sync()
+            fatalError("Allowed locked enumeration")
+        } catch URLError.userAuthenticationRequired { }
+        do {
+            try await locked.download(files[0]) { _ in fatalError("Wrote locked content") }
+            fatalError("Allowed locked download")
+        } catch URLError.userAuthenticationRequired { }
+        do {
+            _ = try await locked.create(name: "locked", parent: inner.id, folder: true, url: nil,
+                                        size: nil, tree: tree)
+            fatalError("Allowed locked import")
+        } catch URLError.userAuthenticationRequired {
+            precondition(locked.replica.unsent() == 0)
+        }
+        let offline = SessionInfo(server: "http://127.0.0.1:9", username: username, token: "test", masterKey: other.info.masterKey)
+        do {
+            _ = try await Transaction(info: offline, replica: other.replica) { offline }.sync()
+            fatalError("Returned stale data as a successful sync")
+        } catch URLError.cannotConnectToHost { }
+        print("Nested copy, byte comparison, collision, short source, interrupted transfer, lock and offline checks passed.")
+    }
+}

@@ -1,27 +1,7 @@
+import FileProvider
 import Foundation
 import MysyncCore
 import UniformTypeIdentifiers
-
-struct LibraryItem: Identifiable, Decodable {
-    struct Fields: Decodable {
-        let name: String
-        let parent: String
-        let folder: Bool
-        let favorite: Bool?
-        let trashed: Int64?
-        let data: Summary?
-    }
-    struct Summary: Decodable {
-        let key: String
-        let size: Int
-    }
-    struct Manifest: Decodable {
-        let chunks: [String]
-    }
-    let id: String
-    let fields: Fields
-    let dirty: Bool
-}
 
 @MainActor
 final class FilesModel: SyncedModel {
@@ -47,6 +27,12 @@ final class FilesModel: SyncedModel {
     private var unstored = 0
 
     private static func key(_ parent: String, _ name: String) -> String { parent + "/" + name }
+
+    override func synced(_ outcome: SyncOutcome) {
+        if outcome.pushed > 0 || !outcome.changed.isEmpty {
+            NSFileProviderManager(for: FilesDomain.domain(info))?.signalEnumerator(for: .workingSet) { _ in }
+        }
+    }
 
     override func refresh() {
         super.refresh()
