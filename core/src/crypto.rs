@@ -95,9 +95,8 @@ pub fn derive_password_keys(password: &str, kdf: &KdfParams) -> Result<PasswordK
     if !supported {
         return Err(Error::Invalid("key derivation parameters out of range".into()));
     }
-    let salt: [u8; KDF_SALT_LEN] = decode(&kdf.salt)?
-        .try_into()
-        .map_err(|_| Error::Invalid("key derivation parameters out of range".into()))?;
+    let salt: [u8; KDF_SALT_LEN] =
+        decode(&kdf.salt)?.try_into().map_err(|_| Error::Invalid("key derivation parameters out of range".into()))?;
     let params = Params::new(kdf.memory_kib, kdf.iterations, kdf.parallelism, Some(64))
         .map_err(|e| Error::Invalid(e.to_string()))?;
     let mut stretched = [0u8; 64];
@@ -240,12 +239,7 @@ mod tests {
             KdfParams { memory_kib: 1024 * 1024, ..kdf() },
             KdfParams { iterations: 16, ..kdf() },
             KdfParams { parallelism: 16, ..kdf() },
-            KdfParams {
-                memory_kib: 1024 * 1024,
-                iterations: 16,
-                parallelism: 16,
-                ..kdf()
-            },
+            KdfParams { memory_kib: 1024 * 1024, iterations: 16, parallelism: 16, ..kdf() },
         ] {
             assert!(derive_password_keys("x", &expensive).is_err(), "{expensive:?}");
         }
@@ -253,11 +247,7 @@ mod tests {
 
     #[test]
     fn nonstandard_salts_are_refused() {
-        for salt in [
-            encode(&[0; KDF_SALT_LEN - 1]),
-            encode(&[0; KDF_SALT_LEN + 1]),
-            "A".repeat(1024),
-        ] {
+        for salt in [encode(&[0; KDF_SALT_LEN - 1]), encode(&[0; KDF_SALT_LEN + 1]), "A".repeat(1024)] {
             let unsupported = KdfParams { salt, ..kdf() };
             assert!(derive_password_keys("x", &unsupported).is_err(), "{unsupported:?}");
         }
