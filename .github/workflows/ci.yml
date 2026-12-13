@@ -60,4 +60,5 @@ jobs:
           MYSYNC_BIN=target/release/mysync node app-web/test/tasks-e2e.mjs
           MYSYNC_BIN=target/release/mysync node app-web/test/contacts-e2e.mjs
           MYSYNC_BIN=target/release/mysync node app-web/test/repos-e2e.mjs
+          MYSYNC_BIN=target/release/mysync node app-web/test/files-e2e.mjs
           MYSYNC_BIN=target/release/mysync node app-web/test/account-e2e.mjs

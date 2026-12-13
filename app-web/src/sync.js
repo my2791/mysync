@@ -120,7 +120,7 @@ export class Synced extends EventTarget {
         // A failed editor flush also needs the browser's leave warning.
       }
       event.preventDefault()
-      event.returnValue = true
+      if ('BeforeUnloadEvent' in globalThis && event instanceof BeforeUnloadEvent) event.returnValue = true
     }
     window.addEventListener('beforeunload', beforeClose)
     const wake = () => document.visibilityState === 'visible' && this.syncSoon(0)

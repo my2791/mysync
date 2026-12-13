@@ -1,0 +1,253 @@
+import { spawn, execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, readdirSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { extname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import assert from 'node:assert/strict'
+import { chromium } from 'playwright'
+
+const root = fileURLToPath(new URL('../..', import.meta.url))
+const dir = mkdtempSync(join(tmpdir(), 'myfiles-'))
+const port = 23000 + Math.floor(Math.random()*1000)
+const api = 'http://127.0.0.1:' + port
+const site = 'http://127.0.0.1:' + (port+1000)
+const types = { '.html':'text/html', '.js':'text/javascript', '.css':'text/css', '.wasm':'application/wasm' }
+const web = createServer((req,res) => {
+  const path = new URL(req.url, site).pathname.replace(/\/$/, '/index.html')
+  try {
+    const body = readFileSync(join(root, 'app-web/dist', path))
+    res.writeHead(200, {'content-type':types[extname(path)] || 'application/octet-stream'}).end(body)
+  } catch { res.writeHead(404).end() }
+}).listen(port+1000,'127.0.0.1')
+const storage = join(dir,'objects')
+// A disposable loopback S3 service with two buckets. No real provider credentials.
+const s3 = process.env.TEST_LOCAL_S3
+const remote = s3 ? 'fixture:objects' : process.env.TEST_RCLONE ? ':local:' + storage : undefined
+const fixture = s3 ? spawn('rclone',['serve','s3',dir + '/store','--addr','127.0.0.1:'+(port+2000),
+  '--auth-key','testuser,temporarytestkey'], {stdio:'inherit'}) : null
+if (s3) {
+  Object.assign(process.env, {
+    RCLONE_CONFIG_FIXTURE_TYPE:'s3', RCLONE_CONFIG_FIXTURE_PROVIDER:'Other',
+    RCLONE_CONFIG_FIXTURE_ENDPOINT:'http://127.0.0.1:'+(port+2000),
+    RCLONE_CONFIG_FIXTURE_ACCESS_KEY_ID:'testuser', RCLONE_CONFIG_FIXTURE_SECRET_ACCESS_KEY:'temporarytestkey',
+    RCLONE_CONFIG_FIXTURE_REGION:'us-east-1',
+  })
+  await new Promise(resolve => setTimeout(resolve, 1000))
+}
+const server = spawn(process.env.MYSYNC_BIN || join(root,'target/debug/mysync'), [], {
+  env: { ...process.env, MYSYNC_ORIGINS:site, MYSYNC_LISTEN:'127.0.0.1:'+port,
+    MYSYNC_DATA:join(dir,'db.sqlite'), MYSYNC_REGISTRATION:'open',
+    MYSYNC_OBJECTS:remote ? undefined : storage, MYSYNC_OBJECTS_REMOTE:remote },
+  stdio:'inherit',
+})
+const browser = await chromium.launch()
+try {
+  const page = await browser.newPage()
+  page.setDefaultTimeout(12000)
+  page.on('pageerror', e => { throw e })
+  await page.goto(site+'/notes/')
+  await page.getByLabel('Server').fill(api)
+  await page.getByLabel('Server').blur()
+  const click = name => page.getByRole('button', { name, exact:true }).first().click()
+  await click('Create an account')
+  await page.getByLabel('Username').fill('davide')
+  await page.getByLabel('Password', {exact:true}).fill('correct horse battery')
+  await page.getByLabel('Repeat password').fill('correct horse battery')
+  await click('Create account')
+  await page.getByRole('button',{name:'New note'}).first().waitFor()
+  await page.getByRole('link',{name:'Files',exact:true}).click()
+  await page.locator('.shell > .sidebar .file-tree').waitFor()
+  assert.deepEqual(await page.locator('.sidebar select option').allTextContents(), ['All files', 'Favorites', 'Recycle bin'])
+  assert.deepEqual(await page.locator('.uploads button').allTextContents(), ['New folder', 'Upload folder', 'Upload'])
+  await page.setViewportSize({width:390,height:844})
+  await page.locator('.sidebar nav.apps').waitFor()
+  await click('Settings')
+  await page.getByRole('link',{name:'Open the account page'}).waitFor()
+  await click('Close')
+  await click('New folder')
+  await page.getByLabel('Name',{exact:true}).fill('Receipts')
+  await click('Save')
+  await click('Options for Receipts')
+  await click('New subfolder')
+  await page.getByLabel('Name',{exact:true}).fill('2026')
+  await click('Save')
+  await click('Options for Receipts')
+  await click('Rename or move')
+  assert.deepEqual(await page.locator('dialog[open] option').allTextContents(), ['Root'])
+  await click('Close')
+  await click('Collapse Receipts')
+  assert.equal(await page.locator('.file-tree').getByText('2026').count(),0)
+  await click('Receipts')
+  await click('2026')
+  await page.setViewportSize({width:1150,height:750})
+  await page.locator('.sidebar footer .status').waitFor()
+  const upload = async (button, buffer, name='bill.txt', mimeType='text/plain') => {
+    const picker = page.waitForEvent('filechooser')
+    await click(button)
+    await (await picker).setFiles({name,mimeType,buffer})
+    await page.getByText('Upload complete.',{exact:true}).waitFor()
+  }
+  const original = Buffer.alloc(4194310,65)
+  await upload('Upload',original)
+  const download = async expected => {
+    const saved = page.waitForEvent('download')
+    await click('Download')
+    const result = readFileSync(await (await saved).path())
+    assert.ok(result.equals(expected))
+  }
+  await download(original)
+  await click('Options for Receipts')
+  await click('Search in this folder')
+  const search = page.getByLabel('Search files',{exact:true})
+  await search.fill('bill')
+  await page.locator('.file-tree .entry',{hasText:'bill.txt'}).waitFor()
+  await search.fill('Receipts')
+  assert.equal(await page.locator('.file-tree .entry').count(),0)
+  await page.getByRole('checkbox',{name:/Only in/}).uncheck()
+  await page.locator('.file-tree .entry',{hasText:'Receipts'}).waitFor()
+  await search.fill('')
+  await click('Options for Receipts')
+  const dates = page.locator('dialog[open] .dates time')
+  const created = await dates.first().getAttribute('datetime')
+  assert.equal(await dates.last().getAttribute('datetime'),created)
+  await click('Rename or move')
+  await page.getByLabel('Name',{exact:true}).fill('Archive')
+  await click('Save')
+  await page.locator('.sidebar .status').click()
+  await page.locator('.sidebar .status',{hasText:'All changes saved'}).waitFor()
+  await click('Options for Archive')
+  await click('Version history')
+  const revisions = page.locator('dialog[open] article')
+  await revisions.nth(1).waitFor()
+  assert.equal(await dates.first().getAttribute('datetime'),created)
+  assert.ok(await dates.last().getAttribute('datetime') > created)
+  await revisions.last().getByText('Restore').click()
+  await page.locator('.file-tree .entry',{hasText:'Receipts'}).waitFor()
+  await click('bill.txt')
+  await click('Details')
+  await upload('Upload new version',Buffer.from('changed'))
+  await page.locator('.preview pre',{hasText:'changed'}).waitFor()
+  await page.reload()
+  await page.locator('.file-tree').getByRole('button',{name:'Receipts',exact:true}).click()
+  await page.locator('.file-tree').getByRole('button',{name:'2026',exact:true}).click()
+  await click('bill.txt')
+  await page.locator('.preview pre',{hasText:'changed'}).waitFor()
+  await page.setViewportSize({width:390,height:844})
+  await click('‹ Files')
+  await click('bill.txt')
+  await page.setViewportSize({width:1150,height:750})
+  await download(Buffer.from('changed'))
+  await click('Details')
+  await click('Version history')
+  await page.locator('dialog article').last().getByText('Restore').click()
+  await download(original)
+  await click('Details')
+  await click('Keep offline')
+  await page.getByText('This version is saved in this browser.').waitFor()
+  await page.context().setOffline(true)
+  await download(original)
+  await page.context().setOffline(false)
+  await click('Details')
+  await click('Move to bin')
+  await page.getByLabel('View',{exact:true}).selectOption('Recycle bin')
+  await click('bill.txt')
+  await click('Restore')
+  await download(original)
+  await page.getByRole('link',{name:'Notes',exact:true}).click()
+  await page.getByRole('button',{name:'New note'}).first().click()
+  await click('Attachments')
+  await click('Attach')
+  await page.getByRole('button',{name:'Detach'}).waitFor()
+  await click('Close')
+  const user = join(s3 ? join(dir,'store','objects') : storage,'1')
+  const hashes = readdirSync(user)
+  assert.equal(hashes.length,3)
+  const hash = hashes.find(key => readFileSync(join(user,key)).length > 4194304)
+  const path = join(user,hash)
+  if (process.env.TEST_BACKUP) {
+    const env = { ...process.env, MYSYNC_DATA:join(dir,'db.sqlite'), MYSYNC_OBJECTS:remote ? undefined : storage,
+      MYSYNC_OBJECTS_REMOTE:remote, MYSYNC_BIN:server.spawnfile, RCLONE_CRYPT_REMOTE:s3 ? 'fixture:backup' : join(dir,'backup'),
+      RCLONE_CRYPT_PASSWORD:execFileSync('rclone',['obscure','local-test-only'], {encoding:'utf8'}).trim() }
+    const job = (...args) => execFileSync('python3',[join(root,'server/deploy/files-backup.py'), ...args], {env,encoding:'utf8'})
+    job()
+    const stamp = job('--audit').trim().split(' ').at(-1)
+    job('--restore', stamp, join(dir,'restored'))
+    assert.ok(readFileSync(path).equals(readFileSync(join(dir,'restored','objects','1',hash))))
+  }
+  assert.equal(readFileSync(path).includes(original.subarray(0,100)),false)
+  const endpoint = api + '/v1/objects/' + hash
+  assert.equal((await fetch(endpoint)).status,401)
+  const token = await page.evaluate(() => JSON.parse(localStorage.getItem('mysync.session')).token)
+  const headers = {authorization:'Bearer '+token}
+  assert.equal((await fetch(endpoint,{headers,method:'POST',body:original.subarray(0,200)})).status,400)
+  writeFileSync(path,'corrupt')
+  assert.equal((await fetch(endpoint,{headers})).status,500)
+  await page.goto(site+'/files/')
+  const sample = await browser.newPage()
+  await sample.setContent('<h1>Invoice</h1><p style="break-before:page">Receipt</p>')
+  await upload('Upload',await sample.pdf(),'invoice.pdf','application/pdf')
+  await page.getByLabel('PDF page 1').waitFor()
+  await click('Next')
+  await page.getByLabel('PDF page 2').waitFor()
+  await upload('Upload',await sample.screenshot(),'receipt.png','image/png')
+  await page.locator('.preview img').waitFor()
+  assert.ok(await page.locator('.preview img').evaluate(async img => {await img.decode();return img.naturalWidth > 0}))
+  await sample.close()
+  const pack = join(dir,'Travel')
+  mkdirSync(join(pack,'Tickets'),{recursive:true})
+  writeFileSync(join(pack,'trip.txt'),'itinerary')
+  writeFileSync(join(pack,'Tickets','trip.txt'),'ticket')
+  await click('Options for Receipts')
+  const folderPicker = page.waitForEvent('filechooser')
+  await click('Upload folder here')
+  await (await folderPicker).setFiles(pack)
+  await page.locator('.file-tree .entry',{hasText:'Tickets'}).waitFor()
+  await page.locator('.sidebar .status',{hasText:'All changes saved'}).waitFor()
+  await page.reload()
+  await click('Expand Receipts')
+  await click('Expand Travel')
+  const folderCount = path => page.getByTitle(path,{exact:true}).locator('.meta').textContent()
+  assert.equal(await folderCount('Receipts / Travel'),'2 items')
+  assert.equal(await folderCount('Receipts / Travel / Tickets'),'1 item')
+  await click('Expand Tickets')
+  for (const [path, contents] of [['trip.txt','itinerary'],['Tickets / trip.txt','ticket']]) {
+    await page.getByTitle('Receipts / Travel / '+path,{exact:true}).click()
+    await page.locator('.preview pre',{hasText:contents}).waitFor()
+  }
+  await click('Root')
+  const drop = join(dir,'Dropped')
+  mkdirSync(join(drop,'Empty'),{recursive:true})
+  writeFileSync(join(drop,'drag.txt'),'from disk')
+  const client = await page.context().newCDPSession(page)
+  for (const type of ['dragEnter','dragOver','drop']) {
+    await client.send('Input.dispatchDragEvent',{type,x:120,y:300,
+      data:{items:[],files:[drop],dragOperationsMask:1}})
+  }
+  await page.getByTitle('Dropped / Empty',{exact:true}).waitFor({timeout:5000})
+  assert.match(await folderCount('Dropped / Empty'),/^0 items( · Pending)?$/)
+  await click('drag.txt')
+  await page.locator('.preview pre',{hasText:'from disk'}).waitFor()
+  const ini = '[display]\ntheme=dark'
+  await upload('Upload',Buffer.from(ini),'settings.INI','application/octet-stream')
+  await page.locator('.preview pre',{hasText:'theme=dark'}).waitFor()
+  assert.equal(await page.locator('.preview pre').textContent(),ini)
+  await click('Details')
+  await click('Add favorite')
+  await click('Options for Receipts')
+  await click('Add favorite')
+  await page.getByLabel('View',{exact:true}).selectOption('Favorites')
+  await click('Options for Receipts')
+  await click('Remove favorite')
+  await click('settings.INI')
+  await click('Details')
+  await click('Remove favorite')
+  assert.equal(await page.locator('.file-tree .entry').count(),0)
+  console.log('myfiles e2e passed')
+} finally {
+  await browser.close()
+  server.kill()
+  fixture?.kill()
+  web.close()
+  rmSync(dir,{recursive:true,force:true,maxRetries:3})
+}

@@ -1,3 +1,4 @@
+import { attachments } from '../attachments.js'
 import { read_backup } from '../core/mysync_core.js'
 import { createAccount, signIn } from '../account.js'
 import { formDialog as dialogIn, signInForm } from '../account-forms.js'
@@ -110,6 +111,7 @@ async function openNotes(session) {
       h('span.spacer'),
       h('button', { type: 'button', title: 'Search in this note (Ctrl+F)', onclick: () => editor.toggleSearch() }, 'Find'),
       h('button', { type: 'button', onclick: () => showHistory() }, 'History'),
+      attachments(notes, () => openId),
       deleteButton,
     ),
     banner,

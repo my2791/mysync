@@ -10,6 +10,7 @@ const pages = [
   ['tasks', 'Tasks'],
   ['contacts', 'Contacts'],
   ['repos', 'Repos'],
+  ['files', 'Files'],
   ['account', 'Account'],
 ]
 

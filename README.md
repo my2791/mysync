@@ -14,7 +14,7 @@ shapes everything else: **an edit is never silently lost.**
 | `server/` | Rust. Accounts and an append-only store of encrypted items (SQLite), in one binary. Runs on your own machine. |
 | `app-web/` | The browser apps: thin JavaScript interfaces over `core`. Each app has its own folder: the notes, with a Markdown editor (CodeMirror), in `app-web/src/notes`, the password vault in `app-web/src/vault`, the tasks in `app-web/src/tasks`, the contacts in `app-web/src/contacts`, the repositories in `app-web/src/repos` and the account page in `app-web/src/account`; what they share (sign-in, storage, sync, the shell, the base styles) is directly in `app-web/src`. Static files, hosted anywhere (GitHub Pages, for one). |
 | `native/` | Rust. The core's interface for Swift, from which `scripts/build-apple.sh` makes the Swift package. |
-| `apple/` | The Swift package and the five iOS apps, notes, password vault, tasks, contacts and repositories; see `apple/README.md`. |
+| `apple/` | The Swift package and iOS apps for notes, passwords, tasks, contacts, repositories and files. See `apple/README.md`. |
 
 ## How it works
 
@@ -171,7 +171,7 @@ contact can be marked as yours ("This is me"); it leads the list, and saying
 it of another takes it from the first. It
 reads vCard files (`.vcf`, versions 2.1 to 4.0, as iPhone, Mac and Google
 export them) and writes vCard 3.0; importing the same file twice adds
-nothing. Photos are left out, as there are no attachments yet. The iOS app
+nothing. Photos are left out of contact imports. The iOS app
 **Mycontacts** is the same on a phone, and on iOS 18 or later it can hand
 the contacts to the iPhone's own Contacts app, read-only, through a Contact
 Provider extension; see `apple/README.md`.
@@ -192,6 +192,11 @@ list at once and asks again only after ten minutes; an account read for the
 first time shows its repositories as they come. A copy is
 "behind" when its latest commit is older than another copy's. The iOS app
 **Myrepos** is the same on a phone.
+
+**Myfiles.** Open `files/` for folders, name search, favorites,
+versions, the recycle bin and optional offline copies. Web notes, tasks and
+contacts can attach the same file by ID. Files need a storage backend.
+See [setup, backup and recovery](server/deploy/files.md) before uploading.
 
 A copy that is behind can be brought up to date with another, on request:
 the default branch, moved forward only, and the tags it lacks
@@ -249,6 +254,6 @@ still there and that all devices agree.
 - Sign-ins that expire. A sign-in lasts until it is signed out, here or
   from another device's account page; changing the password ends all the
   others too.
-- Attachments, sharing between accounts.
+- Sharing between accounts and iOS File Provider integration.
 - A calendar.
 - Photos of contacts.

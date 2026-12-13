@@ -1,3 +1,4 @@
+import { attachments } from '../attachments.js'
 import { signIn } from '../account.js'
 import { signInForm } from '../account-forms.js'
 import { h } from '../dom.js'
@@ -179,6 +180,7 @@ async function openContacts(session) {
     body.replaceChildren(
       h('h2', {}, contact.title, contact.me && h('span.badge.me', {}, 'Me')),
       fields(contact),
+      attachments(contacts, () => contact.id),
       mine,
       h('p.when', {}, `Changed ${new Date(contact.updatedAt).toLocaleString()}`),
     )

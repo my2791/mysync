@@ -30,6 +30,16 @@ const plain = ['icon.svg', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png
 async function page(src, name) {
   const folder = `${out}/${name}`
   await mkdir(folder, { recursive: true })
+  const pdf = {}
+  if (name === 'files') {
+    for (const [key, base] of [['PDF_MODULE', 'pdf'], ['PDF_WORKER', 'pdf.worker']]) {
+      const bytes = await readFile('node_modules/pdfjs-dist/legacy/build/' + base + '.min.mjs')
+      const file = base + '-' + fingerprint(bytes) + '.js'
+      await writeFile(folder + '/' + file, bytes)
+      pdf[key] = './' + file
+    }
+    await cp('node_modules/pdfjs-dist/LICENSE', folder + '/pdfjs-LICENSE.txt')
+  }
   const result = await build({
     entryPoints: [`${src}/main.js`, `${src}/style.css`],
     bundle: true,
@@ -40,6 +50,7 @@ async function page(src, name) {
     entryNames: '[name]-[hash]',
     metafile: true,
     define: {
+      ...Object.fromEntries(Object.entries(pdf).map(([key, url]) => [key, JSON.stringify(url)])),
       WASM_FILE: JSON.stringify(wasmFile),
       DEFAULT_SERVER: JSON.stringify((process.env.MYSYNC_SERVER || '').replace(/\/+$/, '')),
     },
@@ -55,18 +66,18 @@ async function page(src, name) {
     .replace('href="style.css"', `href="${styles}"`)
     .replace('src="app.js"', `src="${script}"`)
   await writeFile(`${folder}/index.html`, html)
-  return { folder, script, styles }
+  return { folder, script, styles, extra: Object.values(pdf) }
 }
 
 /** An app: a page with icons, that installs and opens with no connection. */
 async function app(src, name) {
-  const { folder, script, styles } = await page(src, name)
+  const { folder, script, styles, extra } = await page(src, name)
   // What the running app compares itself with, to notice that a newer one is out.
   await writeFile(`${folder}/version.json`, JSON.stringify({ build: `${script} ${styles}` }))
   for (const file of plain) await cp(`${src}/${file}`, `${folder}/${file}`)
 
   // The page first: './' is how the service worker knows it.
-  const files = ['./', script, styles, wasmFile, ...plain]
+  const files = ['./', script, styles, wasmFile, ...plain, ...extra]
   const all = createHash('sha256')
   for (const file of files) all.update(await readFile(`${folder}/${file === './' ? 'index.html' : file}`))
   const worker = (await readFile('src/sw.js', 'utf8'))
@@ -85,4 +96,5 @@ await app('src/vault', 'vault')
 await app('src/tasks', 'tasks')
 await app('src/contacts', 'contacts')
 await app('src/repos', 'repos')
+await app('src/files', 'files')
 await page('src/account', 'account')

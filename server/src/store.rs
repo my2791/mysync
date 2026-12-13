@@ -103,6 +103,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_id INTEGER NOT NULL REFERENCES users(id),
     created_at INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS file_objects (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    digest TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    PRIMARY KEY (user_id, digest)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS items (
     user_id INTEGER NOT NULL REFERENCES users(id),
     id TEXT NOT NULL,
@@ -124,6 +130,19 @@ CREATE TABLE IF NOT EXISTS revisions (
 ";
 
 impl Store {
+    pub(crate) fn has_object(&self, user: i64, hash: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_objects WHERE user_id=?1 AND digest=?2)",
+            params![user, hash],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn record_object(&self, user: i64, hash: &str, size: usize) -> Result<()> {
+        self.conn().execute("INSERT OR IGNORE INTO file_objects VALUES (?1,?2,?3)", params![user, hash, size])?;
+        Ok(())
+    }
+
     pub fn open(path: &Path, registration: Registration) -> Result<Self> {
         Self::init(Connection::open(path)?, registration)
     }

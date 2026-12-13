@@ -88,6 +88,9 @@ back. `update.sh rollback` does that by hand.
 
 ## Backups
 
+If Files is enabled, also follow [the object backup and restore guide](files.md).
+The database alone does not include attachments or file contents.
+
 All data is `/var/lib/mysync/mysync.sqlite`. For a consistent copy while the
 server runs:
 

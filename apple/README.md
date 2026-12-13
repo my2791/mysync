@@ -1,5 +1,21 @@
 # mysync on Apple devices
 
+## Myfiles
+
+The Myfiles target uses the same Keychain session and encrypted replica as
+the other apps, with a separate local database. Rebuild the Swift package on
+a Mac with `sh scripts/build-apple.sh`, select the Myfiles scheme and configure
+the same team and Keychain group as the other targets. See the
+[storage setup](../server/deploy/files.md) before attempting uploads.
+
+Use the menu to import a document, create folders or open the recycle bin.
+Tap a file to export a decrypted copy through the system picker. Long press
+for rename, favorite and recycle actions. Tapping a binned item restores it
+at the root. The standalone target does not register a Files provider.
+History, previews, attachment linking and offline selection are currently
+web features. Verify imports, exports, sign-out and background sync on iOS
+before shipping.
+
 `MysyncCore/` is a Swift package holding the mysync core: the same Rust code
 the web app runs, with a Swift interface generated from `native/src/lib.rs`.
 Everything that must be the same on every device (encryption, sync, conflicts,
