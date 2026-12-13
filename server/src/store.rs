@@ -10,11 +10,13 @@ use mysync_core::protocol::{
     Accepted, LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, ServerItem, SessionEntry,
     SyncRequest, SyncResponse,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{backup::Backup, params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -87,6 +89,47 @@ const LAST_USED_STEP: i64 = 5 * 60 * 1000;
 /// The most characters of a device's name that are kept.
 const DEVICE_CHARS: usize = 60;
 
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+#[cfg(unix)]
+fn private_file(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(path)?;
+            if !metadata.file_type().is_file() {
+                return Err(io::Error::other(format!("expected a regular file at {}", path.display())));
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(unix))]
+fn private_file(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+fn protect_sidecars(path: &Path) -> io::Result<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let path = sidecar(path, suffix);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => private_file(&path)?,
+            Ok(_) => return Err(io::Error::other(format!("expected a regular file at {}", path.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS users (
@@ -144,7 +187,19 @@ impl Store {
     }
 
     pub fn open(path: &Path, registration: Registration) -> Result<Self> {
-        Self::init(Connection::open(path)?, registration)
+        let io = |e: io::Error| StoreError::Internal(e.to_string());
+        // Create a new database privately before SQLite can apply the process's
+        // ambient umask, and repair databases left by older deployments before
+        // SQLite opens their authentication material.
+        private_file(path).map_err(io)?;
+        protect_sidecars(path).map_err(io)?;
+        let store = Self::init(Connection::open(path)?, registration)?;
+        // WAL and shared-memory files can appear while the connection is
+        // initialized. SQLite derives their modes from the now-private database;
+        // this second pass also repairs sidecars that were created concurrently.
+        private_file(path).map_err(io)?;
+        protect_sidecars(path).map_err(io)?;
+        Ok(store)
     }
 
     pub fn in_memory(registration: Registration) -> Result<Self> {
@@ -190,11 +245,20 @@ impl Store {
         if part.exists() {
             std::fs::remove_file(part).map_err(io)?;
         }
-        self.conn().execute("VACUUM INTO ?1", params![part.to_str().ok_or(StoreError::Invalid("bad path"))?])?;
-        let copy = Connection::open(part)?;
+        // SQLite's VACUUM INTO creates its output with the ambient process
+        // umask. Open the destination ourselves at 0600, then use SQLite's
+        // online backup API so sensitive pages are never exposed in between.
+        private_file(part).map_err(io)?;
+        let mut copy = Connection::open(part)?;
+        {
+            let source = self.conn();
+            let backup = Backup::new(&source, &mut copy)?;
+            backup.run_to_completion(128, Duration::from_millis(1), None)?;
+        }
         copy.pragma_update(None, "synchronous", "FULL")?;
         copy.execute("INSERT OR REPLACE INTO settings (name, value) VALUES ('epoch', ?1)", params![new_epoch()?])?;
         copy.close().map_err(|(_, e)| e)?;
+        private_file(part).map_err(io)?;
         std::fs::rename(part, path).map_err(io)
     }
 

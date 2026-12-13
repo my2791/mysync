@@ -22,7 +22,9 @@ As root on myos:
 ```sh
 A=/data/alpine
 R=https://raw.githubusercontent.com/my2791/mysync/main/server/deploy
+umask 077
 mkdir -p $A/opt/mysync $A/var/lib/mysync
+chmod 755 $A/opt/mysync && chmod 700 $A/var/lib/mysync
 cd $A/opt/mysync
 curl -fLO https://github.com/my2791/mysync/releases/latest/download/mysync-linux-x86_64
 mv mysync-linux-x86_64 mysync && chmod +x mysync
@@ -31,7 +33,12 @@ cat > $A/var/lib/mysync/env <<'EOF'
 MYSYNC_LISTEN=127.0.0.1:3100
 MYSYNC_ORIGINS=https://myapp.matasci.xyz
 EOF
+chmod 600 $A/var/lib/mysync/env
 ```
+
+Keep these paths owned by the account that runs mysync. On conventional
+Linux, use a dedicated unprivileged service account for `run.sh` and
+`update.sh`; the myos examples require root to enter its Linux layer.
 
 `MYSYNC_ORIGINS` is the address the web app is served from (without a path);
 only pages from there may talk to the server from a browser.
@@ -118,7 +125,7 @@ All data is `/var/lib/mysync/mysync.sqlite`. For a consistent copy while the
 server runs:
 
 ```sh
-linux --root /data/alpine sh -c 'MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/mysync/mysync backup /var/lib/mysync/copy.sqlite'
+linux --root /data/alpine sh -c 'umask 077; MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/mysync/mysync backup /var/lib/mysync/copy.sqlite'
 ```
 
 The command replaces the copy that was there, so it can run on a schedule.
@@ -191,7 +198,7 @@ A backup run by hand or on a schedule needs the settings the same way to be
 able to report its failure:
 
 ```sh
-sh -c 'set -a; . /data/mysync/data/env; MYSYNC_DATA=/data/mysync/data/mysync.sqlite /data/mysync/mysync backup FILE'
+sh -c 'umask 077; set -a; . /data/mysync/data/env; MYSYNC_DATA=/data/mysync/data/mysync.sqlite /data/mysync/mysync backup FILE'
 ```
 
 The server sends with `curl`, which myos has. In the Alpine root, install
@@ -215,11 +222,14 @@ Install, as root on myos:
 
 ```sh
 R=https://raw.githubusercontent.com/my2791/mysync/main/server/deploy
+umask 077
 mkdir -p /data/mysync/data && cd /data/mysync
+chmod 700 /data/mysync/data
 curl -fLO https://github.com/my2791/mysync/releases/latest/download/mysync-myos-x86_64
 mv mysync-myos-x86_64 mysync && chmod +x mysync
 curl -fLO $R/run.sh && curl -fLO $R/update.sh
 printf 'MYSYNC_LISTEN=127.0.0.1:3100\nMYSYNC_ORIGINS=https://myapp.matasci.xyz\n' > data/env
+chmod 600 data/env
 ./mysync --version
 sh run.sh &
 sleep 2; curl -s http://127.0.0.1:3100/v1/info
@@ -253,11 +263,14 @@ database, and every device would send everything again.
 2. Keep a copy to go back to, then copy the database and the settings,
    and check the copy before anything is started:
    ```sh
+   umask 077
    A=/data/alpine/var/lib/mysync
    cp $A/mysync.sqlite /data/mysync-before-native.sqlite
    mkdir -p /data/mysync/data
+   chmod 700 /data/mysync/data
    ls /data/mysync/data/                 # no mysync.sqlite* may be here yet
    cp $A/mysync.sqlite* $A/env /data/mysync/data/
+   chmod 600 /data/mysync-before-native.sqlite /data/mysync/data/*
    cmp $A/mysync.sqlite /data/mysync/data/mysync.sqlite && echo same
    ```
    Only after `same`, put the old files out of the way, so the old server

@@ -14,7 +14,16 @@ fn private_dir(path: &Path) -> io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         dir.mode(0o700);
     }
-    dir.recursive(true).create(path)
+    dir.recursive(true).create(path)?;
+    if !fs::symlink_metadata(path)?.file_type().is_dir() {
+        return Err(io::Error::other(format!("expected a directory at {}", path.display())));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 // Reject symlinks and special files. A missing file is a fresh install.

@@ -471,12 +471,28 @@ fn a_backup_replaces_the_one_before_and_is_a_database_of_its_own() {
     let dir = std::env::temp_dir().join(format!("mysync-backup-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (data, copy) = (dir.join("data.sqlite"), dir.join("copy.sqlite"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::File::create(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     let store = Store::open(&data, Registration::Open).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o600);
+    }
     store.register(&serde_json::from_value(registration("ann", &[1; 32])).unwrap()).unwrap();
     let epoch = |store: &Store| store.sync(1, &Default::default()).unwrap().epoch;
 
     store.backup(&copy).unwrap();
     store.backup(&copy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+    }
     let restored = Store::open(&copy, Registration::Closed).unwrap();
     assert!(!epoch(&store).is_empty());
     assert_ne!(epoch(&store), epoch(&restored), "devices can tell a backup that was put back");

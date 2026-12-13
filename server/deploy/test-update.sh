@@ -10,6 +10,10 @@ dir="$ALPINE_ROOT/etc/mysync"
 mkdir -p "$MYSYNC_APP" "$MYSYNC_HOME" "$MYSYNC_RELEASES" "$work/bin"
 echo $$ > "$MYSYNC_HOME/mysync.pid"
 echo 'MYSYNC_LISTEN=127.0.0.1:3100' > "$MYSYNC_HOME/env"
+mkdir "$MYSYNC_HOME/backups"
+echo old > "$MYSYNC_HOME/backups/old.sqlite"
+chmod 755 "$MYSYNC_HOME" "$MYSYNC_HOME/backups"
+chmod 644 "$MYSYNC_HOME/mysync.pid" "$MYSYNC_HOME/env" "$MYSYNC_HOME/backups/old.sqlite"
 cp "$server" "$MYSYNC_APP/mysync"
 cat > "$work/bin/wget" <<'EOF'
 #!/bin/sh
@@ -33,6 +37,10 @@ export SYSTEM=Linux
 release linux
 update
 cmp server/deploy/files-backup.py "$MYSYNC_APP/files-backup.py"
+test "$(stat -c %a "$MYSYNC_HOME")" = 700
+test "$(stat -c %a "$MYSYNC_HOME/env")" = 600
+test "$(stat -c %a "$MYSYNC_HOME/backups")" = 700
+test "$(stat -c %a "$MYSYNC_HOME/backups/old.sqlite")" = 600
 
 export SYSTEM=myos
 release myos
@@ -54,6 +62,7 @@ test ! -e "$dir/backup.remote"
 release myos
 update
 cmp "$work/old" "$dir/run-backup.sh.previous"
+test "$(stat -c %a "$dir")" = 700
 test "$(cat "$dir/backup.remote")" = backblaze:example-bucket/archive
 test -f "$dir/reuse-primary"
 test -x "$MYSYNC_APP/bin/rclone"

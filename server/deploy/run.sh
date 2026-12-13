@@ -6,6 +6,7 @@
 # Natively on myos (no Linux layer) everything is under /data/mysync instead:
 # the settings and the log in /data/mysync/data.
 set -u
+umask 077
 if [ "$(uname -s)" = myos ]; then
   APP=/data/mysync DATA=/data/mysync/data
 else
@@ -15,6 +16,34 @@ APP="${MYSYNC_APP:-$APP}"
 DATA="${MYSYNC_HOME:-$DATA}"
 PIDFILE="$DATA/mysync.pid"
 
+fail() { echo "run: $*" >&2; exit 1; }
+private_file() {
+  path=$1
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    [ -f "$path" ] && [ ! -L "$path" ] || fail "expected a regular file at $path"
+    chmod 600 "$path" || fail "cannot make $path private"
+  fi
+}
+
+# Repair state created by older releases before reading settings or opening
+# SQLite. Refuse links and special files instead of applying permissions to an
+# attacker-selected target.
+mkdir -p "$DATA" || fail "cannot create $DATA"
+[ -d "$DATA" ] && [ ! -L "$DATA" ] || fail "expected a directory at $DATA"
+chmod 700 "$DATA" || fail "cannot make $DATA private"
+for file in "$DATA/env" "$DATA/mysync.sqlite" "$DATA/mysync.sqlite-wal" \
+  "$DATA/mysync.sqlite-shm" "$DATA/mysync.sqlite-journal" "$DATA/mysync.log" "$PIDFILE"; do
+  private_file "$file"
+done
+if [ -e "$DATA/backups" ] || [ -L "$DATA/backups" ]; then
+  [ -d "$DATA/backups" ] && [ ! -L "$DATA/backups" ] || fail "expected a directory at $DATA/backups"
+  chmod 700 "$DATA/backups" || fail "cannot make $DATA/backups private"
+  for file in "$DATA/backups"/*; do
+    [ -e "$file" ] || [ -L "$file" ] || continue
+    private_file "$file"
+  done
+fi
+
 if [ "${1:-}" = restart ]; then
   [ -s "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null \
     && echo "server stopped; run.sh brings it back in 2s" \
@@ -22,7 +51,7 @@ if [ "${1:-}" = restart ]; then
   exit 0
 fi
 
-mkdir -p "$DATA" && cd "$DATA" || exit 1
+cd "$DATA" || exit 1
 while :; do
   (
     set -a
