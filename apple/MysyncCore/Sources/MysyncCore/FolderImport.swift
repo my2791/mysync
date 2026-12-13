@@ -16,6 +16,13 @@ public struct FolderImport {
         case missing, folder(String), conflict
     }
 
+    /// Thrown by `createFolder` or `upload` for an item that a retry cannot help.
+    public struct Skip: LocalizedError {
+        public let reason: String
+        public init(_ reason: String) { self.reason = reason }
+        public var errorDescription: String? { reason }
+    }
+
     public static func run(
         root: URL, parent: String,
         lookup: (String, String) -> Destination,
@@ -32,9 +39,7 @@ public struct FolderImport {
             let name = url.lastPathComponent
             do {
                 try Task.checkCancellation()
-                let kind = try await Task.detached {
-                    try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
-                }.value
+                let kind = try await Task.detached { try itemKind(url) }.value
                 switch (kind, lookup(parent, name)) {
                 case (.typeDirectory, let destination):
                     let id: String
@@ -49,9 +54,7 @@ public struct FolderImport {
                         continue
                     }
                     let children = try await Task.detached {
-                        try coordinatedRead(url) { directory in
-                            try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-                        }
+                        try coordinatedRead(url, read: listing)
                     }.value
                     for child in children.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
                         pending.append((child, id, path + "/" + child.lastPathComponent))
@@ -64,6 +67,8 @@ public struct FolderImport {
                 default:
                     progress.skipped.append("\(path) — unsupported item")
                 }
+            } catch let skip as Skip {
+                progress.skipped.append("\(path) — \(skip.reason)")
             } catch {
                 progress.failed.append("\(path) — \(describe(error))")
                 if Task.isCancelled { break }
@@ -71,6 +76,35 @@ public struct FolderImport {
         }
         progress.current = ""
         update(progress)
+    }
+}
+
+private let stubSuffix = ".icloud"
+
+/// The type of an item. An evicted iCloud file may be only a `.name.icloud`
+/// stub until a coordinated read fetches it: that is still a regular file.
+private func itemKind(_ url: URL) throws -> FileAttributeType? {
+    let manager = FileManager.default
+    do {
+        return try manager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+    } catch {
+        let stub = url.deletingLastPathComponent().appendingPathComponent("." + url.lastPathComponent + stubSuffix)
+        guard manager.fileExists(atPath: stub.path) else { throw error }
+        return .typeRegular
+    }
+}
+
+/// A directory's entries without hidden files such as .DS_Store, and with
+/// iCloud stubs replaced by the items they stand for.
+private func listing(_ directory: URL) throws -> [URL] {
+    var seen = Set<String>()
+    return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).compactMap { entry in
+        var name = entry.lastPathComponent
+        if name.hasPrefix("."), name.hasSuffix(stubSuffix), name.count > stubSuffix.count + 1 {
+            name = String(name.dropFirst().dropLast(stubSuffix.count))
+        }
+        guard !name.hasPrefix("."), seen.insert(name).inserted else { return nil }
+        return name == entry.lastPathComponent ? entry : directory.appendingPathComponent(name)
     }
 }
 

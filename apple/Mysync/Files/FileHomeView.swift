@@ -19,7 +19,7 @@ struct FileHomeView: View {
     @State private var bin = false
     @State private var query = ""
     @State private var importing = false
-    @State private var pickingFolder = false
+    @State private var importingFolder = false
     @State private var exporting = false
     @State private var document: ExportFile?
     @State private var filename = ""
@@ -56,8 +56,8 @@ struct FileHomeView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
                         if !bin {
-                            Button("Upload") { pickingFolder = false; importing = true }
-                            Button("Import folder") { pickingFolder = true; importing = true }
+                            Button("Upload") { importing = true }
+                            Button("Import folder") { importingFolder = true }
                             Button("New folder") { editing = nil; name = ""; naming = true }
                             Button("Recycle bin") { bin = true; query = "" }
                         }
@@ -67,14 +67,19 @@ struct FileHomeView: View {
                     .disabled(files.busy)
                 }
             }
-            .fileImporter(isPresented: $importing, allowedContentTypes: pickingFolder ? [.folder] : [.data]) { result in
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
                 switch result {
-                case .success(let url):
-                    Task {
-                        if pickingFolder { await files.importFolder(url, parent: parent) }
-                        else { await files.upload(url, parent: parent) }
-                    }
+                case .success(let url): Task { await files.upload(url, parent: parent) }
                 case .failure(let error): files.failure = words(error)
+                }
+            }
+            // On a view of its own: one view presents only one importer.
+            .background {
+                Color.clear.fileImporter(isPresented: $importingFolder, allowedContentTypes: [.folder]) { result in
+                    switch result {
+                    case .success(let url): Task { await files.importFolder(url, parent: parent) }
+                    case .failure(let error): files.failure = words(error)
+                    }
                 }
             }
             .fileExporter(isPresented: $exporting, document: document, contentType: .data, defaultFilename: filename) { result in
@@ -115,8 +120,10 @@ struct FileHomeView: View {
                     ForEach(progress.skipped.indices, id: \.self) { Text(progress.skipped[$0]) }
                 }
             }
-            if !files.busy {
-                if !progress.failed.isEmpty || !progress.skipped.isEmpty {
+            if files.importing {
+                Button("Cancel import", role: .destructive) { files.cancelImport() }
+            } else if !files.busy {
+                if !progress.failed.isEmpty {
                     Button("Retry import") { Task { await files.retryImport() } }
                 }
                 Button("Dismiss") { files.dismissImport() }
@@ -144,7 +151,7 @@ struct FileHomeView: View {
         }
         .disabled(files.busy)
         .contextMenu {
-            if !bin {
+            if !bin && !files.busy {
                 Button("Rename") { editing = item; name = f.name; naming = true }
                 Button(f.favorite == true ? "Remove favorite" : "Add favorite") {
                     files.save(item.id, ["favorite": f.favorite != true])
