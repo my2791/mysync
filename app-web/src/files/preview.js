@@ -1,3 +1,4 @@
+import { bufferLimit } from './files.js'
 import { h } from '../dom.js'
 
 // Keep a live PDF's scroll position through sync, and never display a late
@@ -16,18 +17,18 @@ export function previewPane(library, pane) {
     const text = /^(text\/|application\/json)/.test(data.mime) || /\.(txt|md|csv|json|log|ini)$/i.test(item.name)
     const image = /^image\/(jpeg|png|gif|webp|avif)$/.test(data.mime)
     const pdf = data.mime === 'application/pdf' || (!data.mime && /\.pdf$/i.test(item.name))
-    const next = JSON.stringify([item.id, data.chunks, image, pdf, text])
+    const next = JSON.stringify([item.id, data.key, image, pdf, text])
     if (version === next) return
     clear()
     version = next
     const hint = message => pane.replaceChildren(h('p.hint', {}, message))
-    if (!image && !pdf && !text) return hint('Download this file to open it in another app.')
+    if (data.size > bufferLimit || (!image && !pdf && !text)) return hint('Download this file to open it in another app.')
     if (text && data.size > 2 * 1024 * 1024) return hint('Text preview is limited to 2 MiB. Download to read the full file.')
     const controller = request = new AbortController()
     const { signal } = controller
     hint('Opening file…')
     try {
-      const blob = await library.read(data, false, signal)
+      const blob = await library.read(data, signal)
       if (signal.aborted) return
       if (text && !image && !pdf) {
         const content = await blob.text()

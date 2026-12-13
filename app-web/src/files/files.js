@@ -1,5 +1,6 @@
-import { FileUpload, file_chunk } from '../core/mysync_core.js'
+import { FileUpload, FileDownload } from '../core/mysync_core.js'
 
+export const bufferLimit = 32 * 1024 * 1024
 const chunk = 4 * 1024 * 1024
 const offline = () => caches.open('mysync-offline-files')
 
@@ -16,6 +17,10 @@ export class Files {
     return JSON.parse(this.replica.files()).map(({ fields, ...item }) => ({ ...item, ...fields }))
   }
 
+  manifest(data) {
+    return data.chunks ? data : JSON.parse(this.replica.file_manifest(data.id, data.key))
+  }
+
   save(previous, patch) {
     if (this.stopped) throw Error('Session ended')
     const { id = '', updated, conflict, dirty, ...fields } = previous || {}
@@ -26,6 +31,7 @@ export class Files {
       throw Error('This item changed. Reopen it to review the latest version.')
     if (patch.trashed && fields.folder && this.list().some(x => x.parent === id && !x.trashed))
       throw Error('Move the contents out of this folder first.')
+    if (fields.data && !patch.data) fields.data = this.manifest(fields.data)
     const saved = this.replica.save_file(id, JSON.stringify({ ...fields, ...patch }), Date.now())
     this.model.changed()
     return saved
@@ -36,24 +42,34 @@ export class Files {
   }
 
   async request(hash, body, signal) {
-    if (this.stopped) throw Error('Session ended')
-    const response = await fetch(this.session.server + '/v1/objects/' + hash, {
-      method: body ? 'POST' : 'GET', body, signal, cache: 'no-store', redirect: 'error',
-      headers: { authorization: 'Bearer ' + this.session.token },
-    })
-    if (!response.ok) throw Error('File storage unavailable or damaged (HTTP ' + response.status + ').')
-    return response
+    // Object writes are idempotent. Retry the same sealed bytes and digest.
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted()
+      if (this.stopped) throw Error('Session ended')
+      try {
+        const response = await fetch(this.session.server + '/v1/objects/' + hash, {
+          method: body ? 'POST' : 'GET', body, signal, cache: 'no-store', redirect: 'error',
+          headers: { authorization: 'Bearer ' + this.session.token },
+        })
+        if (response.ok) return body ? undefined : await response.arrayBuffer()
+        if (attempt >= 3 || ![408, 429, 500, 502, 503, 504].includes(response.status))
+          throw Error('File storage unavailable or damaged (HTTP ' + response.status + ').')
+      } catch (error) {
+        if (attempt >= 3 || !(error instanceof TypeError) || signal?.aborted) throw error
+      }
+      await new Promise(resolve => setTimeout(resolve, 500 * 2 ** attempt))
+    }
   }
 
   async upload(file, parent, previous, progress, links = []) {
     if (previous?.dirty) throw Error('Sync the current version before replacing it.')
-    if (file.size > 128 * 1024 * 1024) throw Error('The current limit is 128 MiB per file.')
-    const upload = new FileUpload(file.size, file.type)
+    if (file.size > 256 * 1024 ** 3) throw Error('The limit is 256 GiB per file.')
+    const upload = new FileUpload(BigInt(file.size), file.type)
     try {
       for (let offset = 0; offset < file.size; offset += chunk) {
         const bytes = await file.slice(offset, offset + chunk).arrayBuffer()
         const sealed = upload.push(new Uint8Array(bytes))
-        await this.request(JSON.parse(upload.manifest()).chunks.at(-1), sealed)
+        await this.request(upload.last_hash(), sealed)
         progress(Math.min(offset + chunk, file.size))
       }
       const data = JSON.parse(upload.manifest())
@@ -63,32 +79,61 @@ export class Files {
     }
   }
 
-  // Cache keys contain ciphertext digests only. No decrypted file enters Cache Storage.
-  async read(data, pin = false, signal) {
+  // Await each write before fetching the next chunk. Pin and restore verify
+  // the same stream without retaining plaintext.
+  async stream(data, { pin = false, signal, write } = {}) {
     const cache = globalThis.caches && await offline()
     if (!cache && pin) throw Error('Offline storage unavailable')
-    const parts = []
-    const manifest = JSON.stringify(data)
-    for (const [index, hash] of data.chunks.entries()) {
-      const key = new URL('./offline/' + hash, location.href).href
-      const cached = await cache?.match(key)
-      signal?.throwIfAborted()
-      const bytes = new Uint8Array(await (cached || await this.request(hash, undefined, signal)).arrayBuffer())
-      try {
-        parts.push(file_chunk(manifest, index, bytes))
-      } catch (error) {
-        if (cached) await cache.delete(key)
-        throw error
+    data = this.manifest(data)
+    const reader = new FileDownload(JSON.stringify(data))
+    let count = 0
+    try {
+      for (const [index, hash] of data.chunks.entries()) {
+        const key = new URL('./offline/' + hash, location.href).href
+        const cached = await cache?.match(key)
+        signal?.throwIfAborted()
+        if (this.stopped) throw Error('Session ended')
+        const bytes = new Uint8Array(cached ? await cached.arrayBuffer() : await this.request(hash, undefined, signal))
+        let plain
+        try {
+          plain = reader.read(index, bytes)
+        } catch (error) {
+          if (cached) await cache.delete(key)
+          throw error
+        }
+        if (this.stopped) throw Error('Session ended')
+        if (pin && !cached) await cache.put(key, new Response(bytes))
+        count += plain.length
+        await write?.(plain, count)
       }
-      if (pin && !cached) await cache.put(key, new Response(bytes))
+      if (count !== data.size || this.stopped) throw Error('Incomplete download')
+    } finally {
+      reader.free()
     }
-    const blob = new Blob(parts, { type: data.mime })
-    if (blob.size !== data.size || this.stopped) throw Error('Incomplete download')
-    return blob
+  }
+
+  async read(data, signal) {
+    if (data.size > 128 * 1024 ** 2) throw Error('File too large to open in memory.')
+    const parts = []
+    await this.stream(data, { signal, write: bytes => parts.push(bytes) })
+    return new Blob(parts, { type: data.mime })
+  }
+
+  async downloadTo(data, output, progress) {
+    try {
+      await this.stream(data, { write: async (bytes, count) => {
+        await output.write(bytes)
+        progress(count)
+      } })
+      await output.close()
+    } catch (error) {
+      await output.abort().catch(() => {})
+      throw error
+    }
   }
 
   async removeOffline(data) {
     const cache = await offline()
-    for (const hash of data.chunks) await cache.delete(new URL('./offline/' + hash, location.href))
+    for (const hash of this.manifest(data).chunks) await cache.delete(new URL('./offline/' + hash, location.href))
   }
 }

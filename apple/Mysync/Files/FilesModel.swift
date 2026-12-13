@@ -9,13 +9,14 @@ struct LibraryItem: Identifiable, Decodable {
         let folder: Bool
         let favorite: Bool?
         let trashed: Int64?
-        let data: Manifest?
+        let data: Summary?
     }
-    struct Manifest: Codable {
+    struct Summary: Decodable {
         let key: String
-        let chunks: [String]
         let size: Int
-        let mime: String
+    }
+    struct Manifest: Decodable {
+        let chunks: [String]
     }
     let id: String
     let fields: Fields
@@ -27,6 +28,13 @@ final class FilesModel: SyncedModel {
     override var app: SyncedApp { .files }
     @Published var items: [LibraryItem] = []
     @Published var busy = false
+    @Published private(set) var progress = 0.0
+
+    // Avoid rebuilding the library list on every chunk of a long transfer.
+    private func report(_ fraction: Double) {
+        if fraction == 1 || fraction - progress >= 0.01 { progress = fraction }
+    }
+
     @Published var failure: String?
 
     override func refresh() {
@@ -54,50 +62,108 @@ final class FilesModel: SyncedModel {
         request.httpMethod = body == nil ? "GET" : "POST"
         request.httpBody = body
         request.setValue("Bearer " + info.token, forHTTPHeaderField: "Authorization")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              Keychain.load()?.token == info.token else { throw URLError(.badServerResponse) }
-        return data
+        for attempt in 0...3 {
+            guard Keychain.load()?.token == info.token else { throw URLError(.userAuthenticationRequired) }
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse, Keychain.load()?.token == info.token else {
+                    throw URLError(.badServerResponse)
+                }
+                if (200..<300).contains(http.statusCode) { return data }
+                guard [408, 429, 500, 502, 503, 504].contains(http.statusCode), attempt < 3 else {
+                    throw URLError(.badServerResponse)
+                }
+            } catch let error as URLError {
+                guard attempt < 3, [.timedOut, .networkConnectionLost, .notConnectedToInternet,
+                                    .cannotConnectToHost].contains(error.code) else { throw error }
+            }
+            try await Task.sleep(nanoseconds: 500_000_000 << attempt)
+        }
+        throw URLError(.badServerResponse)
     }
 
-    func upload(_ url: URL, parent: String) async {
+    func upload(_ urls: [URL], parent: String) async {
         guard !busy else { return }
         busy = true
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer {
-            busy = false
-            if scoped { url.stopAccessingSecurityScopedResource() }
-        }
+        defer { busy = false }
         do {
-            let file = try FileHandle(forReadingFrom: url)
-            defer { try? file.close() }
-            let length = try file.seekToEnd()
-            guard length <= 128 * 1024 * 1024 else { failure = "Maximum file size is 128 MiB."; return }
-            try file.seek(toOffset: 0)
-            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-            let upload = try FileUpload(size: UInt32(length), mime: mime)
-            while let bytes = try file.read(upToCount: 4 * 1024 * 1024), !bytes.isEmpty {
-                let sealed = try upload.push(bytes: bytes)
-                let manifest = try JSONDecoder().decode(LibraryItem.Manifest.self, from: Data(upload.manifest().utf8))
-                guard let hash = manifest.chunks.last else { throw URLError(.cannotDecodeContentData) }
-                _ = try await transfer(hash, body: sealed)
+            for url in urls {
+                progress = 0
+                try await uploadFile(url, parent: parent)
+                if failure != nil { return }
             }
-            let data = try JSONSerialization.jsonObject(with: Data(upload.manifest().utf8))
-            save("", ["folder": false, "parent": parent, "name": url.lastPathComponent, "data": data])
         } catch { failure = words(error) }
     }
 
-    func download(_ item: LibraryItem) async throws -> Data {
-        guard let data = item.fields.data else { throw URLError(.cannotDecodeContentData) }
-        busy = true
-        defer { busy = false }
-        let manifest = String(decoding: try JSONEncoder().encode(data), as: UTF8.self)
-        var result = Data()
-        for (index, hash) in data.chunks.enumerated() {
-            let sealed = try await transfer(hash)
-            result.append(try fileChunk(manifest: manifest, index: UInt32(index), bytes: sealed))
+    private func uploadFile(_ url: URL, parent: String) async throws {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let length = try file.seekToEnd()
+        guard length <= 256 * 1024 * 1024 * 1024 else { failure = "Maximum file size is 256 GiB."; return }
+        try file.seek(toOffset: 0)
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        let upload = try FileUpload(size: length, mime: mime)
+        var sent: UInt64 = 0
+        while sent < length {
+            let count = Int(min(length - sent, 4 * 1024 * 1024))
+            let sealed = try await Task.detached {
+                var bytes = Data()
+                while bytes.count < count {
+                    guard let part = try file.read(upToCount: count - bytes.count), !part.isEmpty else {
+                        throw URLError(.cannotDecodeContentData)
+                    }
+                    bytes.append(part)
+                }
+                return try upload.push(bytes: bytes)
+            }.value
+            guard let hash = upload.lastHash() else { throw URLError(.cannotDecodeContentData) }
+            _ = try await transfer(hash, body: sealed)
+            sent += UInt64(count)
+            report(Double(sent) / Double(length))
         }
-        guard result.count == data.size else { throw URLError(.cannotDecodeContentData) }
-        return result
+        guard try file.seekToEnd() == length else { throw URLError(.cannotDecodeContentData) }
+        let data = try JSONSerialization.jsonObject(with: Data(upload.manifest().utf8))
+        save("", ["folder": false, "parent": parent, "name": url.lastPathComponent, "data": data])
+    }
+
+    func download(_ item: LibraryItem, to folder: URL) async throws {
+        guard !busy, let data = item.fields.data else { throw URLError(.cannotDecodeContentData) }
+        let name = item.fields.name
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
+            throw URLError(.badURL)
+        }
+        progress = 0
+        busy = true
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer {
+            busy = false
+            if scoped { folder.stopAccessingSecurityScopedResource() }
+        }
+        let destination = folder.appendingPathComponent(name)
+        guard !FileManager.default.fileExists(atPath: destination.path) else {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        let manifest = try replica.fileManifest(id: item.id, key: data.key)
+        let reader = try FileDownload(manifest: manifest)
+        let chunks = try JSONDecoder().decode(LibraryItem.Manifest.self, from: Data(manifest.utf8)).chunks
+        // Stage beside the destination so finishing needs no second full-size copy.
+        let partial = folder.appendingPathComponent(".\(UUID().uuidString).partial")
+        try Data().write(to: partial, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: partial) }
+        let file = try FileHandle(forWritingTo: partial)
+        defer { try? file.close() }
+        for (index, hash) in chunks.enumerated() {
+            let sealed = try await transfer(hash)
+            try await Task.detached {
+                let bytes = try reader.read(index: UInt32(index), bytes: sealed)
+                try file.write(contentsOf: bytes)
+            }.value
+            report(Double(index + 1) / Double(chunks.count))
+        }
+        guard try file.offset() == UInt64(data.size) else { throw URLError(.cannotDecodeContentData) }
+        try file.close()
+        try FileManager.default.moveItem(at: partial, to: destination)
     }
 }

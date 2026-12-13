@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub const CHUNK: usize = 4 * 1024 * 1024;
-pub const MAX: usize = 128 * 1024 * 1024;
+pub const MAX: u64 = 256 * 1024 * 1024 * 1024;
 
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -15,7 +15,7 @@ pub fn digest(bytes: &[u8]) -> String {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Manifest {
     key: String,
-    pub size: usize,
+    pub size: u64,
     pub chunks: Vec<String>,
     pub mime: String,
 }
@@ -25,7 +25,7 @@ fn invalid() -> Error {
 }
 
 impl Manifest {
-    pub fn new(size: usize, mime: String) -> Result<Self> {
+    pub fn new(size: u64, mime: String) -> Result<Self> {
         if size > MAX {
             return Err(invalid());
         }
@@ -37,10 +37,10 @@ impl Manifest {
     }
 
     fn length(&self, index: usize) -> Result<usize> {
-        if self.size > MAX || index >= self.size.div_ceil(CHUNK) {
+        if self.size > MAX || index >= self.size.div_ceil(CHUNK as u64) as usize {
             return Err(invalid());
         }
-        Ok((self.size - index * CHUNK).min(CHUNK))
+        Ok((self.size - index as u64 * CHUNK as u64).min(CHUNK as u64) as usize)
     }
 
     pub fn push(&mut self, plain: &[u8]) -> Result<Vec<u8>> {
@@ -68,7 +68,7 @@ impl Manifest {
     pub fn validate(&self) -> Result<()> {
         crypto::decode_key(&self.key)?;
         if self.size > MAX
-            || self.chunks.len() != self.size.div_ceil(CHUNK)
+            || self.chunks.len() != self.size.div_ceil(CHUNK as u64) as usize
             || self.chunks.iter().any(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return Err(invalid());
@@ -78,15 +78,36 @@ impl Manifest {
 }
 
 impl Replica {
+    // Browsing needs sizes and version identity, never the full digest lists.
     pub fn files(&self) -> Vec<Value> {
-        self.list()
-            .into_iter()
-            .filter(|i| i.content.kind == "file")
-            .map(|i| {
-                json!({"id":i.id,"fields":i.content.fields,"updated":i.content.updated_at,
-              "conflict":i.content.conflict_of,"dirty":i.dirty})
+        self.live_items()
+            .filter(|(_, content, _)| content.kind == "file")
+            .map(|(id, content, dirty)| {
+                let fields: Fields = content
+                    .fields
+                    .iter()
+                    .map(|(name, value)| {
+                        let summary = if name == "data" {
+                            json!({"id":id,"key":value["key"],"size":value["size"],"mime":value["mime"]})
+                        } else {
+                            value.clone()
+                        };
+                        (name.clone(), summary)
+                    })
+                    .collect();
+                json!({"id":id,"fields":fields,"updated":content.updated_at,
+                    "conflict":content.conflict_of,"dirty":dirty})
             })
             .collect()
+    }
+
+    pub fn file_manifest(&self, id: &str, key: &str) -> Result<Value> {
+        let mut content = self.get(id).ok_or_else(invalid)?.content;
+        let data = content.fields.remove("data").ok_or_else(invalid)?;
+        if content.kind != "file" || data["key"] != key {
+            return Err(Error::Invalid("This file changed. Reopen it to try again.".into()));
+        }
+        Ok(data)
     }
 
     pub fn save_file(&mut self, id: &str, fields: Fields, now: i64) -> Result<String> {
@@ -134,8 +155,35 @@ impl Replica {
 mod tests {
     use super::*;
     #[test]
+    fn large_file_round_trips_through_sync_and_authenticates_tail() {
+        // Stand in for earlier ciphertext objects without allocating their contents.
+        let size = 200_u64 * 1024 * 1024 * 1024 + 3;
+        let mut m = Manifest::new(size, String::new()).unwrap();
+        let index = (size / CHUNK as u64) as usize;
+        m.chunks.resize(index, digest(b"earlier chunk"));
+        let tail = m.push(b"end").unwrap();
+        let mut r = Replica::new([1; 32]);
+        let fields = json!({"name":"archive","folder":false,"parent":"","data":m});
+        let id = r.save_file("", fields.as_object().unwrap().clone(), 1).unwrap();
+        let mut server = crate::replica::testing::MemoryServer::default();
+        let request = r.begin_sync().unwrap();
+        assert_eq!(request.changes.len(), 1);
+        r.finish_sync(&server.sync(&request)).unwrap();
+        let mut other = Replica::new([1; 32]);
+        let pull = other.begin_sync().unwrap();
+        other.finish_sync(&server.sync(&pull)).unwrap();
+        let items = other.files();
+        assert!(items[0]["fields"]["data"].get("chunks").is_none());
+        assert!(other.file_manifest(&id, "stale").is_err());
+        let restored: Manifest = serde_json::from_value(other.file_manifest(&id, &m.key).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.size, size);
+        assert_eq!(restored.read(index, &tail).unwrap(), b"end");
+    }
+
+    #[test]
     fn authenticates_order_length_and_contents() {
-        let mut m = Manifest::new(CHUNK + 1, String::new()).unwrap();
+        let mut m = Manifest::new(CHUNK as u64 + 1, String::new()).unwrap();
         assert!(m.validate().is_err());
         let first = m.push(&vec![7; CHUNK]).unwrap();
         let mut last = m.push(&[2]).unwrap();
