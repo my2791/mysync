@@ -21,16 +21,34 @@ staging directory. Never pass the live database to `--snapshot`.
 
 ## Install
 
-These commands assume the default layout and a working Alpine root at
-`/data/alpine`. Run them in the native shell. Start with a private directory
-and transfer the files from a trusted checkout using the paths below.
-For an existing installation, save the old scripts and configuration first.
+Run these commands in the native shell. The server stays native. Its backup
+helpers require a working Alpine root at `/data/alpine`. If the root is
+absent, updates skip the optional helpers. Prepare Alpine once:
 
 ```sh
 linux --root /data/alpine apk add rclone python3
 linux --root /data/alpine sh -c 'umask 077; mkdir -p /etc/mysync; chmod 700 /etc/mysync'
-mkdir -p /data/mysync/bin
 ```
+
+**Existing VPS with the old updater:** after the first release containing
+the installer is published, replace `COMMIT` below with that release's full
+Git commit. Install the new updater once. Keep your existing configuration.
+
+```sh
+cd /data/mysync
+R=https://raw.githubusercontent.com/my2791/mysync/COMMIT/server/deploy
+curl -fsSL "$R/update.sh" -o update.sh.new && sh -n update.sh.new &&
+  cp -p update.sh update.sh.previous && mv update.sh.new update.sh
+```
+
+**Install or update** with the server running and no backup in progress:
+
+```sh
+sh /data/mysync/update.sh
+```
+
+Look for `backup tools installed`. This works even if the server binary
+is already current. The verified release contains the following files:
 
 | File relative to this guide | Destination on myos |
 | --- | --- |
@@ -40,10 +58,18 @@ mkdir -p /data/mysync/bin
 | `set-password.py` | `/data/alpine/etc/mysync/set-password.py` |
 | [../files-backup.py](../files-backup.py) | `/data/alpine/etc/mysync/files-backup.py` |
 
-Use Unix line endings. Run `chmod 755 /data/mysync/bin/rclone`. The wrapper
-assumes `/bin/etc/linux`. Check with `command -v linux`. The two other scripts
-run via `sh`. Install all three backup files together when upgrading from a
-hand-edited `files-staged.py`. The new launcher ignores old staging files.
+The installer manages these five paths, makes the wrapper executable and
+keeps replaced scripts with a `.previous` suffix. The wrapper assumes
+`/bin/etc/linux`. Check with `command -v linux`. The installer never runs a
+cloud backup, changes its schedule or replaces existing configuration files.
+
+For the original hand-installed `files-staged.py` setup, the installer
+copies the inline `backblaze:BUCKET/archive` destination into a missing
+`backup.remote` and records the old combined-config behavior in
+`reuse-primary`. It leaves `files-staged.py` and the old snapshot alone.
+If the launcher uses a custom destination, set `backup.remote` yourself
+before upgrading. Verify migration with `sh /data/mysync/backup.sh --list`
+and compare the IDs to your previous backups. Do not regenerate the password.
 
 ## Configure storage
 

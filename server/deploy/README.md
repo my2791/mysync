@@ -86,6 +86,29 @@ It downloads and verifies the latest binary, backs up the database to
 restarts and checks that the server answers; if not, it puts the old binary
 back. `update.sh rollback` does that by hand.
 
+After the health check, the updater installs the backup scripts bundled in
+the verified binary. Running it again on the same release also repairs or
+installs the scripts without a restart. Linux gets `/opt/mysync/files-backup.py`.
+For native myos with Alpine see [backup installation](myos/README.md#install).
+Rollback switches the server binary only. A failed health check leaves the
+old scripts in place. If script installation itself fails, the healthy
+server stays running and the updater exits with an error. Fix the reported
+problem and rerun the updater.
+
+**Existing installations:** the old updater updates only the binary. Once a
+release containing this change is published, replace the updater once from
+that release's Git commit. For example, in the Linux installation directory
+(inside Alpine if the server runs there), replace `COMMIT` with the full
+release commit from GitHub:
+
+```sh
+cd /opt/mysync
+R=https://raw.githubusercontent.com/my2791/mysync/COMMIT/server/deploy
+curl -fsSL "$R/update.sh" -o update.sh.new && sh -n update.sh.new &&
+  cp -p update.sh update.sh.previous && mv update.sh.new update.sh &&
+  sh update.sh
+```
+
 ## Backups
 
 If Files is enabled, also follow [the object backup and restore guide](files.md).
