@@ -30,7 +30,7 @@ jobs:
           sh scripts/ci-apt-prep.sh
           sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
           rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl && rustup default stable
-      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
         env:
           MYSYNC_COMMIT: ${{ github.sha }}
