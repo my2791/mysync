@@ -2,11 +2,15 @@ use mysync_server::{alerts::Alerts, router_with_alerts, store::Store, Registrati
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod backup_tools;
+
 const HELP: &str = "mysync server
 
   mysync                 run the server
   mysync backup FILE     write a consistent copy of the database to FILE
                          (works while the server is running)
+  mysync install-backup-tools APP [ALPINE_ROOT]
+                         install this release's backup scripts (used by update.sh)
   mysync two-step-off USERNAME
                          turn two-step sign-in off for an account whose
                          authenticator app is lost
@@ -42,6 +46,12 @@ async fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => {}
         ["--version"] => return println!("mysync {version}"),
+        ["install-backup-tools", app, roots @ ..] if roots.len() <= 1 => {
+            if let Err(e) = backup_tools::install(app.as_ref(), roots.first().map(|root| root.as_ref())) {
+                exit(&format!("backup tool installation failed: {e}"));
+            }
+            return println!("backup tools installed");
+        }
         ["backup", file] => {
             let result = if data.exists() {
                 Store::open(&data, Registration::Closed)

@@ -46,6 +46,8 @@ jobs:
           curl -fs http://127.0.0.1:8099/v1/info
           MYSYNC_DATA="$RUNNER_TEMP/check.sqlite" ./mysync-linux-x86_64 backup "$RUNNER_TEMP/copy.sqlite"
           sha256sum mysync-linux-x86_64 > mysync-linux-x86_64.sha256
+      - name: Check backup tool installation and migration
+        run: sh server/deploy/test-update.sh ./mysync-linux-x86_64
       - uses: actions/upload-artifact@v7
         with:
           name: server

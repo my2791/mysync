@@ -1,7 +1,7 @@
 #!/bin/sh
 # Updates the mysync server to the latest release, keeping the previous
 # binary for a rollback.
-#   sh /opt/mysync/update.sh            # update if a newer release exists
+#   sh /opt/mysync/update.sh            # update the binary and backup tools
 #   sh /opt/mysync/update.sh rollback   # go back to the previous binary
 #
 # Steps: download and verify the latest binary, back up the database, swap
@@ -60,6 +60,26 @@ swap_back() {
   healthy && say "back on $("$APP/mysync" --version)" || die "the server doesn't answer after the rollback either: see $DATA/mysync.log"
 }
 
+# Use the running release's embedded scripts, never an unrelated copy from
+# main. A helper failure should not undo an otherwise healthy server update.
+install_tools() {
+  if [ "$KIND" = myos ]; then
+    root=${ALPINE_ROOT:-/data/alpine}
+    if [ ! -d "$root/etc" ]; then
+      say "no Alpine root at $root; skipping optional S3 backup tools"
+      return 0
+    fi
+    set -- "$APP" "$root"
+  else
+    set -- "$APP"
+  fi
+  result=$("$APP/mysync" install-backup-tools "$@") ||
+    die "server is running but backup tools failed to install; correct the error and rerun update.sh"
+  # Old servers print usage and exit successfully for unknown commands.
+  [ "$result" = "backup tools installed" ] || die "this release does not include backup tools"
+  say "$result"
+}
+
 [ -s "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null || die "the server isn't running: start it with run.sh first"
 
 if [ "${1:-}" = rollback ]; then
@@ -82,6 +102,7 @@ latest="$(./mysync.new --version)" || { rm -f mysync.new; die "the new binary do
 if [ "$current" = "$latest" ]; then
   rm -f mysync.new
   say "already up to date: $current"
+  install_tools
   exit 0
 fi
 say "installed: $current"
@@ -98,6 +119,7 @@ mv mysync.new mysync
 restart
 if healthy; then
   say "done: now on $latest (previous binary kept; 'update.sh rollback' goes back)"
+  install_tools
 else
   echo "update: the new version doesn't answer; rolling back (log: $DATA/mysync.log)" >&2
   swap_back
