@@ -160,9 +160,7 @@ fn devices_agree_even_with_deletions() {
 
 #[test]
 fn every_accepted_version_stays_in_the_history() {
-    let store = Store::in_memory(Registration::First)
-        .unwrap()
-        .with_page(Page { items: 2, bytes: usize::MAX });
+    let store = Store::in_memory(Registration::First).unwrap().with_page(Page { items: 2, bytes: usize::MAX });
     let user = account(&store);
     let mut device = Replica::new(KEY);
     let id = device.create("note", text("v1"), 1).unwrap();
@@ -201,8 +199,7 @@ fn conflicts_share_the_response_item_and_byte_budgets() {
             .sync(user, &SyncRequest { since: 0, changes: vec![change("a", 1), change("b", 1), change("c", 1)] })
             .unwrap();
         assert_eq!(seeded.accepted.len(), 3);
-        let stale =
-            SyncRequest { since: seeded.cursor, changes: vec![change("a", 2), change("b", 2), change("c", 2)] };
+        let stale = SyncRequest { since: seeded.cursor, changes: vec![change("a", 2), change("b", 2), change("c", 2)] };
         store.sync(user, &stale).unwrap()
     };
 
@@ -214,6 +211,42 @@ fn conflicts_share_the_response_item_and_byte_budgets() {
     assert_eq!(byte_limited.conflicts.len(), 1);
     assert!(byte_limited.more);
     assert_eq!(byte_limited.conflicts[0].blob.len(), 12);
+}
+
+/// A device that was away comes back with edits to notes that all changed
+/// meanwhile. The server answers a few at a time; what it did not get to is
+/// neither accepted nor refused, and must go out again, not be forgotten.
+#[test]
+fn edits_the_server_did_not_get_to_are_sent_again() {
+    let store = Store::in_memory(Registration::First).unwrap().with_page(Page { items: 2, bytes: usize::MAX });
+    let user = account(&store);
+    let (mut home, mut away) = (Replica::new(KEY), Replica::new(KEY));
+    let ids: Vec<String> = (0..7).map(|n| home.create("note", text(&format!("note {n}\n")), 1).unwrap()).collect();
+    sync(&mut home, &store, user, false);
+    sync(&mut away, &store, user, false);
+    for (n, id) in ids.iter().enumerate() {
+        home.update(id, text(&format!("note {n}\nfrom home {n}\n")), 2).unwrap();
+        away.update(id, text(&format!("from away {n}\nnote {n}\n")), 3).unwrap();
+    }
+    sync(&mut home, &store, user, false);
+
+    // One answer names two of the seven and says there is more.
+    let request = away.begin_sync().unwrap();
+    assert_eq!(request.changes.len(), 7);
+    let response = store.sync(user, &request).unwrap();
+    assert!(response.accepted.is_empty() && response.more);
+    assert_eq!(response.items.len() + response.conflicts.len(), 2);
+    assert!(away.finish_sync(&response).unwrap().more);
+    assert!(away.unsent() >= 5);
+
+    sync(&mut away, &store, user, false);
+    sync(&mut home, &store, user, false);
+    assert_eq!((away.unsent(), home.unsent()), (0, 0));
+    assert_eq!(snapshot(&home), snapshot(&away));
+    let all: String = snapshot(&home).into_values().collect();
+    for n in 0..7 {
+        assert!(all.contains(&format!("from home {n}")) && all.contains(&format!("from away {n}")), "{all}");
+    }
 }
 
 #[test]

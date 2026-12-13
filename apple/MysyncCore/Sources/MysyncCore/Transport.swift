@@ -30,6 +30,21 @@ public func send(_ request: Request, with session: URLSession = .shared) async -
     }
 }
 
+/// Fetches every version of an item the server has. The server gives them a
+/// page at a time, newest first; the core says what to ask next and joins
+/// the pages into one answer, which its history readers take. Throws what
+/// the core makes of a page that failed, so a history is whole or an error.
+public func sendHistory(_ session: Session, id: String, with urlSession: URLSession = .shared) async throws -> Response {
+    var pages: [Response] = []
+    var request: Request? = session.historyRequest(id: id)
+    while let next = request {
+        let answer = await send(next, with: urlSession)
+        pages.append(answer)
+        request = try session.nextHistoryRequest(id: id, response: answer)
+    }
+    return try session.combineHistoryPages(responses: pages)
+}
+
 /// Milliseconds since 1970, as the core counts time.
 public func now() -> Int64 {
     Int64(Date().timeIntervalSince1970 * 1000)

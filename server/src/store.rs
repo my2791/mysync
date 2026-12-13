@@ -569,12 +569,7 @@ impl Store {
                 }
                 // The client believes we have this item and we do not.
                 None => {
-                    let conflict = ServerItem {
-                        id: change.id.clone(),
-                        rev: 0,
-                        deleted: true,
-                        blob: String::new(),
-                    };
+                    let conflict = ServerItem { id: change.id.clone(), rev: 0, deleted: true, blob: String::new() };
                     let item_bytes = conflict.id.len();
                     if self.page.full(response_items, response_bytes, item_bytes) && response_items > 0 {
                         response.more = true;

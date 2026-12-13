@@ -112,7 +112,7 @@ final class MysyncCoreTests: XCTestCase {
 
         // The server kept both versions of the edited note.
         let session = Session(info: phone)
-        let answer = await send(session.historyRequest(id: id))
+        let answer = try await sendHistory(session, id: id)
         let history = try session.history(replica: restarted, id: id, response: answer)
         XCTAssertEqual(history.compactMap { $0.note?.text }, ["two", "one"])
 

@@ -517,13 +517,6 @@ pub struct Response {
     pub body: String,
 }
 
-/// Continuation details for a bounded item-history response.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct HistoryPage {
-    pub before: u64,
-    pub more: bool,
-}
-
 impl From<Response> for client::Response {
     fn from(response: Response) -> client::Response {
         client::Response { status: response.status, body: response.body }
@@ -2192,13 +2185,11 @@ impl Session {
         self.0.history_request(&id).into()
     }
 
-    pub fn history_page_request(&self, id: String, before: u64) -> Request {
-        self.0.history_page_request(&id, before).into()
-    }
-
-    pub fn history_page(&self, response: Response) -> Result<HistoryPage> {
-        let page = self.0.revision_page(&response.into())?;
-        Ok(HistoryPage { before: page.before, more: page.more })
+    /// The request for the next page of an item's versions, after the page
+    /// in `response`; none after the last. `sendHistory` in the Swift
+    /// package follows them.
+    pub fn next_history_request(&self, id: String, response: Response) -> Result<Option<Request>> {
+        Ok(self.0.next_history_request(&id, &response.into())?.map(Request::from))
     }
 
     /// Joins fetched pages before a history reader compares adjacent versions.

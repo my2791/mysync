@@ -206,9 +206,9 @@ impl Session {
         to_json(&self.0.history_request(id))
     }
 
+    /// The request for the next page of versions, or `null` after the last.
     pub fn next_history_page_request(&self, id: &str, response: &str) -> JsResult<String> {
-        let page = self.0.revision_page(&answer(response)?).map_err(fail)?;
-        to_json(&page.more.then(|| self.0.history_page_request(id, page.before)))
+        sent(self.0.next_history_request(id, &answer(response)?))
     }
 
     /// Combines bounded response bodies without sending `u64` revisions
@@ -377,7 +377,7 @@ impl Replica {
         if response.status != 200 {
             return Err(JsError::new("Unable to retrieve file history"));
         }
-        let revisions = self.0.revision_page(&response)?.revisions;
+        let revisions = response.revision_page().map_err(fail)?.revisions;
         let mut history = vec![];
         for rev in revisions.into_iter().filter(|r| !r.deleted) {
             let item = self.0.decrypt(id, &rev.blob)?;

@@ -110,6 +110,21 @@ impl Response {
     fn read<T: for<'a> Deserialize<'a>>(&self) -> Result<T> {
         serde_json::from_str(self.ok()?).map_err(|_| unexpected())
     }
+
+    /// Reads a page of an item's versions. An older server's complete array
+    /// is one page, the last.
+    pub fn revision_page(&self) -> Result<RevisionPage> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Answer {
+            Page(RevisionPage),
+            Old(Vec<Revision>),
+        }
+        match self.read()? {
+            Answer::Page(page) => Ok(page),
+            Answer::Old(revisions) => Ok(RevisionPage { revisions, ..Default::default() }),
+        }
+    }
 }
 
 fn unexpected() -> Failure {
@@ -513,34 +528,31 @@ impl Session {
         self.get(&format!("/v1/items/{}/revisions?before={before}", percent_encode(id)))
     }
 
-    /// Reads a revision page. An older server's complete array is one page.
-    pub fn revision_page(&self, response: &Response) -> Result<RevisionPage> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Answer {
-            Page(RevisionPage),
-            Old(Vec<Revision>),
-        }
-        match response.read()? {
-            Answer::Page(page) => Ok(page),
-            Answer::Old(revisions) => Ok(RevisionPage { revisions, ..Default::default() }),
-        }
+    /// The request for the page after the one in `response`, if the server
+    /// says there is one. A page that is empty, or that does not move on,
+    /// ends the history: it would only be asked for again and again.
+    pub fn next_history_request(&self, id: &str, response: &Response) -> Result<Option<Request>> {
+        let page = response.revision_page()?;
+        let oldest = page.revisions.last().map(|revision| revision.rev);
+        let moves_on = oldest.is_some_and(|oldest| page.before > 0 && page.before <= oldest);
+        Ok((page.more && moves_on).then(|| self.history_page_request(id, page.before)))
     }
 
-    /// Joins pages for history readers that compare adjacent revisions.
+    /// Joins pages for history readers that compare adjacent revisions. An
+    /// answer among them that is an error is the error of the whole.
     pub fn combine_revision_pages(&self, responses: &[Response]) -> Result<Response> {
         let mut revisions = Vec::new();
         for response in responses {
-            revisions.extend(self.revision_page(response)?.revisions);
+            revisions.extend(response.revision_page()?.revisions);
         }
-        let body = serde_json::to_string(&RevisionPage { revisions, ..Default::default() })
-            .map_err(|_| unexpected())?;
+        let body =
+            serde_json::to_string(&RevisionPage { revisions, ..Default::default() }).map_err(|_| unexpected())?;
         Ok(Response { status: 200, body })
     }
 
     /// One page, newest first, as the server gives it.
     pub fn history(&self, replica: &Replica, id: &str, response: &Response) -> Result<Vec<Version>> {
-        let revisions = self.revision_page(response)?.revisions;
+        let revisions = response.revision_page()?.revisions;
         let mut versions: Vec<Version> = revisions
             .into_iter()
             .map(|revision| Version {
@@ -564,7 +576,7 @@ impl Session {
     /// One page of a login's versions, newest first; the request is the one
     /// for a note's history.
     pub fn login_history(&self, replica: &Replica, id: &str, response: &Response) -> Result<Vec<LoginVersion>> {
-        let revisions = self.revision_page(response)?.revisions;
+        let revisions = response.revision_page()?.revisions;
         let mut versions: Vec<LoginVersion> = revisions
             .into_iter()
             .map(|revision| LoginVersion {
@@ -588,7 +600,7 @@ impl Session {
     /// One page of a contact's versions, newest first; the request is the one
     /// for a note's history.
     pub fn contact_history(&self, replica: &Replica, id: &str, response: &Response) -> Result<Vec<ContactVersion>> {
-        let revisions = self.revision_page(response)?.revisions;
+        let revisions = response.revision_page()?.revisions;
         let mut versions: Vec<ContactVersion> = revisions
             .into_iter()
             .map(|revision| ContactVersion {
@@ -761,17 +773,30 @@ mod tests {
     fn revision_pages_keep_old_servers_compatible() {
         let session = session();
         assert!(session.history_request("a/b").url.contains("/a%2Fb/revisions?before="));
-        let page = session
-            .revision_page(&answer(200, r#"{"revisions":[],"before":7,"more":true}"#))
-            .unwrap();
-        assert_eq!((page.revisions.len(), page.before, page.more), (0, 7, true));
-        let old = session.revision_page(&answer(200, "[]")).unwrap();
+        let revision = |rev: u64| format!(r#"{{"rev":{rev},"deleted":false,"blob":"a","created_at":1}}"#);
+        let page = answer(200, &format!(r#"{{"revisions":[{}],"before":7,"more":true}}"#, revision(7)));
+        let read = page.revision_page().unwrap();
+        assert_eq!((read.revisions.len(), read.before, read.more), (1, 7, true));
+        let next = session.next_history_request("a/b", &page).unwrap().unwrap();
+        assert!(next.url.ends_with("/a%2Fb/revisions?before=7"));
+        // An older server answers with everything at once: one page, the last.
+        let old = answer(200, "[]").revision_page().unwrap();
         assert!(old.revisions.is_empty() && !old.more);
-        let first = answer(200, r#"{"revisions":[{"rev":9007199254740993,"deleted":false,"blob":"a","created_at":1}]}"#);
-        let second = answer(200, r#"[{"rev":1,"deleted":false,"blob":"b","created_at":0}]"#);
-        let combined = session.combine_revision_pages(&[first, second]).unwrap();
-        let revisions = session.revision_page(&combined).unwrap().revisions;
+        assert!(session.next_history_request("a", &answer(200, &format!("[{}]", revision(1)))).unwrap().is_none());
+        // A page that would be asked for again and again ends the history.
+        let empty = answer(200, r#"{"revisions":[],"before":7,"more":true}"#);
+        assert!(session.next_history_request("a", &empty).unwrap().is_none());
+        let stalled = answer(200, &format!(r#"{{"revisions":[{}],"before":9,"more":true}}"#, revision(7)));
+        assert!(session.next_history_request("a", &stalled).unwrap().is_none());
+        // Numbers too large for JavaScript survive being joined.
+        let first = answer(200, &format!(r#"{{"revisions":[{}]}}"#, revision(9007199254740993)));
+        let second = answer(200, &format!("[{}]", revision(1)));
+        let combined = session.combine_revision_pages(&[first.clone(), second]).unwrap();
+        let revisions = combined.revision_page().unwrap().revisions;
         assert_eq!(revisions.iter().map(|revision| revision.rev).collect::<Vec<_>>(), [9007199254740993, 1]);
+        // A page that failed is the failure of the whole history, not a shorter one.
+        assert!(session.combine_revision_pages(&[first, answer(401, "{}")]).is_err());
+        assert!(session.next_history_request("a", &answer(0, "")).is_err());
     }
 
     #[test]

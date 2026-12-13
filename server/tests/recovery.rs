@@ -79,16 +79,15 @@ impl Device {
     }
 
     async fn history(&self, app: &Router, id: &str) -> Vec<Revision> {
-        let mut request = self.session.history_request(id);
-        let mut revisions = Vec::new();
-        loop {
-            let page = self.session.revision_page(&send(app, request).await).unwrap();
-            revisions.extend(page.revisions);
-            if !page.more {
-                return revisions;
-            }
-            request = self.session.history_page_request(id, page.before);
+        // As the apps do it: page after page, then joined.
+        let mut request = Some(self.session.history_request(id));
+        let mut pages = Vec::new();
+        while let Some(next) = request.take() {
+            let answer = send(app, next).await;
+            request = self.session.next_history_request(id, &answer).unwrap();
+            pages.push(answer);
         }
+        self.session.combine_revision_pages(&pages).unwrap().revision_page().unwrap().revisions
     }
 
     fn note(&mut self, text: &str) -> String {
