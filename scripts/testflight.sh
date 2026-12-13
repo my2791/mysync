@@ -2,8 +2,8 @@
 # Archives the iOS apps as the App Store wants them and, asked to, sends them
 # to TestFlight. Run it on a Mac with Xcode, after scripts/build-apple.sh.
 #
-#   MYSYNC_TEAM=XXXXXXXXXX sh scripts/testflight.sh                  archive all five; nothing leaves this Mac
-#   MYSYNC_TEAM=XXXXXXXXXX sh scripts/testflight.sh upload           archive and upload all five
+#   MYSYNC_TEAM=XXXXXXXXXX sh scripts/testflight.sh                  archive all six; nothing leaves this Mac
+#   MYSYNC_TEAM=XXXXXXXXXX sh scripts/testflight.sh upload           archive and upload all six
 #   MYSYNC_TEAM=XXXXXXXXXX sh scripts/testflight.sh upload Myvault   only the ones named
 #
 # MYSYNC_TEAM is the Apple Developer team that signs them (a paid one; the
@@ -30,7 +30,7 @@ if [ "${1:-}" = upload ]; then
   UPLOAD=yes
   shift
 fi
-[ $# -gt 0 ] || set -- Mysync Myvault Mytasks Mycontacts Myrepos
+[ $# -gt 0 ] || set -- Mysync Myvault Mytasks Mycontacts Myrepos Myfiles
 
 if [ ! -d apple/MysyncCore/MysyncCoreFFI.xcframework ]; then
   echo "run scripts/build-apple.sh first" >&2
