@@ -1,7 +1,6 @@
 import { signIn } from '../account.js'
 import { signInForm } from '../account-forms.js'
 import { h } from '../dom.js'
-import { transferSettings } from '../transfer.js'
 import { accountSetting, appMenu } from '../menu.js'
 import { leaveSignedOut, openStored, show, showTakenOver, startApp, statusButton } from '../shell.js'
 import { saveSession, setUnsent } from '../storage.js'
@@ -384,7 +383,6 @@ async function openTasks(session) {
         h('div.option', {}, h('span', {}, h('strong', {}, 'Export all tasks'), h('span.hint', {}, 'A .json file with every list and task, done ones included, readable without mysync. Keep one somewhere that is not this browser or your server.'))),
         h('button', { type: 'button', onclick: () => { close(); exportTasks() } }, 'Export…'),
         h('hr'),
-        transferSettings('tasks', tasks, shell, close, say),
         accountSetting(),
         h('hr'),
         h('p.hint', {}, 'Signed in as ', h('strong', {}, session.username), ' on ', new URL(session.server).host),

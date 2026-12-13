@@ -8,8 +8,8 @@
 //!
 //! What a site is told and what is signed is decided here, once: a device
 //! only asks who is holding it, and carries the answer to the system. The
-//! private key stays inside the core in plaintext. Only a password-encrypted
-//! vault export can carry it between accounts.
+//! private key is omitted from login views and CSV. The explicit plaintext
+//! vault JSON export includes it for independent recovery.
 //!
 //! The count of sign-ins a passkey may keep is always zero, as it is for
 //! every passkey that lives on more than one device: two devices cannot
@@ -125,13 +125,6 @@ pub(crate) fn credential_id(fields: &Fields) -> Vec<u8> {
 /// Whether an entry of the vault is a passkey: it has a private key.
 pub(crate) fn is_one(fields: &Fields) -> bool {
     fields.get(KEY).and_then(Value::as_str).is_some_and(|key| !key.is_empty())
-}
-
-pub(crate) fn check_import(fields: &Fields) -> Result<()> {
-    let material = Material::read(fields)
-        .filter(|m| !m.rp_id.is_empty())
-        .ok_or_else(|| Error::Import("Invalid passkey in vault file.".into()))?;
-    signing_key(&material.key).map(|_| ())
 }
 
 fn encode(bytes: &[u8]) -> String {
@@ -386,9 +379,17 @@ mod tests {
         assert_eq!((login.username.as_str(), login.host.as_str()), ("ada@example.org", "example.org"));
         assert_eq!(login.link.as_deref(), Some("https://example.org"));
         assert_eq!(vault.find_logins("example ada").len(), 1);
-        // The private key is in no part of what an app is given.
+        // Only the full JSON export exposes the private key.
         let stored = vault.get(&made.id).unwrap().content.fields[KEY].as_str().unwrap().to_string();
         assert!(!serde_json::to_string(&login).unwrap().contains(&stored));
+        let file: serde_json::Value = serde_json::from_str(&vault.export_vault_json()).unwrap();
+        let entry = &file["entries"][0];
+        assert_eq!(entry["type"], "passkey");
+        assert_eq!(entry["fields"][KEY], stored);
+        assert_eq!(entry["fields"][RP_ID], "example.org");
+        assert_eq!(entry["fields"][CREDENTIAL_ID], encode(&made.credential_id));
+        assert_eq!(entry["fields"][USER_HANDLE], encode(b"user-1"));
+        assert!(!vault.export_logins_csv().contains(&stored));
         let listed = vault.passkeys();
         assert_eq!(listed.len(), 1);
         assert_eq!((listed[0].rp_id.as_str(), listed[0].user_handle.as_slice()), ("example.org", &b"user-1"[..]));
@@ -440,7 +441,7 @@ mod tests {
         assert!(vault.save_login(Some(&plain), &Typed { kind: "passkey".into(), ..Typed::default() }, 4).is_err());
         assert!(vault.passkey_assertion(&plain, b"hash", true).is_err());
 
-        // It is no login to look through for weak or reused passwords, and no line of an export.
+        // It is no login to look through for weak or reused passwords, and no line of a CSV.
         assert!(vault.login_reports().iter().all(|report| report.groups.is_empty()));
         assert!(!vault.export_logins_csv().contains("example.org"));
 

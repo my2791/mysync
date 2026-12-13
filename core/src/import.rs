@@ -1,10 +1,9 @@
-//! Reads a mysync Markdown ZIP or a Standard Notes backup: the decrypted
+//! Takes in the notes of a Standard Notes backup: the decrypted
 //! "Standard Notes Backup and Import File.txt", or the zip that holds it.
 //!
 //! [`read_backup`] only reads; [`Replica::import_summary`] says what would
-//! come over and [`Replica::import_notes`] brings it. Repeated imports skip matches.
-
-mod markdown;
+//! come over and [`Replica::import_notes`] brings it. A note imported before
+//! is left alone, so the same file can be imported twice.
 
 use crate::merge::Fields;
 use crate::notes::clean_tag;
@@ -23,7 +22,7 @@ const SOURCE: &str = "source";
 const UNPACKED_BYTES: usize = 512 << 20;
 
 fn not_a_backup() -> Error {
-    Error::Import("this is not a Standard Notes backup or a mysync Markdown ZIP".into())
+    Error::Import("this is not a Standard Notes backup file".into())
 }
 
 fn bad_zip() -> Error {
@@ -48,7 +47,6 @@ pub struct Counts {
 /// What a backup holds, read but not yet imported.
 #[derive(Debug)]
 pub struct Backup {
-    markdown: Option<Vec<(String, crate::Content)>>,
     notes: Vec<Incoming>,
     pub counts: Counts,
 }
@@ -94,15 +92,6 @@ fn count(n: usize, one: &str, many: &str) -> String {
 
 /// Reads the file the user chose. `now` dates a note that has no date of its own.
 pub fn read_backup(file: &[u8], now: i64) -> Result<Backup> {
-    if file.starts_with(b"PK") {
-        let entries = zip_entries(file).ok_or_else(bad_zip)?;
-        if entries.is_empty()
-            || entries.iter().any(|e| e.name == "mysync-notes.json")
-            || entries.iter().all(|e| e.name.ends_with(".md"))
-        {
-            return markdown::read(file, entries);
-        }
-    }
     read_standard_notes(&backup_text(file)?, now)
 }
 
@@ -242,7 +231,7 @@ fn read_standard_notes(text: &str, now: i64) -> Result<Backup> {
     }
     counts.notes = notes.len();
     counts.tags = used_tags.len();
-    Ok(Backup { notes, counts, markdown: None })
+    Ok(Backup { notes, counts })
 }
 
 enum Kind {
@@ -284,10 +273,7 @@ fn note_kind(content: &Value, raw: &str) -> Kind {
 /// Milliseconds since 1970 of a date as Standard Notes writes it
 /// ("2021-03-04T05:06:07.000Z"); `None` for anything else, and for 1970 itself.
 fn date(value: Option<&Value>) -> Option<i64> {
-    timestamp(value?.as_str()?).filter(|at| *at != 0)
-}
-
-pub(crate) fn timestamp(text: &str) -> Option<i64> {
+    let text = value?.as_str()?;
     let number = |from: usize, to: usize| {
         text.get(from..to).filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))?.parse::<i64>().ok()
     };
@@ -328,7 +314,7 @@ pub(crate) fn timestamp(text: &str) -> Option<i64> {
     let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
     let days = era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719_468;
     let at = ((days * 24 + hour) * 60 + minute - zone_minutes) * 60_000 + second * 1000 + milliseconds;
-    Some(at)
+    Some(at).filter(|at| *at != 0)
 }
 
 // ------------------------------------------------------ the block editor's notes
@@ -534,13 +520,6 @@ fn backup_text(file: &[u8]) -> Result<String> {
     let entry = named(&|name| name.contains("standard notes backup and import file") && name.ends_with(".txt"))
         .or_else(|| named(&|name| (name.ends_with(".txt") || name.ends_with(".json")) && !name.contains('/')))
         .ok_or_else(|| Error::Import("there is no Standard Notes backup file in this zip".into()))?;
-    Ok(decode(&unpack(file, entry, UNPACKED_BYTES)?))
-}
-
-fn unpack(file: &[u8], entry: &ZipEntry, limit: usize) -> Result<Vec<u8>> {
-    if u32_at(file, entry.local) != Some(0x0403_4b50) {
-        return Err(bad_zip());
-    }
     let start = (|| {
         let lengths = usize::from(u16_at(file, entry.local.checked_add(26)?)?)
             + usize::from(u16_at(file, entry.local.checked_add(28)?)?);
@@ -548,14 +527,15 @@ fn unpack(file: &[u8], entry: &ZipEntry, limit: usize) -> Result<Vec<u8>> {
     })();
     let packed = start.and_then(|start| file.get(start..start.checked_add(entry.size)?)).ok_or_else(bad_zip)?;
     match entry.method {
-        0 if packed.len() <= limit => Ok(packed.to_vec()),
-        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(packed, limit).map_err(|_| bad_zip()),
+        0 => Ok(decode(packed)),
+        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(packed, UNPACKED_BYTES)
+            .map(|bytes| decode(&bytes))
+            .map_err(|_| bad_zip()),
         _ => Err(bad_zip()),
     }
 }
 
 struct ZipEntry {
-    crc: u32,
     name: String,
     /// 0 for stored as it is, 8 for deflated.
     method: u16,
@@ -580,11 +560,10 @@ fn zip_entries(bytes: &[u8]) -> Option<Vec<ZipEntry>> {
     let mut entries = Vec::new();
     for _ in 0..u16_at(bytes, end + 10)? {
         if at > bytes.len() || u32_at(bytes, at) != Some(0x0201_4b50) {
-            return None;
+            break;
         }
         let name_length = usize::from(u16_at(bytes, at + 28)?);
         entries.push(ZipEntry {
-            crc: u32_at(bytes, at + 16)?,
             name: String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name_length)?).into_owned(),
             method: u16_at(bytes, at + 10)?,
             size: u32_at(bytes, at + 20)? as usize,
@@ -592,7 +571,7 @@ fn zip_entries(bytes: &[u8]) -> Option<Vec<ZipEntry>> {
         });
         at += 46 + name_length + usize::from(u16_at(bytes, at + 30)?) + usize::from(u16_at(bytes, at + 32)?);
     }
-    (at == end && end + 22 + usize::from(u16_at(bytes, end + 20)?) == bytes.len()).then_some(entries)
+    Some(entries)
 }
 
 // ----------------------------------------------------------------- the replica
@@ -612,9 +591,6 @@ impl Replica {
 
     /// What importing the backup would do, in words.
     pub fn import_summary(&self, backup: &Backup) -> Summary {
-        if let Some(notes) = &backup.markdown {
-            return markdown::summary(self, notes, backup.counts);
-        }
         let here = self.imported();
         let counts = backup.counts;
         let fresh = backup.notes.iter().filter(|note| !here.contains_key(&note.source)).count();
@@ -643,9 +619,6 @@ impl Replica {
     /// Brings in the notes of the backup that are not here yet, with their
     /// titles, tags, dates and the links between them. Says how many.
     pub fn import_notes(&mut self, backup: &Backup) -> Result<usize> {
-        if let Some(notes) = &backup.markdown {
-            return markdown::apply(self, notes);
-        }
         let mut ids = self.imported();
         let fresh: Vec<&Incoming> = backup.notes.iter().filter(|note| !ids.contains_key(&note.source)).collect();
         // First an empty note each, so that every link has an id to point to.

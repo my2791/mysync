@@ -32,7 +32,6 @@ struct TaskSettingsView: View {
                 } footer: {
                     Text("The export is a .json file with every list and task, done ones included, readable without mysync; keep one somewhere that is not this device or your server.")
                 }
-                AppTransfer(app: "tasks", model: tasks)
                 Section {
                     NavigationLink {
                         AccountView(
@@ -72,23 +71,6 @@ struct TaskSettingsView: View {
 
     private func finished(_ text: String) {
         withAnimation { done = text }
-    }
-}
-
-private struct JsonFile: FileDocument {
-    static let readableContentTypes = [UTType.json]
-    let data: Data
-
-    init(data: Data) {
-        self.data = data
-    }
-
-    init(configuration: ReadConfiguration) throws {
-        data = configuration.file.regularFileContents ?? Data()
-    }
-
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: data)
     }
 }
 

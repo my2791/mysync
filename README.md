@@ -99,36 +99,23 @@ localhost. All of them show one menu (Notes, Passwords, Tasks, Contacts, Repos, 
 their screens: the sync (`sync.js`) and the
 starting up, status line and leaving (`shell.js`).
 
-**Notes.** In Settings, Import notes accepts a mysync Markdown ZIP or a
-decrypted Standard Notes backup. A mysync ZIP preserves IDs, titles, tags,
-dates and links between exported notes. Matching notes, including those in
-the bin, are skipped. Different content under the same ID becomes a linked
-conflict copy. The exporter adds a final newline when missing and a link
-matching an exported filename is interpreted as a note link. The optional
-`mysync-notes.json` file holds saved searches and the synced typing preference.
-Existing searches with the same ID and local account settings take priority.
+**Offline copies.** Export from each app's Settings after syncing. These
+are unencrypted files you can read with a text editor even if the server
+is gone. They cover current entries outside the bin and omit history.
 
-**Moving data between accounts.** Use each app's Settings. Tasks imports
-mytasks JSON v1, including lists, dates, completed tasks, dependencies and
-repeat rules. Contacts writes optional `X-MYSYNC-*` vCard fields for dates
-and the Me card. Mysync restores these with the UID, keeping an existing Me
-card. Other address books may discard these extra fields.
+- Notes writes Markdown files and `mysync-notes.json` with saved searches
+  and the typing preference. Unzip the file first.
+- Vault JSON includes passwords, one-time code secrets, structured cards,
+  identities, secure notes, SSH keys and passkeys. The `passkeyKey` field
+  is an unencrypted PKCS#8 private key encoded as base64url. Using it to
+  sign in requires compatible software. CSV still omits passkeys.
+- Tasks writes JSON with lists, dependencies and completed tasks.
+- Contacts writes vCard with IDs, dates and a marker for the Me card.
+- Repositories writes JSON with provider accounts, hosts and access tokens.
+  Back up the Git repositories separately.
 
-Vault and Repositories each offer a password-encrypted `.mysync` file.
-Choose a separate file password and store it safely. It cannot be reset.
-Vault includes structured entries, passkeys, TOTP secrets and SSH keys.
-Repositories includes provider accounts and tokens. Git data stays with
-the providers. Each file opens only in its own app. The client derives a
-wrapping key using Argon2id with a fresh salt and authenticates the header
-and payload with XChaCha20-Poly1305. No server changes are needed.
-
-Review the import preview. Tasks, Contacts, Vault and Repositories skip
-existing IDs and flag differences. Vault also skips existing passkey
-credentials. Export after syncing. These files cover active local data only
-and omit history, bins and deleted records. Markdown ZIP, JSON, vCard and
-CSV are plaintext. Vault CSV can include SSH private keys and TOTP secrets.
-Run `node app-web/test/transfer.mjs` after the web build to check all five
-round trips with two different account keys.
+Anyone who can read the files can use the credentials. Keep copies on
+storage you control. The account password does not protect exported files.
 
 **Password vault.** `vault/` is a second web app. It keeps logins (username, email and
 phone, all optional; password, website, the key for one-time codes, notes) in the same account as
@@ -146,8 +133,8 @@ The vault also keeps **passkeys** (`core/src/passkeys.rs`): the key pair a
 site makes in place of a password. A passkey is an entry beside the logins,
 synced and encrypted like them, and the core does all of it: it makes the
 key, tells the site the public half, and signs each sign-in; no app is
-handed the plaintext private key. Only the encrypted vault file includes
-passkeys. CSV excludes them. Passkeys are made and used on
+handed the private key during sign-in. The full vault JSON export explicitly
+includes it after confirmation. Passkeys are made and used on
 an iPhone or iPad, where the system asks the vault's AutoFill extension for
 them (see `apple/README.md`); Bitwarden's `.json` export brings its passkeys
 along. The web vault lists them, renames them and deletes them, and cannot

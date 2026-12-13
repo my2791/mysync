@@ -347,7 +347,7 @@ pub struct Settings {
 impl Replica {
     /// The settings are one encrypted item, synced like a note. Should two
     /// devices each have created one, the older is the one that counts.
-    pub(crate) fn settings_item(&self) -> Option<ItemView> {
+    fn settings_item(&self) -> Option<ItemView> {
         self.list()
             .into_iter()
             .filter(|item| item.content.kind == "settings")

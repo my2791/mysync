@@ -1247,17 +1247,9 @@ pub fn new_password_problem(password: String, repeat: String) -> Option<String> 
     client::new_password_problem(&password, &repeat)
 }
 
-/// What a notes backup holds, read but not yet imported.
+/// What a Standard Notes backup holds, read but not yet imported.
 #[derive(uniffi::Object)]
 pub struct Backup(import::Backup);
-
-#[derive(uniffi::Object)]
-pub struct AppFile(mysync_core::transfer::AppFile);
-
-#[uniffi::export]
-pub fn read_app_file(app: String, file: Vec<u8>, password: String, now: i64) -> Result<Arc<AppFile>> {
-    Ok(Arc::new(AppFile(mysync_core::transfer::read_app_file(&app, &file, &password, now)?)))
-}
 
 /// Reads the backup file the user chose: the text file or the zip around it.
 /// `now` dates a note that has no date of its own.
@@ -1647,6 +1639,14 @@ impl Replica {
         lock(&self.0).export_logins_csv()
     }
 
+    pub fn export_vault_json(&self) -> String {
+        lock(&self.0).export_vault_json()
+    }
+
+    pub fn export_repo_accounts_json(&self) -> String {
+        lock(&self.0).export_repo_accounts_json()
+    }
+
     /// Every passkey that is not in the bin.
     pub fn passkeys(&self) -> Vec<Passkey> {
         let passkeys = lock(&self.0).passkeys();
@@ -1707,16 +1707,6 @@ impl Replica {
     /// then each list with its tasks. Nothing in it is encrypted.
     pub fn export_tasks_json(&self) -> String {
         lock(&self.0).export_tasks_json()
-    }
-
-    pub fn export_protected(&self, app: String, password: String, repeat_password: String) -> Result<Vec<u8>> {
-        Ok(lock(&self.0).export_protected(&app, &password, &repeat_password)?)
-    }
-    pub fn app_file_summary(&self, file: &AppFile) -> Result<ImportSummary> {
-        Ok(summary(file.0.summary(&lock(&self.0))?))
-    }
-    pub fn import_app_file(&self, file: &AppFile) -> Result<u32> {
-        Ok(file.0.apply(&mut lock(&self.0))? as u32)
     }
 
     pub fn task(&self, id: String) -> Option<TaskItem> {

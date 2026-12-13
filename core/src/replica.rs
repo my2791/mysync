@@ -347,23 +347,12 @@ impl Replica {
         let id = crypto::new_id()?;
         let content =
             Content { kind: kind.into(), created_at: now, updated_at: now, conflict_of: None, version: 1, fields };
-        self.insert_new(id.clone(), content);
-        Ok(id)
-    }
-
-    pub(crate) fn contains_id(&self, id: &str) -> bool {
-        self.entries.contains_key(id)
-    }
-
-    pub(crate) fn insert_new(&mut self, id: String, content: Content) {
-        if self.contains_id(&id) {
-            return;
-        }
         self.entries.insert(
             id.clone(),
             Entry { sent: Vec::new(), server_rev: 0, content, deleted: false, dirty: true, base: None },
         );
-        self.touched.insert(id);
+        self.touched.insert(id.clone());
+        Ok(id)
     }
 
     /// Replaces an item's fields. Returns whether anything changed.

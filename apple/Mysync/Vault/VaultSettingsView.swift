@@ -30,6 +30,10 @@ struct VaultSettingsView: View {
                         Label(done, systemImage: "checkmark.circle.fill").foregroundStyle(Color.mysync)
                     }
                 }
+                PlainJsonExport(title: "Save full vault as JSON", filename: "myvault",
+                                warning: "Anyone with this file can read your passwords and use your passkeys, SSH private keys and one-time code secrets. It includes all active vault entries.") {
+                    vault.replica.exportVaultJson()
+                }
                 Section {
                     Button { choosingFile = true } label: {
                         Label("Import logins", systemImage: "square.and.arrow.down")
@@ -63,7 +67,6 @@ struct VaultSettingsView: View {
                 } footer: {
                     Text("Fills in your logins in Safari and in other apps, from the keyboard. Turn myvault on in the iPhone’s Settings, under General, AutoFill & Passwords. Filling in asks for Face ID, Touch ID or the passcode each time. To suggest logins over the keyboard, iOS keeps the website and user name of each; passwords stay in the vault.")
                 }
-                AppTransfer(app: "vault", model: vault)
                 Section {
                     NavigationLink {
                         AccountView(

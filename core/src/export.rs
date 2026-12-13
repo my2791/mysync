@@ -6,6 +6,7 @@
 
 use crate::notes::Note;
 use crate::Replica;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 const NAME_CHARS: usize = 80;
@@ -104,28 +105,53 @@ impl Replica {
                 at: Moment::of(note.updated_at),
             })
             .collect();
-        // Only the user-facing search and typing fields belong in plaintext.
-        let mut extra = Vec::new();
-        for mut item in self.list().into_iter().filter(|i| i.content.kind == "view").chain(self.settings_item()) {
-            let settings = item.content.kind == "settings";
-            item.content.fields.retain(|name, _| {
-                if settings {
-                    name == "typingAssistance"
-                } else {
-                    matches!(name.as_str(), "name" | "query")
-                }
-            });
-            if settings && item.content.fields.is_empty() {
-                continue;
-            }
-            extra.push((item.id, item.content));
-        }
-        if !extra.is_empty() {
-            let at = extra.iter().map(|(_, c)| c.updated_at).max().unwrap_or_default();
-            let data = serde_json::json!({"version":1,"items":extra}).to_string().into_bytes();
-            files.push(File { name: "mysync-notes.json".into(), data, at: Moment::of(at) });
-        }
+        let metadata = json!({"savedSearches": self.views(), "settings": self.settings()});
+        files.push(File {
+            name: "mysync-notes.json".into(),
+            data: format!("{metadata:#}\n").into_bytes(),
+            at: Moment::of(notes.iter().map(|n| n.updated_at).max().unwrap_or_default()),
+        });
         zip(&files)
+    }
+
+    /// Plaintext for personal recovery. The normal login view and CSV deliberately
+    /// omit passkey material, so read the original fields only for this export.
+    pub fn export_vault_json(&self) -> String {
+        let entries: Vec<_> = self
+            .logins()
+            .into_iter()
+            .map(|login| {
+                let item = self.get(&login.id).expect("a listed login belongs to this replica");
+                json!({
+                    "id": login.id, "type": login.kind, "created": iso(login.created_at),
+                    "updated": iso(login.updated_at), "conflictOf": login.conflict_of,
+                    "fields": item.content.fields,
+                })
+            })
+            .collect();
+        let vault = json!({
+            "entries": entries,
+            "passkeyEncoding": "passkeyKey is a PKCS#8 private key. It, credentialId and userHandle use unpadded base64url."
+        });
+        format!("{vault:#}\n")
+    }
+
+    /// Provider credentials only. The Git repositories live with the providers.
+    pub fn export_repo_accounts_json(&self) -> String {
+        let accounts: Vec<_> = self
+            .repo_accounts()
+            .into_iter()
+            .map(|account| {
+                let item = self.get(&account.id).expect("a listed account belongs to this replica");
+                json!({
+                    "id": account.id, "name": account.name, "provider": account.provider,
+                    "host": account.host, "token": item.content.fields.get("token"),
+                    "created": iso(item.content.created_at), "updated": iso(item.content.updated_at),
+                    "conflictOf": account.conflict_of,
+                })
+            })
+            .collect();
+        format!("{:#}\n", json!({"accounts":accounts}))
     }
 }
 
@@ -192,7 +218,7 @@ struct File {
     at: Moment,
 }
 
-pub(crate) fn crc32(bytes: &[u8]) -> u32 {
+fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for byte in bytes {
         crc ^= u32::from(*byte);
@@ -335,7 +361,10 @@ mod tests {
 
         let files: Vec<(String, String)> = serde_json::from_slice(&output.stdout).unwrap();
         let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["Größe ✓.md", "Second.md"], "the note in the bin stays out");
+        assert_eq!(names, ["Größe ✓.md", "Second.md", "mysync-notes.json"], "the note in the bin stays out");
+        let metadata: serde_json::Value = serde_json::from_str(&files[2].1).unwrap();
+        assert_eq!(metadata["settings"]["typingAssistance"], true);
+        assert_eq!(metadata["savedSearches"], json!([]));
         assert!(files[0].1.ends_with("---\n\nünïcode\n"));
         assert!(files[1].1.ends_with("---\n\ntwo\n"));
     }

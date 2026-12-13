@@ -22,7 +22,10 @@ struct RepoSettingsView: View {
                 } footer: {
                     Text("Your accounts are in the list of the first screen; touch one to change its name or its token, or to remove it. Their tokens are encrypted with your password like everything else in mysync. The repositories are read from this device, straight from GitHub and GitLab; what they last said is kept here, encrypted, so that the list is there at once the next time.")
                 }
-                AppTransfer(app: "repos", model: repos)
+                PlainJsonExport(title: "Save provider accounts as JSON", filename: "myrepos-accounts",
+                                warning: "Anyone with this file can read and use your repository access tokens. Git contents stay with the provider.") {
+                    repos.replica.exportRepoAccountsJson()
+                }
                 Section {
                     NavigationLink {
                         AccountView(

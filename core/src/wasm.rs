@@ -60,17 +60,9 @@ pub fn new_password_problem(password: &str, repeat: &str) -> Option<String> {
     client::new_password_problem(password, repeat)
 }
 
-/// What a notes backup holds, read but not yet imported.
+/// What a Standard Notes backup holds, read but not yet imported.
 #[wasm_bindgen]
 pub struct Backup(crate::import::Backup);
-
-#[wasm_bindgen]
-pub struct AppFile(crate::transfer::AppFile);
-
-#[wasm_bindgen]
-pub fn read_app_file(app: &str, file: &[u8], password: &str, now: f64) -> JsResult<AppFile> {
-    Ok(AppFile(crate::transfer::read_app_file(app, file, password, now as i64)?))
-}
 
 /// Reads the backup file the user chose: the text file or the zip around it.
 #[wasm_bindgen]
@@ -552,16 +544,6 @@ impl Replica {
         self.0.export_tasks_json()
     }
 
-    pub fn export_protected(&self, app: &str, password: &str, repeat: &str) -> JsResult<Vec<u8>> {
-        Ok(self.0.export_protected(app, password, repeat)?)
-    }
-    pub fn app_file_summary(&self, file: &AppFile) -> JsResult<String> {
-        to_json(&file.0.summary(&self.0)?)
-    }
-    pub fn import_app_file(&mut self, file: &AppFile) -> JsResult<u32> {
-        Ok(file.0.apply(&mut self.0)? as u32)
-    }
-
     /// Deletes a list; its tasks go to the bin. Says how many.
     pub fn delete_task_list(&mut self, id: &str, now: f64) -> JsResult<u32> {
         Ok(self.0.delete_task_list(id, now as i64)? as u32)
@@ -694,6 +676,14 @@ impl Replica {
     /// Every login as a CSV file; nothing in it is encrypted.
     pub fn export_logins_csv(&self) -> String {
         self.0.export_logins_csv()
+    }
+
+    pub fn export_vault_json(&self) -> String {
+        self.0.export_vault_json()
+    }
+
+    pub fn export_repo_accounts_json(&self) -> String {
+        self.0.export_repo_accounts_json()
     }
 
     pub fn linking_to(&self, id: &str) -> JsResult<String> {

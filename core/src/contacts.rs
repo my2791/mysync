@@ -465,35 +465,23 @@ impl Replica {
         }
     }
 
-    fn fresh_contacts(&self, file: &ContactFile) -> (Vec<usize>, usize) {
+    fn fresh_contacts<'a>(&self, file: &'a ContactFile) -> Vec<&'a Typed> {
         let here: Vec<Typed> = self.every_contact().map(|contact| contact.typed()).collect();
-        let mut fresh = Vec::new();
-        let mut conflicts = 0;
-        for (index, contact) in file.contacts.iter().enumerate() {
-            if let Some(meta) = file.metadata.get(&index) {
-                if !self.contains_id(&meta.id) {
-                    fresh.push(index);
-                } else if !self.contact(&meta.id).is_some_and(|known| known.typed() == *contact) {
-                    conflicts += 1;
-                }
-            } else if !here.contains(contact) {
-                fresh.push(index);
+        let mut fresh: Vec<&Typed> = Vec::new();
+        for contact in &file.contacts {
+            if !here.contains(contact) && !fresh.contains(&contact) {
+                fresh.push(contact);
             }
         }
-        (fresh, conflicts)
+        fresh
     }
 
     /// What importing the file would do, in words.
     pub fn contact_import_summary(&self, file: &ContactFile) -> Summary {
-        let (new, conflicts) = self.fresh_contacts(file);
-        let keep_me =
-            new.iter().any(|i| file.metadata.get(i).is_some_and(|m| m.me)) && self.every_contact().any(|c| c.me);
-        let fresh = new.len();
+        let fresh = self.fresh_contacts(file).len();
         let contacts = |n| count(n, "contact", "contacts");
-        let known = file.contacts.len() - fresh - conflicts;
+        let known = file.contacts.len() - fresh;
         let facts = [
-            (conflicts, format!("Different contacts with existing IDs will be skipped — {conflicts}.")),
-            (usize::from(keep_me), "Your current Me card will stay selected.".into()),
             (known, format!("{} already here and will be left alone.", count(known, "is", "are"))),
             (file.empty, format!("{} nothing in it and will be skipped.", count(file.empty, "card has", "cards have"))),
             (
@@ -516,31 +504,9 @@ impl Replica {
     /// many. One that is here already, in the bin or not, is left alone, so
     /// the same file can be imported twice.
     pub fn import_contacts(&mut self, file: &ContactFile, now: i64) -> Result<usize> {
-        let (fresh, _) = self.fresh_contacts(file);
-        let mut has_me = self.every_contact().any(|c| c.me);
-        for index in &fresh {
-            let contact = &file.contacts[*index];
-            if let Some(meta) = file.metadata.get(index) {
-                let mut fields = Fields::new();
-                contact.write(&mut fields);
-                if meta.me && !has_me {
-                    fields.insert(ME.into(), meta.updated.into());
-                    has_me = true;
-                }
-                self.insert_new(
-                    meta.id.clone(),
-                    Content {
-                        kind: KIND.into(),
-                        created_at: meta.created,
-                        updated_at: meta.updated,
-                        version: 1,
-                        conflict_of: None,
-                        fields,
-                    },
-                );
-            } else {
-                self.save_contact(None, contact, now)?;
-            }
+        let fresh: Vec<Typed> = self.fresh_contacts(file).into_iter().cloned().collect();
+        for contact in &fresh {
+            self.save_contact(None, contact, now)?;
         }
         Ok(fresh.len())
     }
@@ -597,37 +563,10 @@ pub fn what_changed(deleted: bool, contact: Option<&Contact>, older: Option<Opti
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContactFile {
     pub contacts: Vec<Typed>,
-    metadata: std::collections::BTreeMap<usize, CardMeta>,
     /// Cards with nothing in them that a contact keeps.
     pub empty: usize,
     /// Contacts that came with a photo, which is left out.
     pub photos: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CardMeta {
-    id: String,
-    created: i64,
-    updated: i64,
-    me: bool,
-}
-
-fn card_meta(card: &[Property]) -> Result<Option<CardMeta>> {
-    let value = |key: &str| card.iter().find(|p| p.name == key).map(Property::text);
-    if value("X-MYSYNC-VERSION").is_none() {
-        return Ok(None);
-    }
-    let invalid = || Error::Import("Invalid mysync contact metadata.".into());
-    if value("X-MYSYNC-VERSION").as_deref() != Some("1") {
-        return Err(invalid());
-    }
-    let date = |key: &str| value(key).and_then(|s| s.parse::<i64>().ok()).ok_or_else(invalid);
-    Ok(Some(CardMeta {
-        id: value("UID").filter(|id| crate::transfer::valid_id(id)).ok_or_else(invalid)?,
-        created: date("X-MYSYNC-CREATED")?,
-        updated: date("X-MYSYNC-UPDATED")?,
-        me: value("X-MYSYNC-ME").as_deref() == Some("1"),
-    }))
 }
 
 /// One line of a card: `item1.TEL;TYPE=CELL:+41 79 123 45 67`.
@@ -857,7 +796,6 @@ pub fn read_vcards(file: &[u8]) -> Result<ContactFile> {
     let text = String::from_utf8_lossy(file);
     let text = text.trim_start_matches('\u{feff}');
     let mut out = ContactFile::default();
-    let mut ids = std::collections::HashSet::new();
     let mut card: Option<Vec<Property>> = None;
     let mut cards = 0;
     for line in unfolded(text) {
@@ -871,13 +809,7 @@ pub fn read_vcards(file: &[u8]) -> Result<ContactFile> {
                     match contact_of(&card) {
                         (Some(contact), photo) => {
                             out.photos += usize::from(photo);
-                            if let Some(meta) = card_meta(&card)? {
-                                if !ids.insert(meta.id.clone()) {
-                                    return Err(Error::Import("Duplicate mysync contact ID in this file.".into()));
-                                }
-                                out.metadata.insert(out.contacts.len(), meta);
-                                out.contacts.push(contact);
-                            } else if !out.contacts.contains(&contact) {
+                            if !out.contacts.contains(&contact) {
                                 out.contacts.push(contact);
                             }
                         }
@@ -978,11 +910,10 @@ fn vcard(contact: &Contact) -> String {
         lines.push(format!("NOTE:{}", escaped(&contact.notes)));
     }
     lines.push(format!("UID:{}", escaped(&contact.id)));
-    lines.push("X-MYSYNC-VERSION:1".into());
-    lines.push(format!("X-MYSYNC-CREATED:{}", contact.created_at));
-    lines.push(format!("X-MYSYNC-UPDATED:{}", contact.updated_at));
+    lines.push(format!("X-MYSYNC-CREATED:{}", crate::export::iso(contact.created_at)));
+    lines.push(format!("X-MYSYNC-UPDATED:{}", crate::export::iso(contact.updated_at)));
     if contact.me {
-        lines.push("X-MYSYNC-ME:1".into());
+        lines.push("X-MYSYNC-ME:TRUE".into());
     }
     lines.push("END:VCARD".into());
     lines.iter().map(|line| folded(line)).collect()
@@ -1354,24 +1285,14 @@ mod tests {
     }
 
     #[test]
-    fn mysync_cards_keep_identity_and_dates_without_replacing_me() {
-        let mut source = replica();
-        let id = source.save_contact(None, &named("Ada", "Lovelace"), 12).unwrap();
-        source.set_my_contact(&id, true, 34).unwrap();
-        let file = read_vcards(source.export_contacts_vcf().as_bytes()).unwrap();
-        let mut dest = replica();
-        dest.import_contacts(&file, 99).unwrap();
-        let card = dest.contact(&id).unwrap();
-        assert_eq!((card.created_at, card.updated_at, card.me), (12, 34, true));
-        dest.save_contact(Some(&id), &named("Ada", "King"), 100).unwrap();
-        assert_eq!(dest.import_contacts(&file, 101).unwrap(), 0);
-        assert!(dest.contact_import_summary(&file).facts[0].contains("existing IDs"));
-        let mut other = replica();
-        let own = other.save_contact(None, &named("Sam", ""), 1).unwrap();
-        other.set_my_contact(&own, true, 2).unwrap();
-        other.import_contacts(&file, 99).unwrap();
-        assert!(other.contact(&own).unwrap().me);
-        assert!(!other.contact(&id).unwrap().me);
+    fn vcard_includes_dates_and_the_own_card_marker() {
+        let mut replica = replica();
+        let id = replica.save_contact(None, &named("Ada", "Lovelace"), 1).unwrap();
+        replica.set_my_contact(&id, true, 2).unwrap();
+        let file = replica.export_contacts_vcf();
+        assert!(file.contains("X-MYSYNC-CREATED:1970-01-01T00:00:00.001Z"));
+        assert!(file.contains("X-MYSYNC-UPDATED:1970-01-01T00:00:00.002Z"));
+        assert!(file.contains("X-MYSYNC-ME:TRUE"));
     }
 
     #[test]
