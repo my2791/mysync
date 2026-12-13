@@ -1,4 +1,4 @@
-use mysync_server::{alerts::Alerts, router_with_alerts, store::Store, Registration};
+use mysync_server::{alerts::Alerts, router_with_alerts, store::StorageLimits, store::Store, Registration};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,6 +22,14 @@ Settings (environment variables):
   MYSYNC_DATA          path of the database file       (default ./mysync.sqlite)
   MYSYNC_OBJECTS       private file directory, or instead configure
   MYSYNC_OBJECTS_REMOTE  rclone remote such as hetzner:bucket/objects
+  MYSYNC_ACCOUNT_STORAGE_BYTES  bytes one account may persist (default 10 GiB)
+  MYSYNC_SERVER_STORAGE_BYTES   bytes all accounts may persist (default 100 GiB)
+  MYSYNC_ACCOUNT_OBJECTS        objects one account may persist (default 100000)
+  MYSYNC_SERVER_OBJECTS         objects all accounts may persist (default 1000000)
+  MYSYNC_ACCOUNT_ITEMS          items one account may persist (default 100000)
+  MYSYNC_SERVER_ITEMS           items all accounts may persist (default 1000000)
+  MYSYNC_ACCOUNT_REVISIONS      revisions one account may persist (default 1000000)
+  MYSYNC_SERVER_REVISIONS       revisions all accounts may persist (default 10000000)
   MYSYNC_REGISTRATION  who may create an account:
                          first   only while there is no account yet (default)
                          open    anyone who can reach the server
@@ -119,8 +127,10 @@ async fn main() {
         .filter(|o| !o.is_empty())
         .collect();
 
+    let limits = storage_limits();
     let store = Store::open(&data, registration)
-        .unwrap_or_else(|e| exit(&format!("cannot open the database {}: {e:?}", data.display())));
+        .unwrap_or_else(|e| exit(&format!("cannot open the database {}: {e:?}", data.display())))
+        .with_storage_limits(limits);
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .unwrap_or_else(|e| exit(&format!("cannot listen on {listen}: {e}")));
@@ -158,4 +168,30 @@ async fn main() {
 fn exit(message: &str) -> ! {
     eprintln!("{message}");
     std::process::exit(1)
+}
+
+fn storage_limits() -> StorageLimits {
+    let defaults = StorageLimits::default();
+    StorageLimits {
+        account_bytes: limit("MYSYNC_ACCOUNT_STORAGE_BYTES", defaults.account_bytes),
+        server_bytes: limit("MYSYNC_SERVER_STORAGE_BYTES", defaults.server_bytes),
+        account_objects: limit("MYSYNC_ACCOUNT_OBJECTS", defaults.account_objects),
+        server_objects: limit("MYSYNC_SERVER_OBJECTS", defaults.server_objects),
+        account_items: limit("MYSYNC_ACCOUNT_ITEMS", defaults.account_items),
+        server_items: limit("MYSYNC_SERVER_ITEMS", defaults.server_items),
+        account_revisions: limit("MYSYNC_ACCOUNT_REVISIONS", defaults.account_revisions),
+        server_revisions: limit("MYSYNC_SERVER_REVISIONS", defaults.server_revisions),
+    }
+}
+
+fn limit(name: &str, default: u64) -> u64 {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => default,
+        Ok(value) => value
+            .parse()
+            .ok()
+            .filter(|value| *value > 0)
+            .unwrap_or_else(|| exit(&format!("{name} must be a whole number greater than zero"))),
+        Err(std::env::VarError::NotUnicode(_)) => exit(&format!("{name} must be a whole number greater than zero")),
+    }
 }

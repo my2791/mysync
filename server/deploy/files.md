@@ -103,20 +103,34 @@ all newer files have been reconciled.
 
 ## Current limits
 
+- Persistent data is capped by account and server quotas before it is
+  accepted. Defaults are 10 GiB per account and 100 GiB for the server,
+  including object bytes, current item blobs and revision blobs. Defaults
+  also cap objects and items at 100,000 per account and 1,000,000 server-wide,
+  and revisions at 1,000,000 per account and 10,000,000 server-wide.
+  Override these with `MYSYNC_ACCOUNT_STORAGE_BYTES`,
+  `MYSYNC_SERVER_STORAGE_BYTES`, `MYSYNC_ACCOUNT_OBJECTS`,
+  `MYSYNC_SERVER_OBJECTS`, `MYSYNC_ACCOUNT_ITEMS`, `MYSYNC_SERVER_ITEMS`,
+  `MYSYNC_ACCOUNT_REVISIONS` and `MYSYNC_SERVER_REVISIONS`. Keep the server
+  byte limit below provisioned database and object capacity, and keep the
+  account limit lower so one account cannot consume the shared reserve.
 - Up to 256 GiB per file, in authenticated 4 MiB chunks. Update both
   clients before uploading large files. Browsing syncs metadata for the
   entire library, including one digest per chunk. Allow room for metadata,
   history, temporary files and backups in addition to the original bytes.
+  Raising the default account quota is required for files above 10 GiB.
 - Web downloads above 128 MiB require a browser with showSaveFilePicker
   (desktop Chrome or Edge over HTTPS). Previews stop at 32 MiB or less.
   On iOS choose a writable destination folder with space for the file.
   An existing file of the same name must be moved or renamed first.
 - Keep the app open during transfers. Transient chunk failures retry up to
   three times. After interruption restart the transfer from the beginning.
-  There is no automatic cleanup, quota or paid-storage cap. Limit
-  registration to trusted users and configure billing alerts.
+  Failed writes release their quota reservation; a reservation left by a
+  stopped server expires after 15 minutes. Limit registration to trusted
+  users and configure provider billing alerts as additional safeguards.
 - Version history covers synced revisions. Binning retains all versions.
-  Move children out of folders before binning. No automatic permanent deletion.
+  Move children out of folders before binning. There is no automatic permanent
+  deletion, so increase a reached quota only after adding capacity.
 - Offline caches hold the selected version's encrypted bytes. Browser eviction,
   sign-out or a new file version can require another download. Keep originals
   until a recovery drill succeeds.

@@ -107,6 +107,8 @@ impl IntoResponse for StoreError {
                 (StatusCode::FORBIDDEN, "this server does not accept new accounts".into())
             }
             StoreError::UsernameTaken => (StatusCode::CONFLICT, "this username is taken".into()),
+            StoreError::Busy(message) => (StatusCode::SERVICE_UNAVAILABLE, message.into()),
+            StoreError::StorageLimit(message) => (StatusCode::INSUFFICIENT_STORAGE, message.into()),
             StoreError::Internal(detail) => {
                 eprintln!("internal error: {detail}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "server error".into())
