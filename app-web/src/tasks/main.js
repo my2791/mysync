@@ -1,3 +1,4 @@
+import { attachments } from '../attachments.js'
 import { signIn } from '../account.js'
 import { signInForm } from '../account-forms.js'
 import { h } from '../dom.js'
@@ -355,6 +356,7 @@ async function openTasks(session) {
         task.conflictOf && h('p.hint', {}, 'A conflict copy: this task was changed on two devices at once and both versions were kept. Keep the right one and delete the other.'),
         h('label', {}, 'Title', title),
         h('label', {}, 'Notes', notes),
+        attachments(tasks, () => id),
         h('label', {}, 'List', list),
         h('label', {}, 'Due', due),
         h('label', {}, 'Show from', showFrom, h('span.hint', {}, 'Until that day it is kept out of Today and its list, and waits under Upcoming.')),

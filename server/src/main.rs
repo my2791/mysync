@@ -16,6 +16,8 @@ const HELP: &str = "mysync server
 Settings (environment variables):
   MYSYNC_LISTEN        address to listen on            (default 127.0.0.1:8080)
   MYSYNC_DATA          path of the database file       (default ./mysync.sqlite)
+  MYSYNC_OBJECTS       private file directory, or instead configure
+  MYSYNC_OBJECTS_REMOTE  rclone remote such as hetzner:bucket/objects
   MYSYNC_REGISTRATION  who may create an account:
                          first   only while there is no account yet (default)
                          open    anyone who can reach the server
@@ -119,6 +121,11 @@ async fn main() {
     println!("mysync {version} listening on http://{listen}, data in {}", data.display());
 
     // Finish the requests under way, then stop, on Ctrl-C or `kill`.
+    #[cfg(not(unix))]
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
     let shutdown = async {
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signals");
         tokio::select! {

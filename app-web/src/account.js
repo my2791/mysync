@@ -100,7 +100,7 @@ export async function endDevice(link, id) {
 const endSession = (link) => send(link.logout_request())
 
 // Signing out is of the whole site: every app's records go with it.
-const APPS = { mysync: 'notes', myvault: 'logins', mytasks: 'tasks', mycontacts: 'contacts', myrepos: 'repository accounts' }
+const APPS = { mysync: 'notes', myvault: 'logins', mytasks: 'tasks', mycontacts: 'contacts', myrepos: 'repository accounts', myfiles: 'files' }
 
 /** Asks before signing out when changes would be lost with it; false when the answer is no. */
 export function maySignOut() {
@@ -120,6 +120,7 @@ export async function signOut(session, link) {
   endSession(link)
   saveSession({ server: session.server, username: session.username })
   forgetRepoCache()
+  await clearOfflineFiles()
   const removals = Object.keys(APPS).map((app) => {
     setUnsent(app, 0)
     forgetSynced(app)
@@ -128,6 +129,10 @@ export async function signOut(session, link) {
   // Removed before anything signs in again and opens them anew. A page that
   // will not let go is not waited for long.
   await Promise.race([Promise.all(removals), new Promise((done) => setTimeout(done, 3000))])
+}
+
+async function clearOfflineFiles() {
+  if ('caches' in globalThis) await caches.delete('mysync-offline-files').catch(() => {})
 }
 
 /**

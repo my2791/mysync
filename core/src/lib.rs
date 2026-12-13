@@ -8,6 +8,7 @@ pub mod client;
 pub mod contacts;
 pub mod crypto;
 pub mod export;
+pub mod files;
 pub mod import;
 pub mod merge;
 pub mod notes;

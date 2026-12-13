@@ -6,6 +6,7 @@
 
 pub mod alerts;
 pub mod limiter;
+mod objects;
 pub mod store;
 pub mod totp;
 
@@ -78,6 +79,10 @@ pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<
         .route("/v1/totp/disable", post(totp_disable))
         .route("/v1/sync", post(sync).layer(DefaultBodyLimit::max(MAX_BODY)))
         .route("/v1/items/{id}/revisions", get(revisions))
+        .route(
+            "/v1/objects/{hash}",
+            get(objects::download).post(objects::upload).layer(DefaultBodyLimit::max(objects::LIMIT)),
+        )
         .layer(DefaultBodyLimit::max(MAX_SMALL_BODY))
         .layer(cors)
         .with_state(App { store, limiter: Arc::default(), alerts })

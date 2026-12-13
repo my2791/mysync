@@ -1387,6 +1387,51 @@ impl SignIn {
 #[derive(uniffi::Object)]
 pub struct Replica(Mutex<mysync_core::Replica>);
 
+#[derive(uniffi::Object)]
+pub struct FileUpload(Mutex<mysync_core::files::Manifest>);
+
+#[uniffi::export]
+impl FileUpload {
+    #[uniffi::constructor]
+    pub fn new(size: u32, mime: String) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self(Mutex::new(mysync_core::files::Manifest::new(size as usize, mime)?))))
+    }
+
+    pub fn push(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        Ok(lock(&self.0).push(&bytes)?)
+    }
+    pub fn manifest(&self) -> Result<String> {
+        serde_json::to_string(&*lock(&self.0)).map_err(invalid)
+    }
+}
+
+#[uniffi::export]
+pub fn file_chunk(manifest: String, index: u32, bytes: Vec<u8>) -> Result<Vec<u8>> {
+    let m: mysync_core::files::Manifest = serde_json::from_str(&manifest).map_err(invalid)?;
+    m.validate()?;
+    Ok(m.read(index as usize, &bytes)?)
+}
+
+#[uniffi::export]
+impl Replica {
+    pub fn file_records(&self) -> Result<String> {
+        serde_json::to_string(&lock(&self.0).files()).map_err(invalid)
+    }
+    pub fn save_file(&self, id: String, patch: String, now: i64) -> Result<String> {
+        let mut replica = lock(&self.0);
+        let mut fields = replica.get(&id).map(|i| i.content.fields).unwrap_or_default();
+        let changes: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&patch).map_err(invalid)?;
+        for (key, value) in changes {
+            if value.is_null() {
+                fields.remove(&key);
+            } else {
+                fields.insert(key, value);
+            }
+        }
+        Ok(replica.save_file(&id, fields, now)?)
+    }
+}
+
 #[uniffi::export]
 impl Replica {
     /// `records` is everything stored from [`Replica::drain_persist`] so far.

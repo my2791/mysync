@@ -309,6 +309,55 @@ pub fn describe_query(json: &str) -> JsResult<String> {
 pub struct Replica(crate::Replica);
 
 #[wasm_bindgen]
+pub struct FileUpload(crate::files::Manifest);
+
+#[wasm_bindgen]
+impl FileUpload {
+    #[wasm_bindgen(constructor)]
+    pub fn new(size: usize, mime: String) -> JsResult<FileUpload> {
+        Ok(Self(crate::files::Manifest::new(size, mime)?))
+    }
+    pub fn push(&mut self, bytes: &[u8]) -> JsResult<Vec<u8>> {
+        Ok(self.0.push(bytes)?)
+    }
+    pub fn manifest(&self) -> JsResult<String> {
+        to_json(&self.0)
+    }
+}
+
+#[wasm_bindgen]
+pub fn file_chunk(manifest: &str, index: usize, bytes: &[u8]) -> JsResult<Vec<u8>> {
+    let m: crate::files::Manifest = serde_json::from_str(manifest)?;
+    m.validate()?;
+    Ok(m.read(index, bytes)?)
+}
+
+#[wasm_bindgen]
+impl Replica {
+    pub fn files(&self) -> JsResult<String> {
+        to_json(&self.0.files())
+    }
+    pub fn save_file(&mut self, id: &str, fields: &str, now: f64) -> JsResult<String> {
+        Ok(self.0.save_file(id, serde_json::from_str(fields)?, now as i64)?)
+    }
+    pub fn file_history(&self, id: &str, response: &str) -> JsResult<String> {
+        let response = answer(response)?;
+        if response.status != 200 {
+            return Err(JsError::new("Unable to retrieve file history"));
+        }
+        let revisions: Vec<crate::protocol::Revision> = serde_json::from_str(&response.body)?;
+        let mut history = vec![];
+        for rev in revisions.into_iter().filter(|r| !r.deleted) {
+            let item = self.0.decrypt(id, &rev.blob)?;
+            if item.kind == "file" {
+                history.push(json!({"rev":rev.rev,"at":rev.created_at,"fields":item.fields}));
+            }
+        }
+        to_json(&history)
+    }
+}
+
+#[wasm_bindgen]
 impl Replica {
     /// `records_json` is what was stored from `drain_persist`: `[[key, value], ...]`.
     #[wasm_bindgen(constructor)]
