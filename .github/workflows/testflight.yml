@@ -59,7 +59,11 @@ jobs:
           fi
           export ASC_KEY_PATH="$RUNNER_TEMP/asc.p8"
           printf '%s\n' "$ASC_KEY_P8" > "$ASC_KEY_PATH"
-          trap 'rm -f "$ASC_KEY_PATH"' EXIT
+          # Xcode makes a development certificate on every run, and Apple
+          # allows only a few: the ones earlier runs left go first, and this
+          # run's goes when it ends, whether it passed or not.
+          trap 'ruby scripts/asc-revoke-ci-certs.rb || true; rm -f "$ASC_KEY_PATH"' EXIT
+          ruby scripts/asc-revoke-ci-certs.rb
           if [ "$APP" = "all six" ]; then
             sh scripts/testflight.sh upload
           else
