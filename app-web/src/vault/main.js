@@ -447,10 +447,16 @@ async function openVault(session) {
   }
 
   let clipboardTimer = null
-  let clipboardCopy = 0
-  let secretOnClipboard = 0
-  const retryClearClipboard = () => clearClipboard()
-  /** Copies; while the vault is open, it makes a best effort to clear copied secrets. */
+  /** Counts what was copied, so that clearing takes off the secret it was set for and nothing copied later. */
+  let copies = 0
+  /** Which copy put a secret on the clipboard that is still to be taken off; 0 when there is none. */
+  let secretCopy = 0
+  const clearOnFocus = () => clearClipboard()
+  /**
+   * Copies. A password or a code is taken off the clipboard again after half
+   * a minute, as long as the page is open: once it is closed or reloaded it
+   * can no longer reach the clipboard, so the message does not promise more.
+   */
   async function copy(what, text, secret, said = '') {
     try {
       await navigator.clipboard.writeText(text)
@@ -459,25 +465,34 @@ async function openVault(session) {
       return
     }
     clearTimeout(clipboardTimer)
-    window.removeEventListener('focus', retryClearClipboard)
-    const copied = ++clipboardCopy
-    secretOnClipboard = secret ? copied : 0
+    window.removeEventListener('focus', clearOnFocus)
+    const copied = ++copies
+    secretCopy = secret ? copied : 0
     clipboardTimer = secret ? setTimeout(() => clearClipboard(copied), CLEAR_CLIPBOARD_AFTER) : null
     const name = what[0].toUpperCase() + what.slice(1)
-    say(said || (secret ? `${name} copied. The vault will try to clear the clipboard in 30 seconds; closing the page may leave it there.` : `${name} copied.`))
+    say(said || (secret ? `${name} copied. It is cleared from the clipboard in 30 seconds while this page stays open.` : `${name} copied.`))
   }
-  function clearClipboard(copied = secretOnClipboard) {
-    if (!copied || copied !== secretOnClipboard) return
+  /** Takes a copied secret off the clipboard, unless something was copied after it. Done when it has, or cannot. */
+  async function clearClipboard(copied = secretCopy) {
+    if (!copied || copied !== secretCopy) return
     clearTimeout(clipboardTimer)
     clipboardTimer = null
-    // A page may only write to the clipboard while it has the focus; if it
-    // has not, this waits until it does.
-    navigator.clipboard.writeText('').then(() => {
-      if (copied === secretOnClipboard) secretOnClipboard = 0
-      window.removeEventListener('focus', retryClearClipboard)
-    }, () => {
-      if (copied === secretOnClipboard) window.addEventListener('focus', retryClearClipboard, { once: true })
-    })
+    try {
+      await navigator.clipboard.writeText('')
+    } catch {
+      if (copied !== secretCopy) return
+      if (document.hasFocus()) {
+        // Not for want of the focus: some browsers let a page write to the
+        // clipboard only in answer to a click. Better said than left unsaid.
+        secretCopy = 0
+        say('The clipboard could not be cleared in this browser. Copy something else to replace what was copied.')
+      } else {
+        // A page may only write to the clipboard while it has the focus: when it next does.
+        window.addEventListener('focus', clearOnFocus, { once: true })
+      }
+      return
+    }
+    if (copied === secretCopy) secretCopy = 0
   }
 
   async function showHistory() {
@@ -644,7 +659,7 @@ async function openVault(session) {
 
   /** Stops the work on the logins and waits until all of it is stored. */
   async function shut() {
-    clearClipboard()
+    await clearClipboard()
     if (editing) stopEditing()
     vault.stop()
     releaseTab()
@@ -673,7 +688,9 @@ async function openVault(session) {
     await shut()
     leaveSignedOut('myvault', session)
   })
-  document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && clearClipboard())
+  // Leaving the page: the last chance to clear a copied secret, and not one a
+  // browser has to grant. (Not when the page is merely hidden: that is when
+  // what was copied is being pasted somewhere else.)
   window.addEventListener('pagehide', () => { if (editing) stopEditing(); clearClipboard() })
 
   claimTab(session, async () => {
@@ -685,7 +702,7 @@ async function openVault(session) {
   select(null)
   vault.start()
   // For tests and for debugging in the console.
-  window.myvault = { vault }
+  window.myvault = { vault, clearClipboard }
 }
 
 const howMany = (n) => `${n} login${n === 1 ? '' : 's'}`
