@@ -79,8 +79,16 @@ impl Device {
     }
 
     async fn history(&self, app: &Router, id: &str) -> Vec<Revision> {
-        let response = send(app, self.session.history_request(id)).await;
-        serde_json::from_str(&response.body).unwrap()
+        let mut request = self.session.history_request(id);
+        let mut revisions = Vec::new();
+        loop {
+            let page = self.session.revision_page(&send(app, request).await).unwrap();
+            revisions.extend(page.revisions);
+            if !page.more {
+                return revisions;
+            }
+            request = self.session.history_page_request(id, page.before);
+        }
     }
 
     fn note(&mut self, text: &str) -> String {

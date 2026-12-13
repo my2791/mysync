@@ -9,7 +9,7 @@ use crate::contacts::{self, Contact};
 use crate::crypto::{self, KdfParams};
 use crate::notes::Note;
 use crate::protocol::{
-    LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, SessionEntry, SyncResponse,
+    LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, RevisionPage, SessionEntry, SyncResponse,
 };
 use crate::vault::{self, Login};
 use crate::{Replica, SyncOutcome};
@@ -503,14 +503,44 @@ impl Session {
         Request { method: "POST", ..self.get(&format!("/v1/sessions/{}/end", percent_encode(id))) }
     }
 
-    /// Every version of a note the server has; read with [`Session::history`].
+    /// The newest page of a note's versions; read with [`Session::history`].
     pub fn history_request(&self, id: &str) -> Request {
-        self.get(&format!("/v1/items/{}/revisions", percent_encode(id)))
+        self.history_page_request(id, u64::MAX)
     }
 
-    /// Newest first, as the server gives them.
+    /// The page older than `before`; pages say whether another is available.
+    pub fn history_page_request(&self, id: &str, before: u64) -> Request {
+        self.get(&format!("/v1/items/{}/revisions?before={before}", percent_encode(id)))
+    }
+
+    /// Reads a revision page. An older server's complete array is one page.
+    pub fn revision_page(&self, response: &Response) -> Result<RevisionPage> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Answer {
+            Page(RevisionPage),
+            Old(Vec<Revision>),
+        }
+        match response.read()? {
+            Answer::Page(page) => Ok(page),
+            Answer::Old(revisions) => Ok(RevisionPage { revisions, ..Default::default() }),
+        }
+    }
+
+    /// Joins pages for history readers that compare adjacent revisions.
+    pub fn combine_revision_pages(&self, responses: &[Response]) -> Result<Response> {
+        let mut revisions = Vec::new();
+        for response in responses {
+            revisions.extend(self.revision_page(response)?.revisions);
+        }
+        let body = serde_json::to_string(&RevisionPage { revisions, ..Default::default() })
+            .map_err(|_| unexpected())?;
+        Ok(Response { status: 200, body })
+    }
+
+    /// One page, newest first, as the server gives it.
     pub fn history(&self, replica: &Replica, id: &str, response: &Response) -> Result<Vec<Version>> {
-        let revisions: Vec<Revision> = response.read()?;
+        let revisions = self.revision_page(response)?.revisions;
         let mut versions: Vec<Version> = revisions
             .into_iter()
             .map(|revision| Version {
@@ -531,10 +561,10 @@ impl Session {
         Ok(versions)
     }
 
-    /// Every version of a login the server has, newest first; the request is
-    /// the one for a note's history.
+    /// One page of a login's versions, newest first; the request is the one
+    /// for a note's history.
     pub fn login_history(&self, replica: &Replica, id: &str, response: &Response) -> Result<Vec<LoginVersion>> {
-        let revisions: Vec<Revision> = response.read()?;
+        let revisions = self.revision_page(response)?.revisions;
         let mut versions: Vec<LoginVersion> = revisions
             .into_iter()
             .map(|revision| LoginVersion {
@@ -555,10 +585,10 @@ impl Session {
         Ok(versions)
     }
 
-    /// Every version of a contact the server has, newest first; the request
-    /// is the one for a note's history.
+    /// One page of a contact's versions, newest first; the request is the one
+    /// for a note's history.
     pub fn contact_history(&self, replica: &Replica, id: &str, response: &Response) -> Result<Vec<ContactVersion>> {
-        let revisions: Vec<Revision> = response.read()?;
+        let revisions = self.revision_page(response)?.revisions;
         let mut versions: Vec<ContactVersion> = revisions
             .into_iter()
             .map(|revision| ContactVersion {
@@ -725,6 +755,23 @@ mod tests {
         // A server from before the list.
         assert_eq!(session.devices(&answer(404, "")).unwrap(), None);
         assert!(session.devices(&answer(401, "{}")).is_err());
+    }
+
+    #[test]
+    fn revision_pages_keep_old_servers_compatible() {
+        let session = session();
+        assert!(session.history_request("a/b").url.contains("/a%2Fb/revisions?before="));
+        let page = session
+            .revision_page(&answer(200, r#"{"revisions":[],"before":7,"more":true}"#))
+            .unwrap();
+        assert_eq!((page.revisions.len(), page.before, page.more), (0, 7, true));
+        let old = session.revision_page(&answer(200, "[]")).unwrap();
+        assert!(old.revisions.is_empty() && !old.more);
+        let first = answer(200, r#"{"revisions":[{"rev":9007199254740993,"deleted":false,"blob":"a","created_at":1}]}"#);
+        let second = answer(200, r#"[{"rev":1,"deleted":false,"blob":"b","created_at":0}]"#);
+        let combined = session.combine_revision_pages(&[first, second]).unwrap();
+        let revisions = session.revision_page(&combined).unwrap().revisions;
+        assert_eq!(revisions.iter().map(|revision| revision.rev).collect::<Vec<_>>(), [9007199254740993, 1]);
     }
 
     #[test]

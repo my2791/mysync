@@ -517,9 +517,22 @@ pub struct Response {
     pub body: String,
 }
 
+/// Continuation details for a bounded item-history response.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct HistoryPage {
+    pub before: u64,
+    pub more: bool,
+}
+
 impl From<Response> for client::Response {
     fn from(response: Response) -> client::Response {
         client::Response { status: response.status, body: response.body }
+    }
+}
+
+impl From<client::Response> for Response {
+    fn from(response: client::Response) -> Response {
+        Response { status: response.status, body: response.body }
     }
 }
 
@@ -2179,7 +2192,22 @@ impl Session {
         self.0.history_request(&id).into()
     }
 
-    /// Every version of a note the server has, newest first.
+    pub fn history_page_request(&self, id: String, before: u64) -> Request {
+        self.0.history_page_request(&id, before).into()
+    }
+
+    pub fn history_page(&self, response: Response) -> Result<HistoryPage> {
+        let page = self.0.revision_page(&response.into())?;
+        Ok(HistoryPage { before: page.before, more: page.more })
+    }
+
+    /// Joins fetched pages before a history reader compares adjacent versions.
+    pub fn combine_history_pages(&self, responses: Vec<Response>) -> Result<Response> {
+        let responses: Vec<_> = responses.into_iter().map(client::Response::from).collect();
+        Ok(self.0.combine_revision_pages(&responses)?.into())
+    }
+
+    /// One fetched page, or combined pages, of a note's versions, newest first.
     pub fn history(&self, replica: &Replica, id: String, response: Response) -> Result<Vec<NoteVersion>> {
         let versions = self.0.history(&lock(&replica.0), &id, &response.into())?;
         Ok(versions

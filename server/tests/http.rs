@@ -66,8 +66,12 @@ async fn register_sign_in_and_sync() {
     let outcome = device.finish_sync(&serde_json::from_value(response).unwrap()).unwrap();
     assert_eq!(outcome.pushed, 1);
 
-    let (status, history) = call(&app, "GET", &format!("/v1/items/{id}/revisions"), Some(token), Value::Null).await;
+    let path = format!("/v1/items/{id}/revisions");
+    let (status, history) = call(&app, "GET", &path, Some(token), Value::Null).await;
     assert_eq!((status, history.as_array().unwrap().len()), (StatusCode::OK, 1));
+    let (_, page) = call(&app, "GET", &format!("{path}?before={}", u64::MAX), Some(token), Value::Null).await;
+    assert_eq!(page["revisions"].as_array().unwrap().len(), 1);
+    assert!(page.get("more").is_none());
 
     assert_eq!(call(&app, "POST", "/v1/logout", Some(token), json!({})).await.0, StatusCode::OK);
     let (status, _) = call(&app, "POST", "/v1/sync", Some(token), json!({ "since": 0, "changes": [] })).await;

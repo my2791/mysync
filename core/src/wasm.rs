@@ -206,6 +206,22 @@ impl Session {
         to_json(&self.0.history_request(id))
     }
 
+    pub fn next_history_page_request(&self, id: &str, response: &str) -> JsResult<String> {
+        let page = self.0.revision_page(&answer(response)?).map_err(fail)?;
+        to_json(&page.more.then(|| self.0.history_page_request(id, page.before)))
+    }
+
+    /// Combines bounded response bodies without sending `u64` revisions
+    /// through JavaScript numbers, which cannot represent all of them.
+    pub fn combine_revision_pages(&self, responses: &str) -> JsResult<String> {
+        let responses = serde_json::from_str::<Vec<String>>(responses)?
+            .into_iter()
+            .map(|response| answer(&response))
+            .collect::<JsResult<Vec<_>>>()?;
+        let response = self.0.combine_revision_pages(&responses).map_err(fail)?;
+        to_json(&json!({ "status": response.status, "body": response.body }))
+    }
+
     pub fn history(&self, replica: &Replica, id: &str, response: &str) -> JsResult<String> {
         sent(self.0.history(&replica.0, id, &answer(response)?))
     }
@@ -361,7 +377,7 @@ impl Replica {
         if response.status != 200 {
             return Err(JsError::new("Unable to retrieve file history"));
         }
-        let revisions: Vec<crate::protocol::Revision> = serde_json::from_str(&response.body)?;
+        let revisions = self.0.revision_page(&response)?.revisions;
         let mut history = vec![];
         for rev in revisions.into_iter().filter(|r| !r.deleted) {
             let item = self.0.decrypt(id, &rev.blob)?;

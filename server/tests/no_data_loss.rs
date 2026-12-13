@@ -2,7 +2,7 @@
 //! store. Whatever happens, every line anyone ever typed must still be there
 //! at the end, and all devices must end up with the same notes.
 
-use mysync_core::protocol::RegisterRequest;
+use mysync_core::protocol::{Change, RegisterRequest, SyncRequest};
 use mysync_core::replica::PushLimit;
 use mysync_core::Replica;
 use mysync_server::store::{Page, Registration, Store};
@@ -160,7 +160,9 @@ fn devices_agree_even_with_deletions() {
 
 #[test]
 fn every_accepted_version_stays_in_the_history() {
-    let store = Store::in_memory(Registration::First).unwrap();
+    let store = Store::in_memory(Registration::First)
+        .unwrap()
+        .with_page(Page { items: 2, bytes: usize::MAX });
     let user = account(&store);
     let mut device = Replica::new(KEY);
     let id = device.create("note", text("v1"), 1).unwrap();
@@ -170,7 +172,11 @@ fn every_accepted_version_stays_in_the_history() {
     device.delete(&id, 3).unwrap();
     sync(&mut device, &store, user, false);
 
-    let history = store.revisions(user, &id).unwrap();
+    let first = store.revisions(user, &id, None).unwrap();
+    assert_eq!((first.revisions.len(), first.before, first.more), (2, first.revisions[1].rev, true));
+    let second = store.revisions(user, &id, Some(first.before)).unwrap();
+    assert_eq!((second.revisions.len(), second.more), (1, false));
+    let history: Vec<_> = first.revisions.into_iter().chain(second.revisions).collect();
     assert_eq!(history.len(), 3);
     assert!(history[0].deleted);
     let texts: Vec<String> = history[1..]
@@ -178,6 +184,36 @@ fn every_accepted_version_stays_in_the_history() {
         .map(|r| device.decrypt(&id, &r.blob).unwrap().fields["text"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(texts, ["v2", "v1"]);
+}
+
+#[test]
+fn conflicts_share_the_response_item_and_byte_budgets() {
+    let stale_conflicts = |page| {
+        let store = Store::in_memory(Registration::First).unwrap().with_page(page);
+        let user = account(&store);
+        let change = |id: &str, byte: u8| Change {
+            id: id.into(),
+            base_rev: 0,
+            deleted: false,
+            blob: mysync_core::crypto::encode(&[byte; 9]),
+        };
+        let seeded = store
+            .sync(user, &SyncRequest { since: 0, changes: vec![change("a", 1), change("b", 1), change("c", 1)] })
+            .unwrap();
+        assert_eq!(seeded.accepted.len(), 3);
+        let stale =
+            SyncRequest { since: seeded.cursor, changes: vec![change("a", 2), change("b", 2), change("c", 2)] };
+        store.sync(user, &stale).unwrap()
+    };
+
+    let item_limited = stale_conflicts(Page { items: 2, bytes: usize::MAX });
+    assert_eq!(item_limited.conflicts.len(), 2);
+    assert!(item_limited.more);
+
+    let byte_limited = stale_conflicts(Page { items: 10, bytes: 20 });
+    assert_eq!(byte_limited.conflicts.len(), 1);
+    assert!(byte_limited.more);
+    assert_eq!(byte_limited.conflicts[0].blob.len(), 12);
 }
 
 #[test]
