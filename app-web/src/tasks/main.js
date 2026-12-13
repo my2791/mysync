@@ -35,6 +35,7 @@ async function openTasks(session) {
   let showLater = false
   /** While a task is being written: `{ changed, save, close }`. */
   let editing = null
+  tasks.hasDraft = () => editing?.changed?.() ?? false
   /** The day the screen was last drawn for; it is drawn again when the day turns. */
   let drawnOn = today()
   // A task that is being typed and not yet saved counts as unsent too, so

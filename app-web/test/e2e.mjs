@@ -691,6 +691,42 @@ try {
   if (shots) await a.page.screenshot({ path: join(shots, '17-offline.png') })
   await a.page.reload()
   await eventually(async () => assert.ok((await noteTexts(a.page)).includes('written with no connection')), 'the offline note survives a reload')
+  // Close the tab before the editor debounce, with IndexedDB unable to
+  // commit. Reopen offline to prove the server could not restore this edit.
+  await a.page.evaluate(() => {
+    window.mysync.notes.records.apply = async () => { throw Error('disk full') }
+  })
+  await a.page.getByRole('button', { name: 'New note' }).first().click()
+  await type(a.page, 'recover after closing')
+  const closed = a.page.waitForEvent('close')
+  await a.page.close({ runBeforeUnload: true })
+  await closed
+  a.page = await a.context.newPage()
+  await a.page.goto(`${origin}/notes/`)
+  await eventually(async () => assert.ok((await noteTexts(a.page)).includes('recover after closing')), 'the interrupted edit survives tab closure')
+  await a.page.evaluate(() => window.mysync.notes.writes)
+  assert.equal(await a.page.evaluate(() => Object.keys(localStorage).some(key => key.startsWith('mysync.recovery.'))), false)
+  // Leave a stale backup behind a newer IndexedDB commit. The tab dies
+  // before cleanup and reopens with no server available to fix a rollback.
+  await a.page.evaluate(async () => {
+    const { notes } = window.mysync
+    const id = notes.create({ text: 'earlier backup' })
+    const key = Object.keys(localStorage).find(k => k.startsWith('mysync.recovery.'))
+    if (!key) throw Error('missing recovery copy')
+    const saved = localStorage.getItem(key)
+    for (const method of ['setItem', 'removeItem']) {
+      const original = Storage.prototype[method]
+      Storage.prototype[method] = function (name, ...args) {
+        if (name === key) throw new DOMException('storage unavailable', 'QuotaExceededError')
+        return original.call(this, name, ...args)
+      }
+    }
+    notes.patch(id, { text: 'newer committed edit' })
+    if (!await notes.writes || localStorage.getItem(key) !== saved) throw Error('expected a stale backup')
+  })
+  await a.page.reload()
+  await eventually(async () => assert.ok((await noteTexts(a.page)).includes('newer committed edit')), 'a stale copy cannot undo a commit')
+  assert.ok(!(await noteTexts(a.page)).includes('earlier backup'))
   webDown = false
   await a.context.setOffline(false)
   await saved(a.page)
