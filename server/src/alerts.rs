@@ -10,7 +10,7 @@
 //! so the server needs no TLS of its own.
 
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -19,13 +19,24 @@ use std::time::{Duration, Instant};
 
 /// A run of wrong passwords is reported once in this long, however long it lasts.
 const BETWEEN_BURSTS: Duration = Duration::from_secs(60 * 60);
-/// Repeated sign-ins to one account are represented by one alert in this long.
-const BETWEEN_SIGN_INS: Duration = Duration::from_secs(15 * 60);
-/// Alert delivery has one worker and no more than this many waiting messages.
+/// Emails go out one after the other, and no more than this many wait their
+/// turn: a burst cannot start threads and `curl`s without end.
 const ALERT_QUEUE: usize = 16;
-/// The most automatic provider requests allowed during one budget window.
+/// The most emails in an hour. What goes beyond is logged, not sent, and
+/// the next email that is sent says how many were left out.
 const ALERT_BUDGET: usize = 30;
+/// Of those, the most that may be about sign-ins. Whoever holds a password
+/// can sign in as often as they like; the rest is kept for what matters
+/// more: a changed password, two-step sign-in turned off, a run of guesses.
+const SIGN_IN_BUDGET: usize = 20;
 const ALERT_BUDGET_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// What an email is about, as far as the hourly budget cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum About {
+    SignIn,
+    Protection,
+}
 
 struct Alert {
     subject: String,
@@ -43,18 +54,23 @@ struct Delivery {
 #[derive(Default)]
 struct Budget {
     recent: VecDeque<Instant>,
+    /// How many were left out since the last one that was sent.
+    left_out: usize,
 }
 
 impl Budget {
-    fn take(&mut self, now: Instant) -> bool {
+    /// Whether one more may be sent now, and if so how many were left out before it.
+    fn take(&mut self, about: About, now: Instant) -> Option<usize> {
         while self.recent.front().is_some_and(|at| now.duration_since(*at) >= ALERT_BUDGET_WINDOW) {
             self.recent.pop_front();
         }
-        if self.recent.len() >= ALERT_BUDGET {
-            return false;
+        let most = if about == About::SignIn { SIGN_IN_BUDGET } else { ALERT_BUDGET };
+        if self.recent.len() >= most {
+            self.left_out += 1;
+            return None;
         }
         self.recent.push_back(now);
-        true
+        Some(std::mem::take(&mut self.left_out))
     }
 }
 
@@ -63,7 +79,6 @@ pub struct Alerts {
     queue: SyncSender<Alert>,
     budget: Mutex<Budget>,
     last_burst: Mutex<Option<Instant>>,
-    last_sign_in: Mutex<HashMap<String, Instant>>,
 }
 
 impl Alerts {
@@ -86,52 +101,39 @@ impl Alerts {
                 }
             }
         });
-        Arc::new(Self {
-            delivery,
-            queue,
-            budget: Mutex::default(),
-            last_burst: Mutex::default(),
-            last_sign_in: Mutex::default(),
-        })
+        Arc::new(Self { delivery, queue, budget: Mutex::default(), last_burst: Mutex::default() })
     }
 
-    /// Sends an explicitly requested command-line email and waits for Resend.
-    /// Automatic server alerts use the bounded `notify` path instead.
+    /// Sends an email and waits for Resend's answer: for the command line,
+    /// which says how it went. The server itself uses `notify`.
     pub fn send(&self, subject: &str, text: &str) -> Result<(), String> {
         self.delivery.send(subject, text)
     }
 
-    /// Enqueues an automatic email without making a request wait. The fixed
-    /// queue, single worker and hourly budget bound threads, child processes,
-    /// descriptors and provider requests even during a sustained burst.
-    pub fn notify(&self, subject: String, text: String) {
-        let mut budget = self.budget.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !budget.take(Instant::now()) {
-            eprintln!("alert email {subject:?} dropped: hourly alert budget is full");
+    /// Sends an email without making anyone wait for it. A failure is
+    /// logged, and so is an email that was not sent because too many were
+    /// within the hour or wait already.
+    pub(crate) fn notify(&self, about: About, subject: String, mut text: String) {
+        let taken = self.budget.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take(about, Instant::now());
+        let Some(left_out) = taken else {
+            eprintln!("alert email {subject:?} not sent: too many within the hour");
             return;
+        };
+        if left_out > 0 {
+            text.push_str(&format!(
+                "\n\n{left_out} earlier alert(s) were not sent, because there were too many within an hour. \
+                 The server's log names them."
+            ));
         }
         match self.queue.try_send(Alert { subject, text }) {
             Ok(()) => {}
             Err(TrySendError::Full(alert)) => {
-                eprintln!("alert email {:?} dropped: alert queue is full", alert.subject);
+                eprintln!("alert email {:?} not sent: too many are waiting", alert.subject);
             }
             Err(TrySendError::Disconnected(alert)) => {
-                eprintln!("alert email {:?} dropped: alert worker stopped", alert.subject);
+                eprintln!("alert email {:?} not sent: the sender has stopped", alert.subject);
             }
         }
-    }
-
-    /// Whether a successful sign-in should produce an email. Account names
-    /// are normalized so aliases cannot bypass aggregation.
-    pub(crate) fn sign_in_due(&self, account: &str, now: Instant) -> bool {
-        let account = account.trim().to_lowercase();
-        let mut recent = self.last_sign_in.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        recent.retain(|_, at| now.duration_since(*at) < BETWEEN_SIGN_INS);
-        if recent.contains_key(&account) {
-            return false;
-        }
-        recent.insert(account, now);
-        true
     }
 
     /// Whether a run of wrong passwords is to be reported now: not if one
@@ -231,23 +233,20 @@ mod tests {
     }
 
     #[test]
-    fn repeated_sign_ins_are_aggregated_by_account() {
-        let alerts = Alerts::new("t", "f", "t", "u");
-        let start = Instant::now();
-        assert!(alerts.sign_in_due(" Ada ", start));
-        assert!(!alerts.sign_in_due("ada", start + Duration::from_secs(14 * 60)));
-        assert!(alerts.sign_in_due("grace", start + Duration::from_secs(14 * 60)));
-        assert!(alerts.sign_in_due("ADA", start + Duration::from_secs(16 * 60)));
-    }
-
-    #[test]
-    fn automatic_alerts_have_an_hourly_budget() {
+    fn emails_have_an_hourly_budget_and_sign_ins_only_a_part_of_it() {
         let mut budget = Budget::default();
         let start = Instant::now();
-        for _ in 0..ALERT_BUDGET {
-            assert!(budget.take(start));
+        for _ in 0..SIGN_IN_BUDGET {
+            assert_eq!(budget.take(About::SignIn, start), Some(0));
         }
-        assert!(!budget.take(start));
-        assert!(budget.take(start + ALERT_BUDGET_WINDOW));
+        // Sign-ins have had theirs; what matters more still goes out.
+        assert_eq!(budget.take(About::SignIn, start), None);
+        assert_eq!(budget.take(About::SignIn, start), None);
+        assert_eq!(budget.take(About::Protection, start), Some(2), "and says how many were left out");
+        for _ in SIGN_IN_BUDGET + 1..ALERT_BUDGET {
+            assert_eq!(budget.take(About::Protection, start), Some(0));
+        }
+        assert_eq!(budget.take(About::Protection, start), None);
+        assert_eq!(budget.take(About::SignIn, start + ALERT_BUDGET_WINDOW), Some(1));
     }
 }

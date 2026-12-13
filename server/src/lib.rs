@@ -10,14 +10,14 @@ mod objects;
 pub mod store;
 pub mod totp;
 
-use alerts::{plain, Alerts};
+use alerts::{plain, About, Alerts};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use limiter::{Limiter, Rule, LOGIN_GLOBAL, LOGIN_PER_ACCOUNT, PER_ACCOUNT, PER_ADDRESS};
+use limiter::{Limiter, Rule, LOGIN_PER_ACCOUNT, PER_ACCOUNT, PER_ADDRESS};
 use mysync_core::protocol::{LoginRequest, PasswordRequest, RegisterRequest, SyncRequest};
 use serde::Deserialize;
 use serde_json::json;
@@ -33,6 +33,8 @@ pub use store::Registration;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// The largest of every other request: none of them carries more than a few keys.
 const MAX_SMALL_BODY: usize = 64 * 1024;
+/// The subject of the email about a sign-in.
+const SIGN_IN: &str = "new sign-in";
 
 #[derive(Clone)]
 struct App {
@@ -106,7 +108,7 @@ impl IntoResponse for StoreError {
             }
             StoreError::LoginLimited(wait) => {
                 let seconds = wait.as_secs().max(1);
-                let body = json!({ "error": "too many successful sign-ins; try again shortly" });
+                let body = json!({ "error": "this account has signed in too often just now; try again in a minute" });
                 let retry = [(header::RETRY_AFTER, seconds.to_string())];
                 return (StatusCode::TOO_MANY_REQUESTS, retry, Json(body)).into_response();
             }
@@ -150,13 +152,10 @@ fn client_address(headers: &HeaderMap, extensions: &Extensions) -> String {
 }
 
 impl App {
-    /// Atomically takes from both successful-login budgets. Called only after
-    /// credentials have been accepted and before a session is inserted.
+    /// Counts a sign-in that is about to succeed, or says how long the
+    /// account has to wait: it has signed in too often just now.
     fn limit_login(&self, username: &str) -> Option<std::time::Duration> {
-        let keys = [
-            (format!("login-account:{}", username.trim().to_lowercase()), LOGIN_PER_ACCOUNT),
-            ("login-global".to_string(), LOGIN_GLOBAL),
-        ];
+        let keys = [(format!("login:{}", username.trim().to_lowercase()), LOGIN_PER_ACCOUNT)];
         self.login_limiter.admit(&keys, Instant::now()).err()
     }
 
@@ -205,7 +204,7 @@ impl App {
             plain(username),
             plain(address),
         );
-        alerts.notify("mysync: many failed sign-ins".into(), text);
+        alerts.notify(About::Protection, "mysync: many failed sign-ins".into(), text);
     }
 
     /// Emails that something about an account's protection changed.
@@ -219,16 +218,8 @@ impl App {
             plain(address),
             plain(browser),
         );
-        alerts.notify(format!("mysync: {subject}"), text);
-    }
-
-    /// Sign-in mail is useful, but repeated valid logins for the same account
-    /// are represented by at most one notification per aggregation interval.
-    fn alert_sign_in(&self, username: &str, what: &str, address: &str, headers: &HeaderMap) {
-        let Some(alerts) = &self.alerts else { return };
-        if alerts.sign_in_due(username, Instant::now()) {
-            self.alert("new sign-in", username, what, address, headers);
-        }
+        let about = if subject == SIGN_IN { About::SignIn } else { About::Protection };
+        alerts.notify(about, format!("mysync: {subject}"), text);
     }
 
     /// The signed-in account: its id and name.
@@ -276,7 +267,7 @@ async fn login(
                 "" => "A device signed in to your mysync account.".to_string(),
                 device => format!("A device signed in to your mysync account: {}.", plain(device)),
             };
-            app.alert_sign_in(&request.username, &what, &address, &headers);
+            app.alert(SIGN_IN, &request.username, &what, &address, &headers);
             Json(login).into_response()
         }
         Err(response) => response,

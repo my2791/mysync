@@ -27,7 +27,7 @@ pub enum StoreError {
     CodeRequired,
     /// The code from the authenticator app is wrong, or was used before (401).
     WrongCode,
-    /// Correct credentials, but successful sign-ins have filled their short budget (429).
+    /// The password was right, but the account has signed in too often just now (429).
     LoginLimited(std::time::Duration),
     /// Registration is closed (403).
     RegistrationClosed,
@@ -80,19 +80,16 @@ impl Default for Page {
 }
 
 /// The newest layout of the tables this program knows; see `migrate`.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 2;
 
 /// How stale a session's "last used" may get before it is written again:
 /// a write on every request would cost each sync a second trip to the disk.
 const LAST_USED_STEP: i64 = 5 * 60 * 1000;
 
-/// Inactive sessions expire after this long, even if their account never
-/// opens the session list.
-const SESSION_IDLE_MS: i64 = 90 * 24 * 60 * 60 * 1000;
-
-/// The most active sessions one account keeps. A new sign-in replaces the
-/// least recently used one after this many.
-pub const MAX_SESSIONS_PER_ACCOUNT: i64 = 20;
+/// The most sign-ins one account keeps. One more ends the one that was used
+/// longest ago, so the table cannot grow without end. Far more than anybody
+/// has: every app on every device is one, and so is every browser.
+pub const MAX_SESSIONS_PER_ACCOUNT: i64 = 100;
 
 /// The most characters of a device's name that are kept.
 const DEVICE_CHARS: usize = 60;
@@ -170,7 +167,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        maintain_all_sessions(&conn, now())?;
+        maintain_all_sessions(&conn)?;
         let secret = crypto::generate_key().map_err(|e| StoreError::Internal(e.to_string()))?;
         conn.execute("INSERT OR IGNORE INTO settings (name, value) VALUES ('secret', ?1)", params![secret.to_vec()])?;
         conn.execute("INSERT OR IGNORE INTO settings (name, value) VALUES ('epoch', ?1)", params![new_epoch()?])?;
@@ -269,10 +266,10 @@ impl Store {
         self.login_permitted(request, || None)
     }
 
-    /// Signs in after `limited` atomically admits this successful credential
-    /// check. Keeping admission between authentication and insertion prevents
-    /// failed guesses from spending the success budget and concurrent valid
-    /// requests from racing past it.
+    /// Signs in, unless `limited` says to wait. It is asked only once the
+    /// password and the code were right, so wrong guesses do not use up what
+    /// the account may sign in, and before anything is written, so a code
+    /// that was refused this way can be given again.
     pub fn login_permitted(
         &self,
         request: &LoginRequest,
@@ -313,7 +310,7 @@ impl Store {
         let id = crypto::random_bytes::<12>().map_err(|e| StoreError::Internal(e.to_string()))?;
         let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
         let timestamp = now();
-        maintain_user_sessions(&tx, user_id, timestamp)?;
+        maintain_user_sessions(&tx, user_id)?;
         tx.execute(
             "INSERT INTO sessions (token_hash, user_id, created_at, id, device, last_used_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?3)",
@@ -334,10 +331,6 @@ impl Store {
             .optional()?
             .ok_or(StoreError::Unauthorized)?;
         let now = now();
-        if last_used < now.saturating_sub(SESSION_IDLE_MS) {
-            conn.execute("DELETE FROM sessions WHERE token_hash = ?1", params![token])?;
-            return Err(StoreError::Unauthorized);
-        }
         if now - last_used >= LAST_USED_STEP {
             conn.execute("UPDATE sessions SET last_used_at = ?1 WHERE token_hash = ?2", params![now, token])?;
         }
@@ -665,27 +658,12 @@ fn migrate(conn: &Connection) -> Result<()> {
              COMMIT;",
         )?;
     }
-    if version < 3 {
-        // Version 2 represented sessions migrated from the original table
-        // with last_used_at=0. Their creation time is the best safe activity
-        // estimate and preserves recently created sessions across this update.
-        conn.execute_batch(
-            "BEGIN;
-             UPDATE sessions SET last_used_at = created_at WHERE last_used_at = 0;
-             PRAGMA user_version = 3;
-             COMMIT;",
-        )?;
-    }
     Ok(())
 }
 
-/// Drops expired sessions and excess rows left by an older server before any
-/// request can list or use them.
-fn maintain_all_sessions(conn: &Connection, timestamp: i64) -> Result<()> {
-    conn.execute(
-        "DELETE FROM sessions WHERE last_used_at < ?1",
-        params![timestamp.saturating_sub(SESSION_IDLE_MS)],
-    )?;
+/// Ends the sign-ins beyond what an account keeps, those used longest ago
+/// first: what an older server let pile up.
+fn maintain_all_sessions(conn: &Connection) -> Result<()> {
     conn.execute(
         "DELETE FROM sessions WHERE token_hash IN (
              SELECT token_hash FROM (
@@ -701,13 +679,9 @@ fn maintain_all_sessions(conn: &Connection, timestamp: i64) -> Result<()> {
     Ok(())
 }
 
-/// Makes room for one new session while retaining the account's most recently
-/// active sessions. Called inside the same transaction as insertion.
-fn maintain_user_sessions(conn: &Connection, user_id: i64, timestamp: i64) -> Result<()> {
-    conn.execute(
-        "DELETE FROM sessions WHERE user_id = ?1 AND last_used_at < ?2",
-        params![user_id, timestamp.saturating_sub(SESSION_IDLE_MS)],
-    )?;
+/// Makes room for one more sign-in of the account: of those it has, the
+/// ones used most recently stay. Called in the transaction that adds it.
+fn maintain_user_sessions(conn: &Connection, user_id: i64) -> Result<()> {
     conn.execute(
         "DELETE FROM sessions WHERE token_hash IN (
              SELECT token_hash FROM sessions
