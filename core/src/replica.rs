@@ -334,6 +334,10 @@ impl Replica {
         self.entries.iter().filter(|(_, e)| !e.deleted).map(|(id, e)| view(id, e)).collect()
     }
 
+    pub(crate) fn live_items(&self) -> impl Iterator<Item = (&str, &Content, bool)> {
+        self.entries.iter().filter(|(_, e)| !e.deleted).map(|(id, e)| (id.as_str(), &e.content, e.dirty))
+    }
+
     pub fn get(&self, id: &str) -> Option<ItemView> {
         self.entries.get(id).filter(|e| !e.deleted).map(|e| view(id, e))
     }

@@ -121,13 +121,15 @@ private func coordinatedRead<T>(_ url: URL, read: (URL) throws -> T) throws -> T
     return try result.get()
 }
 
+private let maxFileSize: UInt64 = 256 * 1024 * 1024 * 1024
+
 private struct TooLarge: LocalizedError {
-    var errorDescription: String? { "Maximum file size is 128 MiB." }
+    var errorDescription: String? { "Maximum file size is 256 GiB." }
 }
 
-/// Stage one stable snapshot. Unlink the temporary copy as soon as it is
-/// open so even an interrupted upload releases it when the handle closes.
-private func snapshot(_ url: URL) throws -> FileHandle {
+/// Fetches the file if it is in the cloud and opens it. The handle stays
+/// readable after coordination ends, so no second full-size copy is staged.
+private func openForUpload(_ url: URL) throws -> FileHandle {
     let manager = FileManager.default
     if manager.isUbiquitousItem(at: url) {
         try manager.startDownloadingUbiquitousItem(at: url)
@@ -135,29 +137,38 @@ private func snapshot(_ url: URL) throws -> FileHandle {
     return try coordinatedRead(url) { local in
         let info = try local.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         guard info.isRegularFile == true else { throw CocoaError(.fileReadUnsupportedScheme) }
-        guard (info.fileSize ?? 0) <= 128 * 1024 * 1024 else { throw TooLarge() }
-        let copy = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? manager.removeItem(at: copy) }
-        try manager.copyItem(at: local, to: copy)
-        return try FileHandle(forReadingFrom: copy)
+        guard UInt64(info.fileSize ?? 0) <= maxFileSize else { throw TooLarge() }
+        return try FileHandle(forReadingFrom: local)
     }
 }
 
 public func uploadEncryptedFile(_ url: URL, mime: String,
-                                send: (String, Data) async throws -> Void) async throws -> String {
-    let file = try await Task.detached { try snapshot(url) }.value
+                                send: (String, Data) async throws -> Void,
+                                progress: (Double) async -> Void = { _ in }) async throws -> String {
+    let file = try await Task.detached { try openForUpload(url) }.value
     defer { try? file.close() }
     let length = try file.seekToEnd()
-    guard length <= 128 * 1024 * 1024 else { throw TooLarge() }
+    guard length <= maxFileSize else { throw TooLarge() }
     try file.seek(toOffset: 0)
-    let upload = try FileUpload(size: UInt32(length), mime: mime)
-    struct Chunks: Decodable { let chunks: [String] }
-    while let bytes = try file.read(upToCount: 4 * 1024 * 1024), !bytes.isEmpty {
+    let upload = try FileUpload(size: length, mime: mime)
+    var sent: UInt64 = 0
+    while sent < length {
         try Task.checkCancellation()
+        let count = Int(min(length - sent, 4 * 1024 * 1024))
+        var bytes = Data()
+        while bytes.count < count {
+            guard let part = try file.read(upToCount: count - bytes.count), !part.isEmpty else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            bytes.append(part)
+        }
         let sealed = try upload.push(bytes: bytes)
-        let manifest = try JSONDecoder().decode(Chunks.self, from: Data(upload.manifest().utf8))
-        guard let hash = manifest.chunks.last else { throw URLError(.cannotDecodeContentData) }
+        guard let hash = upload.lastHash() else { throw URLError(.cannotDecodeContentData) }
         try await send(hash, sealed)
+        sent += UInt64(count)
+        await progress(Double(sent) / Double(length))
     }
+    // The file changed size while it was read: what was sent is not it.
+    guard try file.seekToEnd() == length else { throw URLError(.cannotDecodeContentData) }
     return try upload.manifest()
 }

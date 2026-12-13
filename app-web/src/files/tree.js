@@ -33,7 +33,8 @@ export function hierarchy(items) {
     if (!children.has(parent)) children.set(parent, [])
     children.get(parent).push(item)
   }
-  const order = (a, b) => b.folder - a.folder || a.name.localeCompare(b.name, undefined, {numeric: true})
+  const collator = new Intl.Collator(undefined, { numeric: true })
+  const order = (a, b) => b.folder - a.folder || collator.compare(a.name, b.name)
   for (const group of children.values()) group.sort(order)
   function visible(expanded) {
     const result = []

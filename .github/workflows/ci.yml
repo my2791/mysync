@@ -48,7 +48,9 @@ jobs:
           sh scripts/build-web.sh
 
       - name: Web app unit tests
-        run: cd app-web && npm test
+        run: |
+          (cd app-web && npm test)
+          node app-web/test/files-large.mjs
 
       - name: End-to-end test in a browser
         run: |

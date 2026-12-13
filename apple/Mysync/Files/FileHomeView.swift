@@ -2,16 +2,6 @@ import MysyncCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-private struct ExportFile: FileDocument {
-    static var readableContentTypes: [UTType] { [.data] }
-    let bytes: Data
-    init(bytes: Data) { self.bytes = bytes }
-    init(configuration: ReadConfiguration) throws { bytes = configuration.file.regularFileContents ?? Data() }
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: bytes)
-    }
-}
-
 struct FileHomeView: View {
     @ObservedObject var files: FilesModel
     let signOut: () -> Void
@@ -20,9 +10,7 @@ struct FileHomeView: View {
     @State private var query = ""
     @State private var importing = false
     @State private var importingFolder = false
-    @State private var exporting = false
-    @State private var document: ExportFile?
-    @State private var filename = ""
+    @State private var download: LibraryItem?
     @State private var naming = false
     @State private var editing: LibraryItem?
     @State private var name = ""
@@ -38,17 +26,18 @@ struct FileHomeView: View {
 
     var body: some View {
         NavigationStack {
+            let rows = visible
             List {
                 if let status = files.status { Text(status).font(.caption) }
                 if let progress = files.folderProgress {
                     importReport(progress)
                 }
-                if files.busy && files.folderProgress?.current.isEmpty != false { ProgressView() }
+                if files.busy { ProgressView(value: files.progress) }
                 if bin || !parent.isEmpty {
                     Button("All files") { parent = ""; bin = false; query = "" }
                 }
-                ForEach(visible) { item in row(item) }
-                if visible.isEmpty { Text("No files here").foregroundStyle(.secondary) }
+                ForEach(rows) { item in row(item) }
+                if rows.isEmpty { Text("No files here").foregroundStyle(.secondary) }
             }
             .searchable(text: $query)
             .navigationTitle(bin ? "Recycle bin" : files.items.first(where: { $0.id == parent })?.fields.name ?? "myfiles")
@@ -56,7 +45,7 @@ struct FileHomeView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
                         if !bin {
-                            Button("Upload") { importing = true }
+                            Button("Upload") { download = nil; importing = true }
                             Button("Import folder") { importingFolder = true }
                             Button("New folder") { editing = nil; name = ""; naming = true }
                             Button("Recycle bin") { bin = true; query = "" }
@@ -67,9 +56,18 @@ struct FileHomeView: View {
                     .disabled(files.busy)
                 }
             }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
+            .fileImporter(isPresented: $importing, allowedContentTypes: download == nil ? [.data] : [.folder],
+                          allowsMultipleSelection: download == nil) { result in
                 switch result {
-                case .success(let url): Task { await files.upload(url, parent: parent) }
+                case .success(let urls):
+                    if let download, let folder = urls.first {
+                        Task {
+                            do { try await files.download(download, to: folder) }
+                            catch { files.failure = words(error) }
+                        }
+                    } else {
+                        Task { await files.upload(urls, parent: parent) }
+                    }
                 case .failure(let error): files.failure = words(error)
                 }
             }
@@ -81,10 +79,6 @@ struct FileHomeView: View {
                     case .failure(let error): files.failure = words(error)
                     }
                 }
-            }
-            .fileExporter(isPresented: $exporting, document: document, contentType: .data, defaultFilename: filename) { result in
-                document = nil
-                if case .failure(let error) = result { files.failure = words(error) }
             }
             .alert(editing == nil ? "New folder" : "Rename", isPresented: $naming) {
                 TextField("Name", text: $name)
@@ -137,16 +131,12 @@ struct FileHomeView: View {
             if bin { files.save(item.id, ["trashed": NSNull(), "parent": ""]) }
             else if f.folder { parent = item.id; query = "" }
             else {
-                Task {
-                    do {
-                        document = ExportFile(bytes: try await files.download(item))
-                        filename = f.name
-                        exporting = true
-                    } catch { files.failure = words(error) }
-                }
+                download = item
+                importing = true
             }
         } label: {
             Label(f.name, systemImage: bin ? "arrow.uturn.backward" : f.folder ? "folder" : "doc")
+            if let data = f.data { Text(ByteCountFormatter.string(fromByteCount: Int64(data.size), countStyle: .file)).font(.caption) }
             if f.favorite == true { Image(systemName: "star.fill") }
         }
         .disabled(files.busy)
@@ -156,7 +146,7 @@ struct FileHomeView: View {
                 Button(f.favorite == true ? "Remove favorite" : "Add favorite") {
                     files.save(item.id, ["favorite": f.favorite != true])
                 }
-                if !files.items.contains(where: { $0.fields.parent == item.id && $0.fields.trashed == nil }) {
+                if !f.folder || !files.items.contains(where: { $0.fields.parent == item.id && $0.fields.trashed == nil }) {
                     Button("Move to bin", role: .destructive) { files.save(item.id, ["trashed": Int64(Date().timeIntervalSince1970 * 1000)]) }
                 }
             }
