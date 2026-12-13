@@ -43,7 +43,8 @@ jobs:
         run: |
           MYSYNC_DATA="$RUNNER_TEMP/check.sqlite" MYSYNC_LISTEN=127.0.0.1:8099 ./mysync-linux-x86_64 &
           for i in $(seq 1 50); do curl -fs http://127.0.0.1:8099/v1/health && break; sleep 0.2; done
-          curl -fs http://127.0.0.1:8099/v1/info
+          curl -fs http://127.0.0.1:8099/v1/info | grep -q '"registration_open":false'
+          echo 'a password for the check' | MYSYNC_DATA="$RUNNER_TEMP/check.sqlite" ./mysync-linux-x86_64 create-account owner
           MYSYNC_DATA="$RUNNER_TEMP/check.sqlite" ./mysync-linux-x86_64 backup "$RUNNER_TEMP/copy.sqlite"
           sha256sum mysync-linux-x86_64 > mysync-linux-x86_64.sha256
       - name: Check backup tool installation and migration

@@ -36,24 +36,25 @@ EOF
 `MYSYNC_ORIGINS` is the address the web app is served from (without a path);
 only pages from there may talk to the server from a browser.
 
-## 2. Create the owner account
+## 2. Create your account
 
-Create the first account directly in the local database, before the server is
-started or exposed. Replace `owner` with the username you want. The password
-is hidden while you type it and is passed on standard input, not as a command
-line argument:
+Accounts are made here, on the server's machine, not over the network: a
+server that is reachable before it has its account would belong to whoever
+gets there first. Replace `USERNAME` with the name you want:
 
 ```sh
 linux --root /data/alpine /opt/mysync/mysync --version
-printf 'Password: '; stty -echo; IFS= read -r MYSYNC_PASSWORD; stty echo; printf '\n'
-printf '%s\n' "$MYSYNC_PASSWORD" | linux --root /data/alpine sh -c \
-  'MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/mysync/mysync create-account owner'
-unset MYSYNC_PASSWORD
+linux --root /data/alpine sh -c 'MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/mysync/mysync create-account USERNAME'
 ```
 
-The command refuses to add an account if the database already has one.
-Remote registration stays closed unless `MYSYNC_REGISTRATION=first` or
-`MYSYNC_REGISTRATION=open` is explicitly configured.
+It asks for the password twice, without showing it. Where it asks nothing
+it is not at a terminal and takes the first line it is given: type the
+password and Enter, or pass it in, `printf '%s\n' "$PASSWORD" | linux ...`.
+
+The same command adds a further account later, also while the server runs.
+To let people create accounts from the apps instead, set
+`MYSYNC_REGISTRATION=open` (anyone who can reach the server) or `first`
+(only while there is no account yet) in `/var/lib/mysync/env`.
 
 ## 3. Try it
 
@@ -79,8 +80,8 @@ curl -s https://mysync.matasci.xyz/v1/health        # ok
 ```
 
 Open the web app (https://myapp.matasci.xyz), enter
-`https://mysync.matasci.xyz` as the server, and sign in with the account you
-created locally.
+`https://mysync.matasci.xyz` as the server, and sign in with the account
+from step 2.
 
 ## 5. Start at boot
 
@@ -238,10 +239,7 @@ mv mysync-myos-x86_64 mysync && chmod +x mysync
 curl -fLO $R/run.sh && curl -fLO $R/update.sh
 printf 'MYSYNC_LISTEN=127.0.0.1:3100\nMYSYNC_ORIGINS=https://myapp.matasci.xyz\n' > data/env
 ./mysync --version
-printf 'Password: '; stty -echo; IFS= read -r MYSYNC_PASSWORD; stty echo; printf '\n'
-printf '%s\n' "$MYSYNC_PASSWORD" | MYSYNC_DATA=/data/mysync/data/mysync.sqlite \
-  ./mysync create-account owner
-unset MYSYNC_PASSWORD
+MYSYNC_DATA=/data/mysync/data/mysync.sqlite ./mysync create-account USERNAME
 sh run.sh &
 sleep 2; curl -s http://127.0.0.1:3100/v1/info     # {"registration_open":false,...}
 ```
@@ -283,16 +281,18 @@ database, and every device would send everything again.
    ```
    Only after `same`, put the old files out of the way, so the old server
    cannot start on them again: `mkdir $A/moved && mv $A/mysync.sqlite* $A/moved/`.
-3. Install and start as above, without writing `data/env` again, and put
-   the new line in `/data/etc/rc.local`.
-4. Check that the server is healthy, then sign in with your existing account
-   before moving the old files out of the way permanently:
+3. Install and start as above, without writing `data/env` again and
+   without `create-account`: the database you copied has your account.
+   Put the new line in `/data/etc/rc.local`.
+4. Check that it is the database with your account, not a new one: a
+   device that is signed in goes on syncing, and signing in works.
    ```sh
    curl -s http://127.0.0.1:3100/v1/health    # ok
    ```
-   If signing in says "wrong username or password", stop it, replace
-   `/data/mysync/data/mysync.sqlite*` with the copy from step 2 and start
-   it again.
+   "Wrong username or password", or a signed-in device that asks to sign
+   in again, means the server made itself an empty database. Stop it,
+   replace `/data/mysync/data/mysync.sqlite*` with the copy from step 2
+   and start it again.
 
 To go back, stop the native server the same way, move the files back and
 start the old one.

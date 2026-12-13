@@ -1,5 +1,7 @@
 use mysync_core::{client, protocol::RegisterRequest};
-use mysync_server::{alerts::Alerts, router_with_alerts, store::Store, Registration};
+use mysync_server::store::{Store, StoreError};
+use mysync_server::{alerts::Alerts, router_with_alerts, Registration};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,8 +11,8 @@ const HELP: &str = "mysync server
 
   mysync                 run the server
   mysync create-account USERNAME
-                         create the first account locally; reads its password
-                         from standard input
+                         create an account here on the server's machine: asks
+                         for its password, or reads it from standard input
   mysync backup FILE     write a consistent copy of the database to FILE
                          (works while the server is running)
   mysync install-backup-tools APP [ALPINE_ROOT]
@@ -51,14 +53,15 @@ async fn main() {
         [] => {}
         ["--version"] => return println!("mysync {version}"),
         ["create-account", username] => {
-            let mut password = String::new();
-            std::io::stdin()
-                .read_line(&mut password)
-                .unwrap_or_else(|e| exit(&format!("cannot read the password: {e}")));
-            let password = password.trim_end_matches(['\r', '\n']);
-            let request = account_request(username, password).unwrap_or_else(|e| exit(&e));
-            return match Store::open(&data, Registration::First).and_then(|store| store.register(&request)) {
-                Ok(()) => println!("account created for {}", request.username),
+            let (password, repeat) = passwords().unwrap_or_else(|e| exit(&format!("cannot read the password: {e}")));
+            let request = account_request(username, &password, &repeat).unwrap_or_else(|e| exit(&e));
+            // Whoever can run this can write the database: no registration
+            // setting applies. It works while the server is running too.
+            let created = Store::open(&data, Registration::Open).and_then(|store| store.register(&request));
+            return match created {
+                Ok(()) => println!("account created for {} in {}", request.username, data.display()),
+                Err(StoreError::UsernameTaken) => exit("account not created: this username is taken"),
+                Err(StoreError::Invalid(what)) => exit(&format!("account not created: {what}")),
                 Err(e) => exit(&format!("account not created: {e:?}")),
             };
         }
@@ -182,8 +185,39 @@ fn registration(value: Result<String, std::env::VarError>) -> Result<Registratio
     }
 }
 
-fn account_request(username: &str, password: &str) -> Result<RegisterRequest, String> {
-    if let Some(problem) = client::new_password_problem(password, password) {
+/// The password for a new account, and its repetition. At a terminal both
+/// are asked for, unseen; otherwise the first line of standard input is it.
+fn passwords() -> std::io::Result<(String, String)> {
+    let stdin = std::io::stdin();
+    let line = || {
+        let mut line = String::new();
+        stdin.lock().read_line(&mut line)?;
+        Ok::<_, std::io::Error>(line.trim_end_matches(['\r', '\n']).to_string())
+    };
+    if !stdin.is_terminal() {
+        let password = line()?;
+        return Ok((password.clone(), password));
+    }
+    let echo = |on: bool| std::process::Command::new("stty").arg(if on { "echo" } else { "-echo" }).status();
+    let hidden = echo(false).is_ok_and(|status| status.success());
+    let ask = |what: &str| {
+        eprint!("{what}{}: ", if hidden { "" } else { " (it shows as you type)" });
+        std::io::stderr().flush()?;
+        let answer = line();
+        if hidden {
+            eprintln!();
+        }
+        answer
+    };
+    let answers = ask("Password").and_then(|password| Ok((password, ask("Repeat password")?)));
+    if hidden {
+        let _ = echo(true);
+    }
+    answers
+}
+
+fn account_request(username: &str, password: &str, repeat: &str) -> Result<RegisterRequest, String> {
+    if let Some(problem) = client::new_password_problem(password, repeat) {
         return Err(problem);
     }
     let request = client::register_request("", username, password).map_err(|e| e.to_string())?;
@@ -214,7 +248,9 @@ mod tests {
     #[test]
     fn local_account_uses_the_normal_client_keys() {
         let password = "correct horse battery staple";
-        let request = account_request(" Owner ", password).unwrap();
+        assert!(account_request("owner", password, "something else").is_err());
+        assert!(account_request("owner", "short", "short").is_err());
+        let request = account_request(" Owner ", password, password).unwrap();
         let store = Store::in_memory(Registration::First).unwrap();
         store.register(&request).unwrap();
 
