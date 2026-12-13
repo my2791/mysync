@@ -18,10 +18,13 @@ const ARCHIVED_TAG: &str = "archived";
 const TITLE_CHARS: usize = 200;
 /// The field that says where an imported note came from.
 const SOURCE: &str = "source";
-/// The largest backup kept in memory, compressed or unpacked.
-const BACKUP_BYTES: usize = 32 << 20;
-/// Deflate should make a backup smaller, but not implausibly so.
-const MAX_COMPRESSION_RATIO: usize = 100;
+/// The largest file that is looked at: a zip holds every note a second
+/// time, as a file of its own, next to the backup file.
+pub const FILE_BYTES: usize = 256 << 20;
+/// The largest backup file read, as it is or unpacked from the zip. Reading
+/// it takes a few times its size in memory, and a browser gives a page 2 to
+/// 4 GiB at most; years of notes are a few megabytes.
+const TEXT_BYTES: usize = 128 << 20;
 
 fn not_a_backup() -> Error {
     Error::Import("this is not a Standard Notes backup file".into())
@@ -31,8 +34,8 @@ fn bad_zip() -> Error {
     Error::Import("this zip file cannot be read".into())
 }
 
-fn backup_too_large() -> Error {
-    Error::Import("this backup is too large to import safely (limit: 32 MiB)".into())
+fn too_large(what: &str, limit: usize) -> Error {
+    Error::Import(format!("{what} is too large to be read here (over {} MB)", limit >> 20))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -98,10 +101,10 @@ fn count(n: usize, one: &str, many: &str) -> String {
 
 /// Reads the file the user chose. `now` dates a note that has no date of its own.
 pub fn read_backup(file: &[u8], now: i64) -> Result<Backup> {
-    if file.len() > BACKUP_BYTES {
-        return Err(backup_too_large());
+    if file.len() > FILE_BYTES {
+        return Err(too_large("this file", FILE_BYTES));
     }
-    read_standard_notes(&backup_text(file)?, now)
+    read_standard_notes(&backup_text(file, TEXT_BYTES)?, now)
 }
 
 // ------------------------------------------------------------ the backup file
@@ -517,26 +520,25 @@ impl Incoming {
 
 // --------------------------------------------------------------------- the zip
 
-/// The backup file's text: the file itself, or the one inside the zip Standard Notes makes.
-fn backup_text(file: &[u8]) -> Result<String> {
+/// The backup file's text: the file itself, or the one inside the zip
+/// Standard Notes makes. Never more than `limit` bytes of it: a zip of a few
+/// kilobytes can claim to unpack to gigabytes.
+fn backup_text(file: &[u8], limit: usize) -> Result<String> {
+    let too_large = || too_large("the backup file", limit);
     // A file that starts with a byte order mark is still the backup.
     let decode = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_string();
     if !file.starts_with(b"PK") {
-        return Ok(decode(file));
+        return if file.len() > limit { Err(too_large()) } else { Ok(decode(file)) };
     }
     let entries = zip_entries(file).ok_or_else(bad_zip)?;
     let named = |fits: &dyn Fn(&str) -> bool| entries.iter().find(|entry| fits(&entry.name.to_lowercase()));
     let entry = named(&|name| name.contains("standard notes backup and import file") && name.ends_with(".txt"))
         .or_else(|| named(&|name| (name.ends_with(".txt") || name.ends_with(".json")) && !name.contains('/')))
         .ok_or_else(|| Error::Import("there is no Standard Notes backup file in this zip".into()))?;
-    if entry.size > BACKUP_BYTES
-        || entry.unpacked > BACKUP_BYTES
-        || entry.unpacked > entry.size.saturating_mul(MAX_COMPRESSION_RATIO)
-    {
-        return Err(backup_too_large());
-    }
-    if entry.method == 0 && entry.size != entry.unpacked {
-        return Err(bad_zip());
+    // What the zip says the file unpacks to settles it early where it is
+    // said (a zip64 entry says it elsewhere); what comes out is what counts.
+    if entry.unpacked != u32::MAX as usize && entry.unpacked > limit {
+        return Err(too_large());
     }
     let start = (|| {
         let lengths = usize::from(u16_at(file, entry.local.checked_add(26)?)?)
@@ -545,20 +547,20 @@ fn backup_text(file: &[u8]) -> Result<String> {
     })();
     let packed = start.and_then(|start| file.get(start..start.checked_add(entry.size)?)).ok_or_else(bad_zip)?;
     match entry.method {
+        0 if packed.len() > limit => Err(too_large()),
         0 => Ok(decode(packed)),
         8 => {
-            let bytes =
-                miniz_oxide::inflate::decompress_to_vec_with_limit(packed, entry.unpacked).map_err(|_| bad_zip())?;
-            if bytes.len() != entry.unpacked {
-                return Err(bad_zip());
-            }
-            // A valid UTF-8 backup takes ownership of the decompression buffer
-            // instead of allocating a second full-size copy.
+            use miniz_oxide::inflate::{decompress_to_vec_with_limit, TINFLStatus};
+            let bytes = decompress_to_vec_with_limit(packed, limit).map_err(|error| match error.status {
+                TINFLStatus::HasMoreOutput => too_large(),
+                _ => bad_zip(),
+            })?;
+            // Text that is valid, as a backup's is, stays where it was
+            // unpacked instead of being copied once more at full size.
             let mut text =
                 String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-            while text.starts_with('\u{feff}') {
-                text.drain(..'\u{feff}'.len_utf8());
-            }
+            let marks = text.len() - text.trim_start_matches('\u{feff}').len();
+            text.drain(..marks);
             Ok(text)
         }
         _ => Err(bad_zip()),
@@ -571,7 +573,7 @@ struct ZipEntry {
     method: u16,
     /// How many bytes it takes in the zip.
     size: usize,
-    /// How many bytes the zip says it will unpack to.
+    /// How many bytes the zip says it unpacks to.
     unpacked: usize,
     /// Where its own header starts.
     local: usize,
@@ -827,60 +829,80 @@ mod tests {
         }
     }
 
+    /// A zip of one file. `unpacked` is what it says the file unpacks to.
+    fn zip(name: &str, method: u16, packed: &[u8], unpacked: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let header = |sign: u32, before: usize, after: usize| {
+            let mut header = sign.to_le_bytes().to_vec();
+            header.extend(vec![0; before]);
+            header.extend(method.to_le_bytes());
+            header.extend([0; 8]);
+            header.extend((packed.len() as u32).to_le_bytes());
+            header.extend(unpacked.to_le_bytes());
+            header.extend((name.len() as u16).to_le_bytes());
+            header.extend(vec![0; after]);
+            header.extend(name.as_bytes());
+            header
+        };
+        out.extend(header(0x0403_4b50, 4, 2));
+        out.extend(packed);
+        let directory = header(0x0201_4b50, 6, 16);
+        let start = out.len() as u32;
+        out.extend(&directory);
+        out.extend(0x0605_4b50u32.to_le_bytes());
+        out.extend([0, 0, 0, 0, 1, 0, 1, 0]);
+        out.extend((directory.len() as u32).to_le_bytes());
+        out.extend(start.to_le_bytes());
+        out.extend([0, 0]);
+        out
+    }
+
     #[test]
     fn finds_the_backup_file_inside_the_zip() {
         let body = backup().to_string();
-        let zip = |name: &str, method: u16, packed: &[u8], unpacked: usize| {
-            let mut out = Vec::new();
-            let header = |sign: u32, before: usize, after: usize| {
-                let mut header = sign.to_le_bytes().to_vec();
-                header.extend(vec![0; before]);
-                header.extend(method.to_le_bytes());
-                header.extend([0; 8]);
-                header.extend((packed.len() as u32).to_le_bytes());
-                header.extend((unpacked as u32).to_le_bytes());
-                header.extend((name.len() as u16).to_le_bytes());
-                header.extend(vec![0; after]);
-                header.extend(name.as_bytes());
-                header
-            };
-            out.extend(header(0x0403_4b50, 4, 2));
-            out.extend(packed);
-            let directory = header(0x0201_4b50, 6, 16);
-            let start = out.len() as u32;
-            out.extend(&directory);
-            out.extend(0x0605_4b50u32.to_le_bytes());
-            out.extend([0, 0, 0, 0, 1, 0, 1, 0]);
-            out.extend((directory.len() as u32).to_le_bytes());
-            out.extend(start.to_le_bytes());
-            out.extend([0, 0]);
-            out
-        };
+        let size = body.len() as u32;
+        let text = |file: &[u8]| backup_text(file, TEXT_BYTES);
         let deflated = miniz_oxide::deflate::compress_to_vec(body.as_bytes(), 6);
-        assert_eq!(
-            backup_text(&zip("Standard Notes Backup and Import File.txt", 8, &deflated, body.len())).unwrap(),
-            body
-        );
-        assert_eq!(backup_text(&zip("backup.json", 0, body.as_bytes(), body.len())).unwrap(), body);
-        assert!(backup_text(&zip("folder/notes.txt", 0, body.as_bytes(), body.len()))
+        assert_eq!(text(&zip("Standard Notes Backup and Import File.txt", 8, &deflated, size)).unwrap(), body);
+        assert_eq!(text(&zip("backup.json", 0, body.as_bytes(), size)).unwrap(), body);
+        assert!(text(&zip("folder/notes.txt", 0, body.as_bytes(), size))
             .unwrap_err()
             .to_string()
             .contains("no Standard Notes backup file"));
-        assert_eq!(backup_text("\u{feff}{\"items\":[]}".as_bytes()).unwrap(), "{\"items\":[]}");
-        let too_compressed = deflated.len() * MAX_COMPRESSION_RATIO + 1;
-        assert!(backup_text(&zip("backup.json", 8, &deflated, too_compressed))
-            .unwrap_err()
-            .to_string()
-            .contains("too large to import safely"));
-        assert!(backup_text(&zip("backup.json", 8, &deflated, BACKUP_BYTES + 1))
-            .unwrap_err()
-            .to_string()
-            .contains("too large to import safely"));
-        assert!(backup_text(&zip("backup.json", 8, &deflated, body.len() + 1)).is_err());
+        assert_eq!(text("\u{feff}{\"items\":[]}".as_bytes()).unwrap(), "{\"items\":[]}");
+        let marked = miniz_oxide::deflate::compress_to_vec("\u{feff}{\"items\":[]}".as_bytes(), 6);
+        assert_eq!(text(&zip("backup.json", 8, &marked, 15)).unwrap(), "{\"items\":[]}");
+        // A zip64 entry keeps its size elsewhere, and a size that is wrong is
+        // no reason to refuse a file that unpacks: what comes out is what counts.
+        assert_eq!(text(&zip("backup.json", 8, &deflated, u32::MAX)).unwrap(), body);
+        assert_eq!(text(&zip("backup.json", 8, &deflated, 10)).unwrap(), body);
         // Cut short anywhere, a zip is refused and nothing worse.
-        let whole = zip("backup.json", 8, &deflated, body.len());
+        let whole = zip("backup.json", 8, &deflated, size);
         for length in 0..whole.len() {
-            let _ = backup_text(&whole[..length]);
+            let _ = text(&whole[..length]);
         }
+    }
+
+    #[test]
+    fn a_backup_that_is_too_large_is_refused_before_it_takes_the_memory() {
+        let refused = |result: Result<String>| result.unwrap_err().to_string().contains("too large to be read here");
+        // A megabyte of nothing packs into a kilobyte.
+        let body = vec![b' '; 1 << 20];
+        let deflated = miniz_oxide::deflate::compress_to_vec(&body, 6);
+        assert!(deflated.len() < 2000);
+        let zip = |method: u16, packed: &[u8], unpacked: u32| zip("backup.json", method, packed, unpacked);
+        let limit = body.len() - 1;
+        assert_eq!(backup_text(&zip(8, &deflated, body.len() as u32), body.len()).unwrap().len(), body.len());
+        // Said by the zip, or not said, or said wrong: it stops at the limit.
+        assert!(refused(backup_text(&zip(8, &deflated, body.len() as u32), limit)));
+        assert!(refused(backup_text(&zip(8, &deflated, u32::MAX), limit)));
+        assert!(refused(backup_text(&zip(8, &deflated, 10), limit)));
+        // Stored as it is, and not in a zip at all.
+        assert!(refused(backup_text(&zip(0, &body, body.len() as u32), limit)));
+        assert!(refused(backup_text(&body, limit)));
+        assert_eq!(backup_text(&body, body.len()).unwrap().len(), body.len());
+
+        let error = read_backup(&vec![0; FILE_BYTES + 1], NOW).unwrap_err().to_string();
+        assert_eq!(error, "this file is too large to be read here (over 256 MB)");
     }
 }
