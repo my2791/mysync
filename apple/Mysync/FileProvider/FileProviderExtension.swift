@@ -19,7 +19,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     func item(for identifier: ItemID, request: NSFileProviderRequest,
               completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
         store.run { _, tree in
-            identifier == .rootContainer ? ProviderItem() : ProviderItem(try tree.record(identifier))
+            identifier == .rootContainer ? ProviderItem() : tree.item(try tree.record(identifier))
         } completion: { result in
             do { completionHandler(try result.get(), nil) }
             catch { completionHandler(nil, error) }
@@ -31,7 +31,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                        completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
         store.run { [store] transaction, tree in
             let record = try tree.record(identifier)
-            let item = ProviderItem(record)
+            let item = tree.item(record)
             if let requestedVersion, requestedVersion.contentVersion != item.itemVersion.contentVersion {
                 throw NSFileProviderError(.cannotSynchronize)
             }

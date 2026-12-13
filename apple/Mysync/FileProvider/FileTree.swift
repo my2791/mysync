@@ -5,6 +5,9 @@ import Foundation
 struct FileTree {
     let records: [String: LibraryItem]
     let children: [String: [LibraryItem]]
+    /// Names shown for records that share a folder and name with an earlier
+    /// record. The apps and sync conflicts allow such duplicates.
+    let renamed: [String: String]
 
     init(_ json: String) throws {
         let items = try JSONDecoder().decode([LibraryItem].self, from: Data(json.utf8))
@@ -15,6 +18,19 @@ struct FileTree {
                   item.fields.folder == (item.fields.data == nil) else { throw CocoaError(.fileReadCorruptFile) }
         }
         records = index
+        var taken = Set<String>()
+        var shown = [String: String]()
+        for item in items.sorted(by: { $0.id < $1.id }) {
+            let name = item.fields.name
+            if taken.insert(item.fields.parent + "/" + name.lowercased()).inserted { continue }
+            let mark = " (\(item.id.prefix(8)))"
+            if let dot = name.lastIndex(of: "."), dot != name.startIndex {
+                shown[item.id] = String(name[..<dot]) + mark + String(name[dot...])
+            } else {
+                shown[item.id] = name + mark
+            }
+        }
+        renamed = shown
         children = Dictionary(grouping: items, by: { $0.fields.parent })
     }
 

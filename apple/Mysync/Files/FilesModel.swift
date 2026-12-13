@@ -53,6 +53,8 @@ final class FilesModel: SyncedModel {
         do {
             let data = try await transfer.upload(url, name: url.lastPathComponent)
             save("", ["folder": false, "parent": parent, "name": url.lastPathComponent, "data": data])
+        } catch CocoaError.fileReadTooLarge {
+            failure = "Maximum file size is 128 MiB."
         } catch { failure = words(error) }
     }
 

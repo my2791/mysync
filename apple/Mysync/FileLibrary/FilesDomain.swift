@@ -27,7 +27,9 @@ enum FilesDomain {
             item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
             status = SecItemAdd(item as CFDictionary, nil)
         }
-        guard status == errSecSuccess else { throw NSFileProviderError(.notAuthenticated) }
+        // The gate cannot be written while the device is locked (a background
+        // launch). The next time the app comes to front it is written again.
+        guard status == errSecSuccess || status == errSecInteractionNotAllowed else { throw NSFileProviderError(.notAuthenticated) }
     }
 
     static func disable() {

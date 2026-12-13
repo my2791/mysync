@@ -17,12 +17,12 @@ final class ProviderItem: NSObject, NSFileProviderItem {
         contentType == .folder ? [.allowsContentEnumerating, .allowsAddingSubItems] : [.allowsReading]
     }
 
-    init(_ record: LibraryItem? = nil) {
+    init(_ record: LibraryItem? = nil, name: String? = nil) {
         let fields = record?.fields
         let parent = fields?.parent ?? ""
         itemIdentifier = record.map { ItemID($0.id) } ?? .rootContainer
         parentItemIdentifier = parent.isEmpty ? .rootContainer : ItemID(parent)
-        filename = fields?.name ?? "myfiles"
+        filename = name ?? fields?.name ?? "myfiles"
         if let data = fields?.data {
             let type = UTType(mimeType: data.mime) ?? .data
             contentType = type.conforms(to: .directory) ? .data : type
@@ -40,6 +40,10 @@ final class ProviderItem: NSObject, NSFileProviderItem {
 }
 
 extension FileTree {
+    func item(_ record: LibraryItem) -> ProviderItem {
+        ProviderItem(record, name: renamed[record.id])
+    }
+
     func record(_ id: ItemID) throws -> LibraryItem {
         guard let record = records[id.rawValue] else {
             throw NSError.fileProviderErrorForNonExistentItem(withIdentifier: id)

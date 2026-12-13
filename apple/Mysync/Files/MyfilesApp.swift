@@ -63,10 +63,13 @@ final class FilesApp: ObservableObject {
     private func updateLocation() {
         let previous = registration
         let info = files?.info
-        if info == nil { FilesDomain.disable() }
+        // Signed out is what the Keychain says, not a store that failed to open.
+        let signedOut = Keychain.load().map { $0.token.isEmpty } ?? true
+        if signedOut { FilesDomain.disable() }
         registration = Task {
             await previous?.value
             do {
+                if info == nil, !signedOut { return }
                 let target = info.map(FilesDomain.domain)
                 let domains = try await NSFileProviderManager.domains()
                 for old in domains where old.identifier != target?.identifier {

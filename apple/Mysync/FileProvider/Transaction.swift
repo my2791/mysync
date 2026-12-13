@@ -45,7 +45,6 @@ struct Transaction {
         guard let item = confirmed.records[id], !item.dirty,
               item.fields.name == name, item.fields.parent == parent,
               item.fields.folder == folder else { throw TransferFailure.unconfirmed }
-        try confirmed.checkName(name, parent: parent, excluding: id)
         return item
     }
 }

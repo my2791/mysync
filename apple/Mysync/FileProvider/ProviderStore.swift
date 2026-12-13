@@ -9,6 +9,8 @@ final class ProviderStore {
     private var tail: Task<Void, Never>?
     private var invalidated = false
     private var cached: (token: String, replica: Replica)?
+    /// Each container's last enumerated snapshot. Only touched inside `run`.
+    var snapshots = [NSFileProviderItemIdentifier: FileEnumerator.Snapshot]()
 
     init(_ domain: NSFileProviderDomain) {
         self.domain = domain

@@ -4,9 +4,13 @@ import FileProvider
 final class FileEnumerator: NSObject, NSFileProviderEnumerator {
     private let store: ProviderStore
     private let container: ItemID
-    // All access to snapshots is serialized by the store. Keep only IDs and
-    // version hashes, never file keys, between callbacks.
-    private var previous: Snapshot?
+    // All access to snapshots is serialized by the store, which keeps them
+    // across enumerator instances. Keep only IDs and version hashes, never
+    // file keys, between callbacks.
+    private var previous: Snapshot? {
+        get { store.snapshots[container] }
+        set { store.snapshots[container] = newValue }
+    }
 
     init(_ store: ProviderStore, _ container: ItemID) {
         self.store = store
@@ -18,20 +22,14 @@ final class FileEnumerator: NSObject, NSFileProviderEnumerator {
     private func items(_ tree: FileTree) throws -> [ProviderItem] {
         let records: [LibraryItem]
         if container == .workingSet {
-            records = Array(tree.records.values)
+            // A record under a binned or missing folder has no place to show.
+            records = tree.records.values.filter { (try? tree.folder($0.fields.parent)) != nil }
         } else {
             let parent = container == .rootContainer ? "" : container.rawValue
             if !parent.isEmpty { _ = try tree.record(container) }
             records = try tree.folder(parent)
         }
-        var paths = Set<String>()
-        return try records.sorted { $0.id < $1.id }.map { record in
-            let path = record.fields.parent + "/" + record.fields.name.lowercased()
-            guard paths.insert(path).inserted else {
-                throw NSError.fileProviderErrorForCollision(with: ProviderItem(record))
-            }
-            return ProviderItem(record)
-        }
+        return records.sorted { $0.id < $1.id }.map(tree.item)
     }
 
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
@@ -91,7 +89,7 @@ final class FileEnumerator: NSObject, NSFileProviderEnumerator {
         }
     }
 
-    private struct Snapshot {
+    struct Snapshot {
         let anchor: NSFileProviderSyncAnchor
         var versions = [ItemID: Data]()
 
