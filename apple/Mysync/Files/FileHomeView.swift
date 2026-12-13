@@ -1,3 +1,4 @@
+import MysyncCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -18,6 +19,7 @@ struct FileHomeView: View {
     @State private var bin = false
     @State private var query = ""
     @State private var importing = false
+    @State private var pickingFolder = false
     @State private var exporting = false
     @State private var document: ExportFile?
     @State private var filename = ""
@@ -38,7 +40,10 @@ struct FileHomeView: View {
         NavigationStack {
             List {
                 if let status = files.status { Text(status).font(.caption) }
-                if files.busy { ProgressView() }
+                if let progress = files.folderProgress {
+                    importReport(progress)
+                }
+                if files.busy && files.folderProgress?.current.isEmpty != false { ProgressView() }
                 if bin || !parent.isEmpty {
                     Button("All files") { parent = ""; bin = false; query = "" }
                 }
@@ -51,7 +56,8 @@ struct FileHomeView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
                         if !bin {
-                            Button("Upload") { importing = true }
+                            Button("Upload") { pickingFolder = false; importing = true }
+                            Button("Import folder") { pickingFolder = true; importing = true }
                             Button("New folder") { editing = nil; name = ""; naming = true }
                             Button("Recycle bin") { bin = true; query = "" }
                         }
@@ -61,9 +67,13 @@ struct FileHomeView: View {
                     .disabled(files.busy)
                 }
             }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
+            .fileImporter(isPresented: $importing, allowedContentTypes: pickingFolder ? [.folder] : [.data]) { result in
                 switch result {
-                case .success(let url): Task { await files.upload(url, parent: parent) }
+                case .success(let url):
+                    Task {
+                        if pickingFolder { await files.importFolder(url, parent: parent) }
+                        else { await files.upload(url, parent: parent) }
+                    }
                 case .failure(let error): files.failure = words(error)
                 }
             }
@@ -86,6 +96,31 @@ struct FileHomeView: View {
             .alert("myfiles", isPresented: Binding(get: { files.failure != nil }, set: { if !$0 { files.failure = nil } })) {
                 Button("OK") { files.failure = nil }
             } message: { Text(files.failure ?? "") }
+        }
+    }
+
+    private func importReport(_ progress: FolderImport.Progress) -> some View {
+        Section("Folder import") {
+            Text("\(progress.files) files copied, \(progress.folders) folders created")
+            if !progress.current.isEmpty {
+                ProgressView { Text(progress.current) }
+            }
+            if !progress.failed.isEmpty {
+                DisclosureGroup("Failed (\(progress.failed.count))") {
+                    ForEach(progress.failed.indices, id: \.self) { Text(progress.failed[$0]) }
+                }
+            }
+            if !progress.skipped.isEmpty {
+                DisclosureGroup("Skipped (\(progress.skipped.count))") {
+                    ForEach(progress.skipped.indices, id: \.self) { Text(progress.skipped[$0]) }
+                }
+            }
+            if !files.busy {
+                if !progress.failed.isEmpty || !progress.skipped.isEmpty {
+                    Button("Retry import") { Task { await files.retryImport() } }
+                }
+                Button("Dismiss") { files.dismissImport() }
+            }
         }
     }
 

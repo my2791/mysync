@@ -28,6 +28,8 @@ final class FilesModel: SyncedModel {
     @Published var items: [LibraryItem] = []
     @Published var busy = false
     @Published var failure: String?
+    @Published var folderProgress: FolderImport.Progress?
+    private var retrySource: (URL, String)?
 
     override func refresh() {
         super.refresh()
@@ -38,12 +40,15 @@ final class FilesModel: SyncedModel {
     }
 
     func save(_ id: String, _ patch: [String: Any]) {
-        do {
-            let bytes = try JSONSerialization.data(withJSONObject: patch)
-            _ = try replica.saveFile(id: id, patch: String(decoding: bytes, as: UTF8.self),
-                                     now: Int64(Date().timeIntervalSince1970 * 1000))
-            stored()
-        } catch { failure = words(error) }
+        do { _ = try write(id, patch) }
+        catch { failure = words(error) }
+    }
+
+    private func write(_ id: String, _ patch: [String: Any]) throws -> String {
+        let bytes = try JSONSerialization.data(withJSONObject: patch)
+        let saved = try replica.saveFile(id: id, patch: String(decoding: bytes, as: UTF8.self), now: now())
+        stored()
+        return saved
     }
 
     private func transfer(_ hash: String, body: Data? = nil) async throws -> Data {
@@ -68,23 +73,57 @@ final class FilesModel: SyncedModel {
             busy = false
             if scoped { url.stopAccessingSecurityScopedResource() }
         }
-        do {
-            let file = try FileHandle(forReadingFrom: url)
-            defer { try? file.close() }
-            let length = try file.seekToEnd()
-            guard length <= 128 * 1024 * 1024 else { failure = "Maximum file size is 128 MiB."; return }
-            try file.seek(toOffset: 0)
-            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-            let upload = try FileUpload(size: UInt32(length), mime: mime)
-            while let bytes = try file.read(upToCount: 4 * 1024 * 1024), !bytes.isEmpty {
-                let sealed = try upload.push(bytes: bytes)
-                let manifest = try JSONDecoder().decode(LibraryItem.Manifest.self, from: Data(upload.manifest().utf8))
-                guard let hash = manifest.chunks.last else { throw URLError(.cannotDecodeContentData) }
-                _ = try await transfer(hash, body: sealed)
+        do { try await uploadFile(url, parent: parent) }
+        catch { failure = words(error) }
+    }
+
+    private func uploadFile(_ url: URL, parent: String, importing: Bool = false) async throws {
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        let manifest = try await uploadEncryptedFile(url, mime: mime) { hash, sealed in
+            _ = try await self.transfer(hash, body: sealed)
+        }
+        try Task.checkCancellation()
+        // A sync may have added a sibling while the chunks were in flight.
+        if importing {
+            guard case .missing = destination(parent, url.lastPathComponent) else {
+                throw CocoaError(.fileWriteFileExists)
             }
-            let data = try JSONSerialization.jsonObject(with: Data(upload.manifest().utf8))
-            save("", ["folder": false, "parent": parent, "name": url.lastPathComponent, "data": data])
-        } catch { failure = words(error) }
+        }
+        let data = try JSONSerialization.jsonObject(with: Data(manifest.utf8))
+        _ = try write("", ["folder": false, "parent": parent, "name": url.lastPathComponent, "data": data])
+    }
+
+    private func destination(_ parent: String, _ name: String) -> FolderImport.Destination {
+        let matches = items.filter {
+            $0.fields.parent == parent && $0.fields.trashed == nil && $0.fields.name == name
+        }
+        guard let first = matches.first else { return .missing }
+        return matches.count == 1 && first.fields.folder ? .folder(first.id) : .conflict
+    }
+
+    func importFolder(_ root: URL, parent: String) async {
+        guard !busy else { return }
+        busy = true
+        retrySource = (root, parent)
+        let scoped = root.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { root.stopAccessingSecurityScopedResource() }
+            busy = false
+        }
+        await FolderImport.run(root: root, parent: parent, lookup: destination, createFolder: { parent, name in
+            try self.write("", ["folder": true, "parent": parent, "name": name])
+        }, upload: { url, parent in
+            try await self.uploadFile(url, parent: parent, importing: true)
+        }, describe: words, update: { self.folderProgress = $0 })
+    }
+
+    func retryImport() async {
+        if let (root, parent) = retrySource { await importFolder(root, parent: parent) }
+    }
+
+    func dismissImport() {
+        retrySource = nil
+        folderProgress = nil
     }
 
     func download(_ item: LibraryItem) async throws -> Data {

@@ -39,7 +39,7 @@ jobs:
       - name: Swift tests, against a real server
         run: |
           cargo build -p mysync-server
-          MYSYNC_LISTEN=127.0.0.1:3199 MYSYNC_DATA="$RUNNER_TEMP/mysync.sqlite" MYSYNC_REGISTRATION=open target/debug/mysync &
+          MYSYNC_LISTEN=127.0.0.1:3199 MYSYNC_DATA="$RUNNER_TEMP/mysync.sqlite" MYSYNC_OBJECTS="$RUNNER_TEMP/mysync-objects" MYSYNC_REGISTRATION=open target/debug/mysync &
           for _ in $(seq 30); do curl -sf http://127.0.0.1:3199/v1/health > /dev/null && break; sleep 1; done
           cd apple/MysyncCore
           MYSYNC_TEST_SERVER=http://127.0.0.1:3199 swift test
