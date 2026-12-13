@@ -13,6 +13,9 @@ import { leaveSignedOut, openStored, show, showTakenOver, startApp, statusButton
 import { updateNotice } from '../update.js'
 import { claimTab, releaseTab } from '../tab.js'
 
+// Keep this pre-buffering check aligned with BACKUP_BYTES in the core importer.
+const backupLimit = 32 * 1024 * 1024
+
 function showSignIn(last, notice = '') {
   show(signInForm({
     here: 'notes',
@@ -266,6 +269,7 @@ async function openNotes(session) {
     dialog.showModal()
     let backup, summary
     try {
+      if (file.size > backupLimit) throw Error('This backup is too large to import safely (limit: 32 MiB).')
       const bytes = new Uint8Array(await file.arrayBuffer())
       // What the file holds and what would come of it is the core's to say.
       backup = core(() => read_backup(bytes, Date.now()))
