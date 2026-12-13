@@ -1,3 +1,4 @@
+use mysync_core::{client, protocol::RegisterRequest};
 use mysync_server::{alerts::Alerts, router_with_alerts, store::Store, Registration};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,6 +8,9 @@ mod backup_tools;
 const HELP: &str = "mysync server
 
   mysync                 run the server
+  mysync create-account USERNAME
+                         create the first account locally; reads its password
+                         from standard input
   mysync backup FILE     write a consistent copy of the database to FILE
                          (works while the server is running)
   mysync install-backup-tools APP [ALPINE_ROOT]
@@ -23,9 +27,9 @@ Settings (environment variables):
   MYSYNC_OBJECTS       private file directory, or instead configure
   MYSYNC_OBJECTS_REMOTE  rclone remote such as hetzner:bucket/objects
   MYSYNC_REGISTRATION  who may create an account:
-                         first   only while there is no account yet (default)
+                         first   only while there is no account yet
                          open    anyone who can reach the server
-                         closed  nobody
+                         closed  nobody (default)
   MYSYNC_ORIGINS       web origins allowed to use the API from a browser,
                        comma-separated, such as https://notes.example.org
                        (default: any)
@@ -46,6 +50,18 @@ async fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => {}
         ["--version"] => return println!("mysync {version}"),
+        ["create-account", username] => {
+            let mut password = String::new();
+            std::io::stdin()
+                .read_line(&mut password)
+                .unwrap_or_else(|e| exit(&format!("cannot read the password: {e}")));
+            let password = password.trim_end_matches(['\r', '\n']);
+            let request = account_request(username, password).unwrap_or_else(|e| exit(&e));
+            return match Store::open(&data, Registration::First).and_then(|store| store.register(&request)) {
+                Ok(()) => println!("account created for {}", request.username),
+                Err(e) => exit(&format!("account not created: {e:?}")),
+            };
+        }
         ["install-backup-tools", app, roots @ ..] if roots.len() <= 1 => {
             if let Err(e) = backup_tools::install(app.as_ref(), roots.first().map(|root| root.as_ref())) {
                 exit(&format!("backup tool installation failed: {e}"));
@@ -105,12 +121,7 @@ async fn main() {
         _ => return println!("{HELP}"),
     }
     let listen = std::env::var("MYSYNC_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
-    let registration = match std::env::var("MYSYNC_REGISTRATION").as_deref() {
-        Ok("open") => Registration::Open,
-        Ok("closed") => Registration::Closed,
-        Ok("first") | Err(_) => Registration::First,
-        Ok(other) => exit(&format!("MYSYNC_REGISTRATION must be first, open or closed, not {other:?}")),
-    };
+    let registration = registration(std::env::var("MYSYNC_REGISTRATION")).unwrap_or_else(|e| exit(&e));
 
     let origins: Vec<String> = std::env::var("MYSYNC_ORIGINS")
         .unwrap_or_default()
@@ -158,4 +169,64 @@ async fn main() {
 fn exit(message: &str) -> ! {
     eprintln!("{message}");
     std::process::exit(1)
+}
+
+fn registration(value: Result<String, std::env::VarError>) -> Result<Registration, String> {
+    match value.as_deref() {
+        Ok("open") => Ok(Registration::Open),
+        Ok("closed") => Ok(Registration::Closed),
+        Ok("first") => Ok(Registration::First),
+        Err(std::env::VarError::NotPresent) => Ok(Registration::Closed),
+        Err(std::env::VarError::NotUnicode(_)) => Err("MYSYNC_REGISTRATION must be valid UTF-8".into()),
+        Ok(other) => Err(format!("MYSYNC_REGISTRATION must be first, open or closed, not {other:?}")),
+    }
+}
+
+fn account_request(username: &str, password: &str) -> Result<RegisterRequest, String> {
+    if let Some(problem) = client::new_password_problem(password, password) {
+        return Err(problem);
+    }
+    let request = client::register_request("", username, password).map_err(|e| e.to_string())?;
+    let body = request.body.ok_or_else(|| "account request has no body".to_string())?;
+    serde_json::from_str(&body).map_err(|e| format!("cannot prepare the account: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mysync_core::crypto;
+    use mysync_core::protocol::LoginRequest;
+
+    #[test]
+    fn registration_is_closed_when_not_configured() {
+        assert_eq!(registration(Err(std::env::VarError::NotPresent)).unwrap(), Registration::Closed);
+    }
+
+    #[test]
+    fn explicit_registration_modes_still_work() {
+        for (value, expected) in
+            [("open", Registration::Open), ("closed", Registration::Closed), ("first", Registration::First)]
+        {
+            assert_eq!(registration(Ok(value.into())).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn local_account_uses_the_normal_client_keys() {
+        let password = "correct horse battery staple";
+        let request = account_request(" Owner ", password).unwrap();
+        let store = Store::in_memory(Registration::First).unwrap();
+        store.register(&request).unwrap();
+
+        let kdf = store.kdf_params("owner").unwrap();
+        let keys = crypto::derive_password_keys(password, &kdf).unwrap();
+        let login = LoginRequest {
+            username: "owner".into(),
+            auth_key: crypto::encode(&keys.auth_key),
+            totp: None,
+            device: String::new(),
+        };
+        assert!(store.login(&login).is_ok());
+        assert_eq!(store.register(&request), Err(mysync_server::store::StoreError::RegistrationClosed));
+    }
 }

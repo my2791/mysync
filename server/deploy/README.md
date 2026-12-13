@@ -36,15 +36,33 @@ EOF
 `MYSYNC_ORIGINS` is the address the web app is served from (without a path);
 only pages from there may talk to the server from a browser.
 
-## 2. Try it
+## 2. Create the owner account
+
+Create the first account directly in the local database, before the server is
+started or exposed. Replace `owner` with the username you want. The password
+is hidden while you type it and is passed on standard input, not as a command
+line argument:
 
 ```sh
 linux --root /data/alpine /opt/mysync/mysync --version
-linux --root /data/alpine sh /opt/mysync/run.sh &
-sleep 2; curl -s http://127.0.0.1:3100/v1/info     # {"registration_open":true,...}
+printf 'Password: '; stty -echo; IFS= read -r MYSYNC_PASSWORD; stty echo; printf '\n'
+printf '%s\n' "$MYSYNC_PASSWORD" | linux --root /data/alpine sh -c \
+  'MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/mysync/mysync create-account owner'
+unset MYSYNC_PASSWORD
 ```
 
-## 3. HTTPS
+The command refuses to add an account if the database already has one.
+Remote registration stays closed unless `MYSYNC_REGISTRATION=first` or
+`MYSYNC_REGISTRATION=open` is explicitly configured.
+
+## 3. Try it
+
+```sh
+linux --root /data/alpine sh /opt/mysync/run.sh &
+sleep 2; curl -s http://127.0.0.1:3100/v1/info     # {"registration_open":false,...}
+```
+
+## 4. HTTPS
 
 DNS: an A record `mysync` pointing at the machine. Then add a block to
 `/data/alpine/etc/caddy/Caddyfile` and reload Caddy:
@@ -60,18 +78,17 @@ linux --root /data/alpine caddy reload --config /etc/caddy/Caddyfile
 curl -s https://mysync.matasci.xyz/v1/health        # ok
 ```
 
-## 4. Start at boot
+Open the web app (https://myapp.matasci.xyz), enter
+`https://mysync.matasci.xyz` as the server, and sign in with the account you
+created locally.
+
+## 5. Start at boot
 
 Append to `/data/etc/rc.local`, next to the other services:
 
 ```sh
 linux --root /data/alpine sh /opt/mysync/run.sh > /dev/null 2>&1 &
 ```
-
-## 5. Create your account
-
-Open the web app (https://myapp.matasci.xyz), enter `https://mysync.matasci.xyz` as the server, and
-choose "Create an account". The first account closes registration.
 
 ## Updating
 
@@ -221,8 +238,12 @@ mv mysync-myos-x86_64 mysync && chmod +x mysync
 curl -fLO $R/run.sh && curl -fLO $R/update.sh
 printf 'MYSYNC_LISTEN=127.0.0.1:3100\nMYSYNC_ORIGINS=https://myapp.matasci.xyz\n' > data/env
 ./mysync --version
+printf 'Password: '; stty -echo; IFS= read -r MYSYNC_PASSWORD; stty echo; printf '\n'
+printf '%s\n' "$MYSYNC_PASSWORD" | MYSYNC_DATA=/data/mysync/data/mysync.sqlite \
+  ./mysync create-account owner
+unset MYSYNC_PASSWORD
 sh run.sh &
-sleep 2; curl -s http://127.0.0.1:3100/v1/info
+sleep 2; curl -s http://127.0.0.1:3100/v1/info     # {"registration_open":false,...}
 ```
 
 To start it at boot, in `/data/etc/rc.local`:
@@ -264,12 +285,12 @@ database, and every device would send everything again.
    cannot start on them again: `mkdir $A/moved && mv $A/mysync.sqlite* $A/moved/`.
 3. Install and start as above, without writing `data/env` again, and put
    the new line in `/data/etc/rc.local`.
-4. Check that it is the database with your account, not a new one:
+4. Check that the server is healthy, then sign in with your existing account
+   before moving the old files out of the way permanently:
    ```sh
-   curl -s http://127.0.0.1:3100/v1/info    # "registration_open":false
+   curl -s http://127.0.0.1:3100/v1/health    # ok
    ```
-   `true` means the server made itself an empty database, and signing in
-   says "wrong username or password". Stop it, replace
+   If signing in says "wrong username or password", stop it, replace
    `/data/mysync/data/mysync.sqlite*` with the copy from step 2 and start
    it again.
 

@@ -72,11 +72,15 @@ in `apple/`.
 
 ```sh
 cargo build --release -p mysync-server
+printf '%s\n' "$MYSYNC_PASSWORD" | MYSYNC_DATA=./mysync.sqlite \
+  target/release/mysync create-account owner
 MYSYNC_DATA=./mysync.sqlite target/release/mysync
 ```
 
-Settings are environment variables; `mysync --help` lists them. By default
-only the first account can be created; after that, registration is closed.
+Set `MYSYNC_PASSWORD` without putting its value in shell history, and replace
+`owner` with the username you want. Settings are environment variables;
+`mysync --help` lists them. Registration is closed by default; the initial
+account is created locally before the server starts.
 Put the server behind a reverse proxy that provides HTTPS. Set
 `MYSYNC_ORIGINS` to the address the web apps are served from, so that no other site's pages
 can talk to the API from a browser.

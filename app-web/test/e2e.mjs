@@ -39,7 +39,7 @@ const web = createServer((request, response) => {
 
 // The server, told to accept browsers from that origin only.
 const server = spawn(binary, [], {
-  env: { ...process.env, MYSYNC_LISTEN: `127.0.0.1:${port}`, MYSYNC_DATA: join(dir, 'db.sqlite'), MYSYNC_ORIGINS: origin },
+  env: { ...process.env, MYSYNC_LISTEN: `127.0.0.1:${port}`, MYSYNC_DATA: join(dir, 'db.sqlite'), MYSYNC_ORIGINS: origin, MYSYNC_REGISTRATION: 'first' },
   stdio: ['ignore', 'inherit', 'inherit'],
 })
 for (let i = 0; ; i++) {

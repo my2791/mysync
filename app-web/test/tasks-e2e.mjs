@@ -41,7 +41,7 @@ const serve = (folder, origin) =>
 const webs = [serve('dist', site)]
 
 const server = spawn(binary, [], {
-  env: { ...process.env, MYSYNC_LISTEN: `127.0.0.1:${port}`, MYSYNC_DATA: join(dir, 'db.sqlite'), MYSYNC_ORIGINS: site },
+  env: { ...process.env, MYSYNC_LISTEN: `127.0.0.1:${port}`, MYSYNC_DATA: join(dir, 'db.sqlite'), MYSYNC_ORIGINS: site, MYSYNC_REGISTRATION: 'first' },
   stdio: ['ignore', 'inherit', 'inherit'],
 })
 for (let i = 0; ; i++) {

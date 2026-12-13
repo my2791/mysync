@@ -83,12 +83,22 @@ async fn sync_needs_a_session() {
 }
 
 #[tokio::test]
-async fn only_the_first_account_can_be_created_by_default() {
+async fn only_the_first_account_can_be_created_in_first_mode() {
     let app = app(Registration::First);
     assert_eq!(call(&app, "POST", "/v1/register", None, registration("first", &[1; 32])).await.0, StatusCode::OK);
     let (status, _) = call(&app, "POST", "/v1/register", None, registration("second", &[1; 32])).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(call(&app, "GET", "/v1/info", None, Value::Null).await.1["registration_open"], false);
+}
+
+#[tokio::test]
+async fn closed_registration_refuses_an_empty_server() {
+    let app = app(Registration::Closed);
+    assert_eq!(call(&app, "GET", "/v1/info", None, Value::Null).await.1["registration_open"], false);
+    assert_eq!(
+        call(&app, "POST", "/v1/register", None, registration("first", &[1; 32])).await.0,
+        StatusCode::FORBIDDEN
+    );
 }
 
 #[tokio::test]

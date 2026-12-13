@@ -48,7 +48,7 @@ type Result<T> = std::result::Result<T, StoreError>;
 pub enum Registration {
     /// Anyone who can reach the server.
     Open,
-    /// Only while no account exists yet: the first person in owns the server.
+    /// Only while no account exists yet; the server must enable this explicitly.
     First,
     Closed,
 }
