@@ -4,10 +4,10 @@ name: Apple
 
 on:
   pull_request:
-    paths: ['core/**', 'native/**', 'apple/**', 'scripts/build-apple.sh', 'Cargo.*', '.github/workflows/apple.yml']
+    paths: ['core/**', 'native/**', 'apple/**', 'scripts/build-apple.sh', 'scripts/test-file-provider.sh', 'Cargo.*', '.github/workflows/apple.yml']
   push:
     branches: [main]
-    paths: ['core/**', 'native/**', 'apple/**', 'scripts/build-apple.sh', 'Cargo.*', '.github/workflows/apple.yml']
+    paths: ['core/**', 'native/**', 'apple/**', 'scripts/build-apple.sh', 'scripts/test-file-provider.sh', 'Cargo.*', '.github/workflows/apple.yml']
   workflow_dispatch:
 
 permissions:
@@ -39,12 +39,15 @@ jobs:
       - name: Swift tests, against a real server
         run: |
           cargo build -p mysync-server
+          export MYSYNC_OBJECTS="$RUNNER_TEMP/objects"
+          mkdir -p "$MYSYNC_OBJECTS"
           MYSYNC_LISTEN=127.0.0.1:3199 MYSYNC_DATA="$RUNNER_TEMP/mysync.sqlite" MYSYNC_REGISTRATION=open target/debug/mysync &
           for _ in $(seq 30); do curl -sf http://127.0.0.1:3199/v1/health > /dev/null && break; sleep 1; done
-          cd apple/MysyncCore
-          MYSYNC_TEST_SERVER=http://127.0.0.1:3199 swift test
+          export MYSYNC_TEST_SERVER=http://127.0.0.1:3199
+          (cd apple/MysyncCore && swift test)
+          sh scripts/test-file-provider.sh
 
-      - name: Build the six iOS apps for the simulator, unsigned (Mycontacts and Myvault with their extensions)
+      - name: Build the six iOS apps for the simulator, unsigned (Mycontacts, Myvault and Myfiles with their extensions)
         run: |
           for app in Mysync Myvault Mytasks Mycontacts Myrepos Myfiles; do
             xcodebuild build -project apple/Mysync/Mysync.xcodeproj -scheme "$app" \

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 // The one thing the core leaves to each platform: carrying a request to the
 // server and bringing the answer back. What to ask and what an answer means
