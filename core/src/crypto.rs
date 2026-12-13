@@ -24,6 +24,8 @@ use zeroize::Zeroize;
 
 pub const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
+const KDF_SALT_LEN: usize = 16;
+const KDF_SALT_TEXT_LEN: usize = 22;
 /// First byte of every sealed message; lets the format change later.
 const SEAL_VERSION: u8 = 1;
 
@@ -43,13 +45,14 @@ pub struct KdfParams {
 impl KdfParams {
     pub const ALGORITHM: &'static str = "argon2id";
 
-    /// What every account is made with. A client refuses anything weaker.
+    /// The work profile every account is made with and every client accepts.
     pub const MEMORY_KIB: u32 = 64 * 1024;
     pub const ITERATIONS: u32 = 3;
+    pub const PARALLELISM: u32 = 1;
 
     /// Parameters for a new account: 64 MiB, 3 passes, a random salt.
     pub fn generate() -> Result<Self> {
-        Ok(Self::with_salt(&random_bytes::<16>()?))
+        Ok(Self::with_salt(&random_bytes::<KDF_SALT_LEN>()?))
     }
 
     pub fn with_salt(salt: &[u8]) -> Self {
@@ -57,7 +60,7 @@ impl KdfParams {
             algorithm: Self::ALGORITHM.into(),
             memory_kib: Self::MEMORY_KIB,
             iterations: Self::ITERATIONS,
-            parallelism: 1,
+            parallelism: Self::PARALLELISM,
             salt: encode(salt),
         }
     }
@@ -81,15 +84,20 @@ pub fn derive_password_keys(password: &str, kdf: &KdfParams) -> Result<PasswordK
     if kdf.algorithm != KdfParams::ALGORITHM {
         return Err(Error::Invalid(format!("unknown key derivation {}", kdf.algorithm)));
     }
-    // The server says how a password is stretched, and a server in the wrong
-    // hands would ask for less, to make guessing the password cheaper. So
-    // nothing below what accounts are made with is accepted. (The upper
-    // bounds only keep a device from being asked for the impossible.)
-    let too_weak = kdf.memory_kib < KdfParams::MEMORY_KIB || kdf.iterations < KdfParams::ITERATIONS;
-    if too_weak || kdf.memory_kib > 1024 * 1024 || kdf.iterations > 16 || kdf.parallelism > 16 {
+    // These values arrive before the server proves its identity. Only run the
+    // profile this client creates, so neither weaker nor more expensive work
+    // can be selected remotely. Check the encoded salt length before decoding
+    // it so an untrusted response cannot request a large allocation there.
+    let supported = kdf.memory_kib == KdfParams::MEMORY_KIB
+        && kdf.iterations == KdfParams::ITERATIONS
+        && kdf.parallelism == KdfParams::PARALLELISM
+        && kdf.salt.len() == KDF_SALT_TEXT_LEN;
+    if !supported {
         return Err(Error::Invalid("key derivation parameters out of range".into()));
     }
-    let salt = decode(&kdf.salt)?;
+    let salt: [u8; KDF_SALT_LEN] = decode(&kdf.salt)?
+        .try_into()
+        .map_err(|_| Error::Invalid("key derivation parameters out of range".into()))?;
     let params = Params::new(kdf.memory_kib, kdf.iterations, kdf.parallelism, Some(64))
         .map_err(|e| Error::Invalid(e.to_string()))?;
     let mut stretched = [0u8; 64];
@@ -223,6 +231,35 @@ mod tests {
             KdfParams { iterations: KdfParams::ITERATIONS - 1, ..kdf() },
         ] {
             assert!(derive_password_keys("x", &weak).is_err(), "{weak:?}");
+        }
+    }
+
+    #[test]
+    fn expensive_parameters_are_refused() {
+        for expensive in [
+            KdfParams { memory_kib: 1024 * 1024, ..kdf() },
+            KdfParams { iterations: 16, ..kdf() },
+            KdfParams { parallelism: 16, ..kdf() },
+            KdfParams {
+                memory_kib: 1024 * 1024,
+                iterations: 16,
+                parallelism: 16,
+                ..kdf()
+            },
+        ] {
+            assert!(derive_password_keys("x", &expensive).is_err(), "{expensive:?}");
+        }
+    }
+
+    #[test]
+    fn nonstandard_salts_are_refused() {
+        for salt in [
+            encode(&[0; KDF_SALT_LEN - 1]),
+            encode(&[0; KDF_SALT_LEN + 1]),
+            "A".repeat(1024),
+        ] {
+            let unsupported = KdfParams { salt, ..kdf() };
+            assert!(derive_password_keys("x", &unsupported).is_err(), "{unsupported:?}");
         }
     }
 
