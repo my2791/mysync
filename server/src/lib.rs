@@ -8,10 +8,11 @@ pub mod alerts;
 pub mod limiter;
 mod objects;
 pub mod store;
+mod sync_body;
 pub mod totp;
 
 use alerts::{plain, Alerts};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -21,12 +22,10 @@ use limiter::{Limiter, Rule, PER_ACCOUNT, PER_ADDRESS};
 use mysync_core::protocol::{LoginRequest, PasswordRequest, RegisterRequest, SyncRequest};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 use store::{Store, StoreError};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 pub use store::Registration;
@@ -35,19 +34,12 @@ pub use store::Registration;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// The largest of every other request: none of them carries more than a few keys.
 const MAX_SMALL_BODY: usize = 64 * 1024;
-/// At most one maximum-sized sync body may be resident for one account. The
-/// global allowance leaves another 32 MiB for other accounts, so one account
-/// cannot take every body permit.
-const SYNC_ACCOUNT_BODY_BUDGET: usize = MAX_BODY;
-const SYNC_GLOBAL_BODY_BUDGET: usize = 96 * 1024 * 1024;
-/// A client has this long to deliver a sync body after taking its permits.
-const SYNC_BODY_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 struct App {
     store: Arc<Store>,
     limiter: Arc<Limiter>,
-    sync_bodies: Arc<SyncBodyBudget>,
+    sync_bodies: Arc<sync_body::SyncBodies>,
     alerts: Option<Arc<Alerts>>,
 }
 
@@ -61,6 +53,10 @@ pub fn router(store: Arc<Store>, origins: &[String]) -> Router {
 /// The same, with emails about sign-ins and changes to an account's
 /// protection sent through `alerts`.
 pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<Arc<Alerts>>) -> Router {
+    routes(App { store, limiter: Arc::default(), sync_bodies: Arc::default(), alerts }, origins)
+}
+
+fn routes(app: App, origins: &[String]) -> Router {
     let allowed = if origins.is_empty() {
         AllowOrigin::any()
     } else {
@@ -87,7 +83,8 @@ pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<
         .route("/v1/totp/setup", post(totp_setup))
         .route("/v1/totp/enable", post(totp_enable))
         .route("/v1/totp/disable", post(totp_disable))
-        .route("/v1/sync", post(sync).layer(DefaultBodyLimit::max(MAX_BODY)))
+        // A sync reads its own body, counted as it comes: see `sync_body`.
+        .route("/v1/sync", post(sync))
         .route("/v1/items/{id}/revisions", get(revisions))
         .route(
             "/v1/objects/{hash}",
@@ -95,7 +92,7 @@ pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<
         )
         .layer(DefaultBodyLimit::max(MAX_SMALL_BODY))
         .layer(cors)
-        .with_state(App { store, limiter: Arc::default(), sync_bodies: Arc::default(), alerts })
+        .with_state(app)
 }
 
 impl IntoResponse for StoreError {
@@ -399,174 +396,26 @@ impl FromRequestParts<App> for SignedIn {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum SyncBodyCapacity {
-    Account,
-    Global,
-}
-
-struct SyncBodyBudget {
-    global: Arc<Semaphore>,
-    accounts: Mutex<HashMap<i64, Arc<Semaphore>>>,
-}
-
-impl Default for SyncBodyBudget {
-    fn default() -> Self {
-        Self {
-            global: Arc::new(Semaphore::new(SYNC_GLOBAL_BODY_BUDGET)),
-            accounts: Mutex::new(HashMap::new()),
-        }
+/// The sign-in is checked first, then the body is read, counted against
+/// what sync bodies may hold at once; it stays counted until the answer is
+/// made, so those that wait for the store are bounded too.
+async fn sync(State(app): State<App>, SignedIn(user): SignedIn, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let (bytes, _held) = match app.sync_bodies.read(user, &parts.headers, body).await {
+        Ok(read) => read,
+        Err(refused) => return refused.into_response(),
+    };
+    let Ok(request) = serde_json::from_slice::<SyncRequest>(&bytes) else {
+        return sync_body::Refused::Invalid.into_response();
+    };
+    drop(bytes);
+    match app.store.sync(user, &request) {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => error.into_response(),
     }
-}
-
-impl SyncBodyBudget {
-    fn reserve(
-        &self,
-        user: i64,
-        bytes: u32,
-    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), SyncBodyCapacity> {
-        let account = self
-            .accounts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(user)
-            .or_insert_with(|| Arc::new(Semaphore::new(SYNC_ACCOUNT_BODY_BUDGET)))
-            .clone();
-        let account = account.try_acquire_many_owned(bytes).map_err(|_| SyncBodyCapacity::Account)?;
-        let global = self
-            .global
-            .clone()
-            .try_acquire_many_owned(bytes)
-            .map_err(|_| SyncBodyCapacity::Global)?;
-        Ok((account, global))
-    }
-}
-
-/// Trust a declared length only when framing is unambiguous. A chunked,
-/// missing, repeated, malformed, or oversized length reserves the full body
-/// allowance before any bytes are read.
-fn sync_body_weight(headers: &HeaderMap) -> u32 {
-    let full = MAX_BODY as u32;
-    if headers.contains_key(header::TRANSFER_ENCODING) {
-        return full;
-    }
-    let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
-    let Some(length) = lengths.next() else { return full };
-    if lengths.next().is_some() {
-        return full;
-    }
-    length
-        .to_str()
-        .ok()
-        .and_then(|length| length.parse::<usize>().ok())
-        .filter(|length| *length <= MAX_BODY)
-        .map_or(full, |length| length.max(1) as u32)
-}
-
-/// Authenticates and reserves aggregate capacity before `SyncRequestBody`
-/// can materialize attacker-controlled strings.
-struct SyncBodyPermit {
-    user: i64,
-    _account: OwnedSemaphorePermit,
-    _global: OwnedSemaphorePermit,
-}
-
-impl FromRequestParts<App> for SyncBodyPermit {
-    type Rejection = Response;
-
-    async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, Response> {
-        let user = app
-            .store
-            .authenticate(token(&parts.headers).map_err(|error| error.into_response())?)
-            .map_err(|error| error.into_response())?;
-        let bytes = sync_body_weight(&parts.headers);
-        match app.sync_bodies.reserve(user, bytes) {
-            Ok((_account, _global)) => Ok(Self { user, _account, _global }),
-            Err(capacity) => {
-                let (status, message) = match capacity {
-                    SyncBodyCapacity::Account => {
-                        (StatusCode::TOO_MANY_REQUESTS, "too many sync request bodies for this account")
-                    }
-                    SyncBodyCapacity::Global => {
-                        (StatusCode::SERVICE_UNAVAILABLE, "the server is busy with sync request bodies")
-                    }
-                };
-                let retry = [(header::RETRY_AFTER, "1")];
-                Err((status, retry, Json(json!({ "error": message }))).into_response())
-            }
-        }
-    }
-}
-
-struct SyncRequestBody(SyncRequest);
-
-impl FromRequest<App> for SyncRequestBody {
-    type Rejection = Response;
-
-    async fn from_request(request: Request, app: &App) -> Result<Self, Response> {
-        match tokio::time::timeout(SYNC_BODY_TIMEOUT, Json::<SyncRequest>::from_request(request, app)).await {
-            Ok(Ok(Json(request))) => Ok(Self(request)),
-            Ok(Err(rejection)) => Err(rejection.into_response()),
-            Err(_) => Err((
-                StatusCode::REQUEST_TIMEOUT,
-                Json(json!({ "error": "the sync request body took too long" })),
-            )
-                .into_response()),
-        }
-    }
-}
-
-async fn sync(
-    State(app): State<App>,
-    permit: SyncBodyPermit,
-    SyncRequestBody(request): SyncRequestBody,
-) -> ApiResult {
-    let user = permit.user;
-    Ok(Json(app.store.sync(user, &request)?).into_response())
 }
 
 async fn revisions(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
     let user = app.store.authenticate(token(&headers)?)?;
     Ok(Json(app.store.revisions(user, &id)?).into_response())
-}
-
-#[cfg(test)]
-mod sync_body_tests {
-    use super::*;
-
-    #[test]
-    fn ambiguous_lengths_reserve_the_full_allowance() {
-        let mut headers = HeaderMap::new();
-        assert_eq!(sync_body_weight(&headers), MAX_BODY as u32);
-
-        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4096"));
-        assert_eq!(sync_body_weight(&headers), 4096);
-
-        headers.append(header::CONTENT_LENGTH, HeaderValue::from_static("4096"));
-        assert_eq!(sync_body_weight(&headers), MAX_BODY as u32);
-
-        headers.clear();
-        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("not-a-number"));
-        assert_eq!(sync_body_weight(&headers), MAX_BODY as u32);
-
-        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("67108865"));
-        assert_eq!(sync_body_weight(&headers), MAX_BODY as u32);
-
-        headers.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
-        assert_eq!(sync_body_weight(&headers), MAX_BODY as u32);
-    }
-
-    #[test]
-    fn account_and_global_body_budgets_are_independent() {
-        let budget = SyncBodyBudget::default();
-        let first = budget.reserve(1, SYNC_ACCOUNT_BODY_BUDGET as u32).unwrap();
-        assert!(matches!(budget.reserve(1, 1), Err(SyncBodyCapacity::Account)));
-
-        let second = budget.reserve(2, (SYNC_GLOBAL_BODY_BUDGET - SYNC_ACCOUNT_BODY_BUDGET) as u32).unwrap();
-        assert!(matches!(budget.reserve(3, 1), Err(SyncBodyCapacity::Global)));
-
-        drop(second);
-        assert!(budget.reserve(3, 1).is_ok());
-        drop(first);
-    }
 }
