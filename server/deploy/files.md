@@ -30,6 +30,9 @@ be the only copy of a current document.
 
 ## Independent copies on Backblaze B2
 
+For a native myos server with Alpine helpers, use the
+[myos manual backup and restore scripts](myos/README.md).
+
 Use a separate job with Python 3.10+, SQLite support and rclone. Configure
 a read-only primary remote and a separate private B2 S3 remote named
 `backblaze`. Keep backup credentials out of the web server environment.
@@ -82,7 +85,7 @@ With the backup job environment loaded, use a new destination with enough
 space for all ciphertext. Select a completed snapshot, then run the restore.
 
 ```sh
-rclone lsf :crypt:mysync/snapshots --dirs-only
+python3 /opt/mysync/files-backup.py --list
 python3 /opt/mysync/files-backup.py --restore SNAPSHOT_ID /srv/mysync-recovery
 ```
 

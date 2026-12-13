@@ -1,0 +1,3 @@
+#!/bin/sh
+# Install as /data/mysync/bin/rclone on native myos.
+exec /bin/etc/linux --root /data/alpine rclone --config /etc/mysync/rclone.conf "$@"

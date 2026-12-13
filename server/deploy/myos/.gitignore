@@ -1,0 +1,8 @@
+*.pass
+*.conf
+backup.remote
+reuse-primary
+combined.*
+stage.*
+restore-test/
+__pycache__/
