@@ -56,9 +56,11 @@ export async function accountState(link) {
   return core(() => ({ twoStep: link.two_step_on(answer), items: link.stored_items(answer) }))
 }
 
-/** Starts turning two-step sign-in on: `{ secret, uri }` for the authenticator app. */
-export async function twoStepSetup(link) {
-  const answer = await send(core(() => link.two_step_setup_request()))
+/** Proves the current password, then starts two-step setup for the authenticator app. */
+export async function twoStepSetup(link, currentPassword) {
+  const params = await send(link.password_params_request())
+  await nextFrame()
+  const answer = await send(core(() => link.two_step_setup_request(currentPassword, params)))
   return JSON.parse(core(() => link.two_step_setup(answer)))
 }
 

@@ -78,11 +78,14 @@ impl Default for Page {
 }
 
 /// The newest layout of the tables this program knows; see `migrate`.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// How stale a session's "last used" may get before it is written again:
 /// a write on every request would cost each sync a second trip to the disk.
 const LAST_USED_STEP: i64 = 5 * 60 * 1000;
+
+/// A password-proved two-step enrollment must be completed within ten minutes.
+const TOTP_SETUP_LIFETIME: i64 = 10 * 60 * 1000;
 
 /// The most characters of a device's name that are kept.
 const DEVICE_CHARS: usize = 60;
@@ -412,26 +415,50 @@ impl Store {
     }
 
     /// Starts turning two-step sign-in on: makes a secret for the
-    /// authenticator app. It counts only once `totp_enable` saw a code made
-    /// with it. Returns the secret as text, and as the address a QR code holds.
-    pub fn totp_setup(&self, user_id: i64) -> Result<(String, String)> {
-        let (username, enabled) = self.account(user_id)?;
-        if enabled {
+    /// authenticator app, after checking the current password. It counts only
+    /// once `totp_enable` saw a code made with it soon afterwards. Returns the
+    /// secret as text, and as the address a QR code holds.
+    pub fn totp_setup(&self, user_id: i64, auth_key: &str) -> Result<(String, String)> {
+        let auth_key = crypto::decode_key(auth_key).map_err(|_| StoreError::Unauthorized)?;
+        let conn = self.conn();
+        let (username, auth_hash, secret): (String, Vec<u8>, Option<Vec<u8>>) = conn.query_row(
+            "SELECT username, auth_hash, totp_secret FROM users WHERE id = ?1",
+            params![user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if !bool::from(hash(&auth_key).ct_eq(auth_hash.as_slice())) {
+            return Err(StoreError::Unauthorized);
+        }
+        if secret.is_some() {
             return Err(StoreError::Invalid("two-step sign-in is already on"));
         }
         let secret = crypto::random_bytes::<{ totp::SECRET_LEN }>().map_err(|e| StoreError::Internal(e.to_string()))?;
-        self.conn().execute("UPDATE users SET totp_pending = ?1 WHERE id = ?2", params![secret.to_vec(), user_id])?;
+        conn.execute(
+            "UPDATE users SET totp_pending = ?1, totp_pending_at = ?2 WHERE id = ?3",
+            params![secret.to_vec(), now(), user_id],
+        )?;
         Ok((totp::base32(&secret), totp::uri(&username, &secret)))
     }
 
     pub fn totp_enable(&self, user_id: i64, code: &str) -> Result<()> {
         let conn = self.conn();
-        let pending: Option<Vec<u8>> =
-            conn.query_row("SELECT totp_pending FROM users WHERE id = ?1", params![user_id], |r| r.get(0))?;
-        let secret = pending.ok_or(StoreError::Invalid("two-step sign-in was not being set up"))?;
+        let (pending, pending_at): (Option<Vec<u8>>, i64) = conn.query_row(
+            "SELECT totp_pending, totp_pending_at FROM users WHERE id = ?1",
+            params![user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let recent = now().checked_sub(pending_at).is_some_and(|age| (0..=TOTP_SETUP_LIFETIME).contains(&age));
+        let Some(secret) = pending.filter(|_| recent) else {
+            conn.execute(
+                "UPDATE users SET totp_pending = NULL, totp_pending_at = 0 WHERE id = ?1",
+                params![user_id],
+            )?;
+            return Err(StoreError::Invalid("two-step sign-in was not being set up"));
+        };
         let step = totp::verify(&secret, code, now_step(), 0).ok_or(StoreError::WrongCode)?;
         conn.execute(
-            "UPDATE users SET totp_secret = ?1, totp_pending = NULL, totp_last_step = ?2 WHERE id = ?3",
+            "UPDATE users SET totp_secret = ?1, totp_pending = NULL, totp_pending_at = 0,
+                              totp_last_step = ?2 WHERE id = ?3",
             params![secret, step, user_id],
         )?;
         Ok(())
@@ -455,7 +482,7 @@ impl Store {
     pub fn totp_reset(&self, username: &str) -> Result<bool> {
         let username = normalize_username(username)?;
         let changed = self.conn().execute(
-            "UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0
+            "UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_pending_at = 0, totp_last_step = 0
              WHERE username = ?1 AND totp_secret IS NOT NULL",
             params![username],
         )?;
@@ -624,6 +651,17 @@ fn migrate(conn: &Connection) -> Result<()> {
              ALTER TABLE sessions ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0;
              UPDATE sessions SET id = lower(hex(randomblob(12)));
              PRAGMA user_version = 2;
+             COMMIT;",
+        )?;
+    }
+    if version < 3 {
+        // Pending secrets made by an older server were not password-proved
+        // and cannot safely be carried across the security-boundary change.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE users ADD COLUMN totp_pending_at INTEGER NOT NULL DEFAULT 0;
+             UPDATE users SET totp_pending = NULL;
+             PRAGMA user_version = 3;
              COMMIT;",
         )?;
     }

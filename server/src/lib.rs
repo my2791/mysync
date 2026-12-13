@@ -320,10 +320,23 @@ async fn password(
     }
 }
 
-async fn totp_setup(State(app): State<App>, headers: HeaderMap) -> ApiResult {
-    let (user, _) = app.session(&headers)?;
-    let (secret, uri) = app.store.totp_setup(user)?;
-    Ok(Json(json!({ "secret": secret, "uri": uri })).into_response())
+#[derive(Deserialize)]
+struct PasswordProofRequest {
+    auth_key: String,
+}
+
+async fn totp_setup(
+    State(app): State<App>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Json(request): Json<PasswordProofRequest>,
+) -> ApiResult {
+    let (user, username) = app.session(&headers)?;
+    let address = client_address(&headers, &extensions);
+    match app.guarded(&address, &username, || app.store.totp_setup(user, &request.auth_key)) {
+        Ok((secret, uri)) => Ok(Json(json!({ "secret": secret, "uri": uri })).into_response()),
+        Err(response) => Ok(response),
+    }
 }
 
 #[derive(Deserialize)]

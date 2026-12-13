@@ -156,6 +156,10 @@ fn credentials(name: &str, key: u8) -> Value {
     json!({ "username": name, "auth_key": crypto::encode(&[key; 32]) })
 }
 
+fn password_proof(key: u8) -> Value {
+    json!({ "auth_key": crypto::encode(&[key; 32]) })
+}
+
 #[tokio::test]
 async fn what_is_new_comes_a_page_at_a_time() {
     let store = Store::in_memory(Registration::Open).unwrap().with_page(Page { items: 2, bytes: 10 });
@@ -285,7 +289,8 @@ fn sessions_from_before_the_list_stay_signed_in_and_get_listed() {
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
-            "ALTER TABLE sessions DROP COLUMN id;
+            "ALTER TABLE users DROP COLUMN totp_pending_at;
+             ALTER TABLE sessions DROP COLUMN id;
              ALTER TABLE sessions DROP COLUMN device;
              ALTER TABLE sessions DROP COLUMN last_used_at;
              PRAGMA user_version = 1;",
@@ -364,7 +369,17 @@ async fn two_step_sign_in_asks_for_a_code_that_works_once() {
     let (_, account) = call(&app, "GET", "/v1/account", Some(&token), Value::Null).await;
     assert_eq!(account, json!({ "username": "ada", "two_step": false, "items": 0 }));
 
-    let (status, setup) = call(&app, "POST", "/v1/totp/setup", Some(&token), json!({})).await;
+    // A stolen session cannot create a pending secret without the current password.
+    assert_eq!(
+        call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(9)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, "POST", "/v1/totp/enable", Some(&token), json!({ "code": "000000" })).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let (status, setup) = call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(1)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(setup["uri"].as_str().unwrap().starts_with("otpauth://totp/mysync:ada?secret="));
     let secret = secret_of(&setup);
@@ -403,11 +418,14 @@ async fn two_step_sign_in_can_be_turned_off_with_a_code() {
     use mysync_server::totp::code;
     let app = app(Registration::Open);
     let token = signed_in(&app, "ada", 1).await;
-    let (_, setup) = call(&app, "POST", "/v1/totp/setup", Some(&token), json!({})).await;
+    let (_, setup) = call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(1)).await;
     let secret = secret_of(&setup);
     let step = step_now();
     call(&app, "POST", "/v1/totp/enable", Some(&token), json!({ "code": code(&secret, step) })).await;
-    assert_eq!(call(&app, "POST", "/v1/totp/setup", Some(&token), json!({})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(1)).await.0,
+        StatusCode::BAD_REQUEST
+    );
     let off = |code: String| json!({ "code": code });
     assert_eq!(
         call(&app, "POST", "/v1/totp/disable", Some(&token), off(code(&secret, step))).await.0,
@@ -561,7 +579,7 @@ async fn sign_ins_and_changes_to_the_protection_are_emailed() {
     assert_eq!(subject, "mysync: new sign-in");
     assert!(text.contains("Account: ada"), "{text}");
 
-    let (_, setup) = call(&app, "POST", "/v1/totp/setup", Some(&token), json!({})).await;
+    let (_, setup) = call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(1)).await;
     let secret = secret_of(&setup);
     let step = step_now();
     call(&app, "POST", "/v1/totp/enable", Some(&token), json!({ "code": code(&secret, step) })).await;
