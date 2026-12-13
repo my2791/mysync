@@ -31,12 +31,18 @@ def inventory(db):
             yield f"{user}/{digest}", size
 
 
-def backup(work, remote, audit):
+def backup(work, remote, audit, snapshot=None):
     source = os.environ.get("MYSYNC_OBJECTS_REMOTE") or os.environ["MYSYNC_OBJECTS"]
-    if not Path(os.environ["MYSYNC_DATA"]).is_file():
-        raise ValueError("missing source database")
-    db = work / "mysync.sqlite"
-    subprocess.run([os.environ.get("MYSYNC_BIN", "mysync"), "backup", db], check=True)
+    if snapshot is None:
+        if not Path(os.environ["MYSYNC_DATA"]).is_file():
+            raise ValueError("missing source database")
+        db = work / "mysync.sqlite"
+        subprocess.run([os.environ.get("MYSYNC_BIN", "mysync"), "backup", db], check=True)
+    else:
+        # Native myos runs mysync outside the Alpine root containing Python.
+        db = snapshot
+        if not db.is_file() or not db.stat().st_size:
+            raise ValueError("missing or empty staged snapshot")
     objects = remote + "/objects"
     rclone("mkdir", objects)
     index = {o["Path"]: o["Size"] for o in json.loads(rclone("lsjson", objects, "-R", "--files-only"))}
@@ -94,14 +100,22 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audit", action="store_true", help="also read back every old chunk")
-    parser.add_argument("--restore", nargs=2, metavar=("SNAPSHOT", "NEW_DIRECTORY"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--snapshot", type=Path, help="fresh, closed output of mysync backup (never the live database)")
+    mode.add_argument("--restore", nargs=2, metavar=("SNAPSHOT", "NEW_DIRECTORY"))
+    mode.add_argument("--list", action="store_true", help="list snapshot IDs with completion markers")
     args = parser.parse_args()
     # Use a crypt overlay to protect the entire SQLite file, including server settings.
     if not os.environ.get("RCLONE_CRYPT_REMOTE") or not os.environ.get("RCLONE_CRYPT_PASSWORD"):
         parser.error("set RCLONE_CRYPT_REMOTE and RCLONE_CRYPT_PASSWORD for the independent backup")
     target = ":crypt:mysync"
-    if args.restore:
+    if args.list:
+        markers = rclone("lsf", target + "/snapshots", "-R", "--files-only", "--include", "*/complete")
+        for marker in sorted(markers.decode().splitlines()):
+            if re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}/complete", marker):
+                print(marker.split("/")[0])
+    elif args.restore:
         restore(target, args.restore[0], Path(args.restore[1]))
     else:
         with tempfile.TemporaryDirectory() as folder:
-            backup(Path(folder), target, args.audit)
+            backup(Path(folder), target, args.audit, args.snapshot)

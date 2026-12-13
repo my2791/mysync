@@ -180,6 +180,8 @@ be sent is noted in `mysync.log` and nothing else is affected.
 The server is also built as a myos program, `mysync-myos-x86_64`
 (`server/myos/README.md`). It needs no Alpine root: everything is under
 `/data/mysync`, and the scripts find that out themselves on myos.
+For S3 and manual encrypted backups, see the [native myos guide](myos/README.md).
+That configuration runs rclone and Python inside Alpine while mysync stays native.
 
 | Path | What |
 | --- | --- |
