@@ -1,25 +1,171 @@
-// What this browser remembers: the session, and the encrypted records the
-// core asks to have stored.
-//
-// The session is the whole site's: the notes, the vault and the account page
-// are pages of one site, and signing in to one signs in to all.
+// What this browser remembers: which account was last used, and the encrypted
+// records the core asks to have stored. The bearer token and account key last
+// only for the tab's page session; active pages share them directly in memory.
 
 const SESSION = 'mysync.session'
+const SESSION_REVISION = 'mysync.session-revision'
+const SESSION_CHANNEL = 'mysync.session-memory'
 
-export function loadSession() {
+const readJSON = (storage, key) => {
   try {
-    return JSON.parse(localStorage.getItem(SESSION))
+    return JSON.parse(storage?.getItem(key))
   } catch {
     return null
   }
 }
 
-// The sign-in this page goes by, to tell its own changes from another page's.
-let mine = loadSession()?.token
+function accountIn(session) {
+  if (typeof session?.server !== 'string' || typeof session?.username !== 'string') return null
+  return { server: session.server, username: session.username }
+}
+
+const completeSession = (session) =>
+  accountIn(session) && typeof session.token === 'string' && session.token && typeof session.masterKey === 'string' && session.masterKey
+
+function rememberedAccount() {
+  try {
+    return accountIn(readJSON(globalThis.localStorage, SESSION))
+  } catch {
+    return null
+  }
+}
+
+function currentRevision() {
+  try {
+    return globalThis.localStorage?.getItem(SESSION_REVISION)
+  } catch {
+    return null
+  }
+}
+
+function newRevision() {
+  try {
+    return crypto.getRandomValues(new Uint32Array(4)).join('-')
+  } catch {
+    return `${Date.now()}-${Math.random()}`
+  }
+}
+
+// Old releases put the complete session here. Retain only its non-secret
+// account hint; an upgrade must not turn that persistent copy into a login.
+function scrubPersistentSession() {
+  const account = rememberedAccount()
+  const clean = account && JSON.stringify(account)
+  try {
+    const saved = globalThis.localStorage?.getItem(SESSION)
+    if (saved !== clean) {
+      globalThis.localStorage?.removeItem(SESSION)
+      if (clean) globalThis.localStorage?.setItem(SESSION, clean)
+    }
+    if (!currentRevision()) globalThis.localStorage?.setItem(SESSION_REVISION, newRevision())
+  } catch {
+    // Storage can be unavailable; without it, no session is restored.
+  }
+}
+
+scrubPersistentSession()
+
+function transientSession() {
+  try {
+    const saved = readJSON(globalThis.sessionStorage, SESSION)
+    if (saved?.revision !== currentRevision() || !completeSession(saved.session)) return null
+    return saved
+  } catch {
+    return null
+  }
+}
+
+function storeHere(session, revision) {
+  const account = accountIn(session)
+  if (!account || typeof revision !== 'string' || !revision) return false
+  try {
+    if (completeSession(session)) globalThis.sessionStorage?.setItem(SESSION, JSON.stringify({ revision, session }))
+    else globalThis.sessionStorage?.removeItem(SESSION)
+
+    // Remove first so a failed write cannot leave credentials from an older
+    // release behind. Only the account hint and an opaque revision persist.
+    globalThis.localStorage?.removeItem(SESSION)
+    globalThis.localStorage?.setItem(SESSION, JSON.stringify(account))
+    globalThis.localStorage?.setItem(SESSION_REVISION, revision)
+    return true
+  } catch {
+    try {
+      globalThis.localStorage?.removeItem(SESSION)
+      globalThis.sessionStorage?.removeItem(SESSION)
+    } catch {}
+    return false
+  }
+}
+
+export function loadSession() {
+  return transientSession()?.session || rememberedAccount()
+}
+
+function openSessionChannel() {
+  try {
+    return typeof window !== 'undefined' && 'BroadcastChannel' in window
+      ? new window.BroadcastChannel(SESSION_CHANNEL)
+      : null
+  } catch {
+    return null
+  }
+}
+
+const channel = openSessionChannel()
+const watchers = new Set()
+const waiting = new Set()
+
+function settleWaiting() {
+  for (const settle of waiting) settle(loadSession())
+  waiting.clear()
+}
+
+if (channel) {
+  channel.onmessage = ({ data }) => {
+    if (data?.type === 'request') {
+      const held = transientSession()
+      if (held) channel.postMessage({ type: 'offer', ...held })
+      return
+    }
+    if (data?.type !== 'offer' && data?.type !== 'replace') return
+    const before = transientSession()?.revision
+    const session = completeSession(data.session) ? data.session : accountIn(data.session)
+    if (!session || !storeHere(session, data.revision)) return
+    settleWaiting()
+    if (data.type === 'replace' && data.revision !== before) {
+      for (const changed of watchers) changed()
+    }
+  }
+}
 
 export function saveSession(session) {
-  mine = session?.token
-  localStorage.setItem(SESSION, JSON.stringify(session))
+  const account = accountIn(session)
+  if (!account) throw new TypeError('A session needs a server and username')
+  if ((session.token !== undefined || session.masterKey !== undefined) && !completeSession(session)) {
+    throw new TypeError('An active session needs both its token and master key')
+  }
+  const kept = completeSession(session) ? session : account
+  const revision = newRevision()
+  if (!storeHere(kept, revision)) return
+  channel?.postMessage({ type: 'replace', revision, session: kept })
+}
+
+/** Restores a session from another active page, or only the remembered account. */
+export function restoreSession() {
+  const session = loadSession()
+  if (session?.token || !channel) return Promise.resolve(session)
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      waiting.delete(settle)
+      resolve(loadSession())
+    }, 100)
+    const settle = (restored) => {
+      clearTimeout(timer)
+      resolve(restored)
+    }
+    waiting.add(settle)
+    channel.postMessage({ type: 'request' })
+  })
 }
 
 /**
@@ -27,9 +173,12 @@ export function saveSession(session) {
  * hears nothing of what it stores itself.
  */
 export function watchSession(changed) {
+  watchers.add(changed)
+  if (channel) return
   addEventListener('storage', (event) => {
-    if (event.key !== SESSION && event.key !== null) return
-    if (loadSession()?.token !== mine) changed()
+    if (event.key !== SESSION_REVISION && event.key !== null) return
+    try { globalThis.sessionStorage?.removeItem(SESSION) } catch {}
+    changed()
   })
 }
 

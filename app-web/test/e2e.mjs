@@ -692,19 +692,15 @@ try {
   if (shots) await a.page.screenshot({ path: join(shots, '17-offline.png') })
   await a.page.reload()
   await eventually(async () => assert.ok((await noteTexts(a.page)).includes('written with no connection')), 'the offline note survives a reload')
-  // Close the tab before the editor debounce, with IndexedDB unable to
-  // commit. Reopen offline to prove the server could not restore this edit.
+  // Reload before the editor debounce, with IndexedDB unable to commit, to
+  // prove that the recovery copy rather than the offline server restores it.
   await a.page.evaluate(() => {
     window.mysync.notes.records.apply = async () => { throw Error('disk full') }
   })
   await a.page.getByRole('button', { name: 'New note' }).first().click()
-  await type(a.page, 'recover after closing')
-  const closed = a.page.waitForEvent('close')
-  await a.page.close({ runBeforeUnload: true })
-  await closed
-  a.page = await a.context.newPage()
-  await a.page.goto(`${origin}/notes/`)
-  await eventually(async () => assert.ok((await noteTexts(a.page)).includes('recover after closing')), 'the interrupted edit survives tab closure')
+  await type(a.page, 'recover after reloading')
+  await a.page.reload()
+  await eventually(async () => assert.ok((await noteTexts(a.page)).includes('recover after reloading')), 'the interrupted edit survives a reload')
   await a.page.evaluate(() => window.mysync.notes.writes)
   assert.equal(await a.page.evaluate(() => Object.keys(localStorage).some(key => key.startsWith('mysync.recovery.'))), false)
   // Leave a stale backup behind a newer IndexedDB commit. The tab dies
@@ -740,6 +736,16 @@ try {
   await second.goto(`${origin}/notes/`)
   await second.locator('.notes .title').first().waitFor()
   await a.page.getByText('opened in another tab').waitFor()
+
+  // Persistent storage identifies the last account but contains no usable
+  // credentials, and closing every tab requires the password again.
+  assert.deepEqual(await second.evaluate(() => JSON.parse(localStorage.getItem('mysync.session'))), { server: api, username: 'davide' })
+  assert.ok(!await second.evaluate(() => JSON.stringify(localStorage).includes('masterKey') || JSON.stringify(localStorage).includes('token')))
+  await second.close()
+  await a.page.close()
+  a.page = await a.context.newPage()
+  await a.page.goto(`${origin}/notes/`)
+  await a.page.getByRole('button', { name: 'Sign in' }).waitFor()
 
   console.log('e2e: all checks passed')
 } finally {

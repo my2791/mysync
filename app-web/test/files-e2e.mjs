@@ -178,7 +178,7 @@ try {
   assert.equal(readFileSync(path).includes(original.subarray(0,100)),false)
   const endpoint = api + '/v1/objects/' + hash
   assert.equal((await fetch(endpoint)).status,401)
-  const token = await page.evaluate(() => JSON.parse(localStorage.getItem('mysync.session')).token)
+  const token = await page.evaluate(() => JSON.parse(sessionStorage.getItem('mysync.session')).session.token)
   const headers = {authorization:'Bearer '+token}
   assert.equal((await fetch(endpoint,{headers,method:'POST',body:original.subarray(0,200)})).status,400)
   writeFileSync(path,'corrupt')

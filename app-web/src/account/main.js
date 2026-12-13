@@ -7,7 +7,7 @@ import { accountState, createAccount, devices, endDevice, maySignOut, signIn, si
 import { passwordForm, signInForm, twoStepForm } from '../account-forms.js'
 import { h } from '../dom.js'
 import { appMenu } from '../menu.js'
-import { loadSession, saveSession, syncedIn, syncedWhen, watchSession, watchSynced } from '../storage.js'
+import { restoreSession, saveSession, syncedIn, syncedWhen, watchSession, watchSynced } from '../storage.js'
 
 const root = document.getElementById('app')
 
@@ -19,7 +19,7 @@ async function boot() {
   await init({ module_or_path: WASM_FILE })
   // Signed in or out on another page of the site: this one follows.
   watchSession(() => location.reload())
-  const session = loadSession()
+  const session = await restoreSession()
   if (session?.token) await showAccount(session)
   else showSignIn(session)
 }

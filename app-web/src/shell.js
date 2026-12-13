@@ -5,7 +5,7 @@
 import init from './core/mysync_core.js'
 import { signedOutByServer } from './account.js'
 import { h } from './dom.js'
-import { loadSession, openRecords, watchSession } from './storage.js'
+import { openRecords, restoreSession, watchSession } from './storage.js'
 
 const root = document.getElementById('app')
 
@@ -37,7 +37,7 @@ export function startApp({ app, open, signIn, before = () => {} }) {
     // Signed in or out on another page of the site: this one follows. What
     // is being written is stored as the page goes.
     watchSession(() => location.reload())
-    const session = loadSession()
+    const session = await restoreSession()
     if (session?.token) await open(session)
     else await signIn(session, takeNotice(app))
   }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
-import { recoveryLog } from '../src/storage.js'
+import { recoveryLog, saveSession } from '../src/storage.js'
 
 // Replace only the generated WASM bindings. Use the real sync loop, HTTP
 // adapter and last-sync marker without needing a Rust build or a browser.
@@ -18,7 +18,9 @@ hooks.deregister()
 
 function setup(t, apply) {
   const markers = new Map()
+  const sessions = new Map()
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const previousSession = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
   Object.defineProperty(globalThis, 'localStorage', {
     configurable: true, value: {
       getItem: key => markers.get(key) ?? null,
@@ -26,9 +28,18 @@ function setup(t, apply) {
       removeItem: key => markers.delete(key),
     },
   })
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true, value: {
+      getItem: key => sessions.get(key) ?? null,
+      setItem: (key, value) => sessions.set(key, value),
+      removeItem: key => sessions.delete(key),
+    },
+  })
   t.after(() => {
     if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
     else delete globalThis.localStorage
+    if (previousSession) Object.defineProperty(globalThis, 'sessionStorage', previousSession)
+    else delete globalThis.sessionStorage
   })
   t.mock.method(globalThis, 'fetch', async () => new Response('{}'))
   const client = new Synced({
@@ -179,8 +190,8 @@ test('an earlier commit cannot clear a newer edit to the same record', async t =
 
 test('recovery stays with its app and account and respects sign-out and tab takeover', t => {
   const { client } = setup(t)
-  const session = { ...client.session, token: 'active' }
-  localStorage.setItem('mysync.session', JSON.stringify(session))
+  const session = { ...client.session, token: 'active', masterKey: 'key' }
+  saveSession(session)
   const old = recoveryLog(session, client.app)
   assert.ok(old.replace(first))
   assert.deepEqual(recoveryLog(session, 'myvault').ops, [])
@@ -189,7 +200,7 @@ test('recovery stays with its app and account and respects sign-out and tab take
   assert.ok(current.replace(second))
   assert.equal(old.replace([]), false)
   assert.deepEqual(recoveryLog(session, client.app).ops, second)
-  localStorage.removeItem('mysync.session')
+  saveSession({ server: session.server, username: session.username })
   assert.equal(current.replace(first), false)
 })
 
