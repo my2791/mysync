@@ -28,7 +28,9 @@ export class Synced extends EventTarget {
     this.problem = ''
     /** Nothing is stored here yet, and no sync has said that this is all there is. */
     this.first = stored.length === 0
-    this.writes = Promise.resolve()
+    this.writes = Promise.resolve(true)
+    this.pending = new Map()
+    this.storageProblem = ''
     /** Set by the interface: writes what is being typed into the replica. */
     this.flush = () => {}
     this.stopped = false
@@ -44,13 +46,13 @@ export class Synced extends EventTarget {
    * cannot be reached; the status says that instead.
    */
   get fetching() {
-    return this.first && this.connection === 'ok'
+    return this.first && !this.storageProblem && this.connection === 'ok'
   }
 
   /** The sync in a few words, as the core puts it: `{ text, kind }`. */
   get status() {
     const problem = this.connection === 'error' ? this.problem || 'Sync problem' : ''
-    return JSON.parse(sync_status(this.unsent, this.syncing, this.fetching, this.connection === 'offline', problem))
+    return JSON.parse(sync_status(this.unsent, this.syncing, this.fetching, this.connection === 'offline', this.storageProblem || problem))
   }
 
   /** Every version of an item the server has, as the core's `read` gives them. */
@@ -68,14 +70,25 @@ export class Synced extends EventTarget {
   /** Stores what the core wants stored, one batch after another. */
   persist() {
     const ops = JSON.parse(this.replica.drain_persist())
-    if (!ops.length) return this.writes
-    this.writes = this.writes
-      .then(() => this.records.apply(ops))
-      .catch((error) => {
-        this.connection = 'error'
-        this.problem = `Changes cannot be saved in this browser (${error?.message || error}).`
+    // drain_persist forgets these keys. Keep them until the transaction
+    // commits, so a newer cursor can never be saved past a failed batch.
+    this.writes = this.writes.then(async () => {
+      for (const op of ops) this.pending.set(op.key, op)
+      if (!this.pending.size) return true
+      try {
+        await this.records.apply([...this.pending.values()])
+      } catch (error) {
+        this.storageProblem = `Changes cannot be saved in this browser (${error?.message || error}).`
         this.emit('status')
-      })
+        return false
+      }
+      this.pending.clear()
+      if (this.storageProblem) {
+        this.storageProblem = ''
+        this.emit('status')
+      }
+      return true
+    })
     return this.writes
   }
 
@@ -118,6 +131,8 @@ export class Synced extends EventTarget {
       try {
         outcome = JSON.parse(core(() => this.link.finish_sync(this.replica, response)))
       } catch (error) {
+        // Retry local saves even when the network is down.
+        if (this.storageProblem) await this.persist()
         // Nothing is lost: every change stays marked as unsent.
         if (error.status === 401) {
           this.emit('signedout')
@@ -128,17 +143,15 @@ export class Synced extends EventTarget {
         return
       }
       const stored = this.persist()
-      if (outcome.more) this.again = true
-      else this.first = false
+      if (!outcome.more) this.first = false
       // The screen takes in what the sync brought before anything else can
       // be typed: a key pressed while the records were being stored would
       // be on a text the replica no longer has, and go with it.
       this.emit('synced', outcome)
-      await stored
-      if (this.connection !== 'error' || !this.problem.startsWith('Changes cannot be saved')) {
-        this.connection = 'ok'
-        this.problem = ''
-      }
+      this.connection = 'ok'
+      this.problem = ''
+      if (!(await stored)) return
+      if (outcome.more) this.again = true
       setSynced(this.app, this.session, Date.now())
     } catch (error) {
       this.connection = 'error'
