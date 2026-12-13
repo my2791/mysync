@@ -165,7 +165,7 @@ try {
   assert.equal(await a.page.locator('.row a').getAttribute('href'), 'https://www.bank.example/login')
   await shot(a.page, '3-login')
   await a.page.getByRole('button', { name: 'Copy password' }).click()
-  await a.page.getByText('Password copied. The clipboard is cleared in 30 seconds.').waitFor()
+  await a.page.getByText('Password copied. The vault will try to clear the clipboard in 30 seconds; closing the page may leave it there.').waitFor()
   assert.equal(await a.page.evaluate(() => navigator.clipboard.readText()), made)
   await saved(a.page)
 
@@ -179,6 +179,7 @@ try {
   // Opened again, the vault is there with no password asked.
   await a.page.reload()
   await a.page.locator('.notes .title', { hasText: 'Bank' }).waitFor()
+  assert.equal(await a.page.evaluate(() => navigator.clipboard.readText()), '', 'leaving the vault clears a copied secret')
   await shot(a.page, '4-reopened')
 
   // A second device gets the login and changes its password; the first has the history.
@@ -472,6 +473,7 @@ try {
   await b.page.unroute('**/version.json')
   await b.page.getByRole('button', { name: 'Reload' }).click()
   await b.page.locator('.sidebar').waitFor()
+  assert.equal(await b.page.evaluate(() => navigator.clipboard.readText()), 'ssh -p 2222 ann@example.org', 'leaving the vault does not clear an ordinary copy')
   assert.equal(await b.page.locator('.update').isVisible(), false)
 
   // Signing out leaves nothing of the account's data in the browser.
