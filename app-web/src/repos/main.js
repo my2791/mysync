@@ -1,6 +1,7 @@
 import { signIn } from '../account.js'
 import { signInForm } from '../account-forms.js'
 import { h } from '../dom.js'
+import { transferSettings } from '../transfer.js'
 import { accountSetting, appMenu } from '../menu.js'
 import { leaveSignedOut, openStored, show, showTakenOver, startApp, statusButton } from '../shell.js'
 import { saveSession, setUnsent } from '../storage.js'
@@ -423,6 +424,7 @@ async function openRepos(session) {
       h('div.body', {},
         h('div.option', {}, h('span', {}, h('strong', {}, 'Accounts'), h('span.hint', {}, 'Your accounts with GitHub and GitLab are in the list on the left; choose one to change its name or its token, or to remove it. The repositories are read from your own device, straight from GitHub and GitLab; what they last said is kept in this browser, encrypted, so that the list is there at once the next time.'))),
         h('hr'),
+        transferSettings('repos', repos, shell, close, say),
         accountSetting(),
         h('hr'),
         h('p.hint', {}, 'Signed in as ', h('strong', {}, session.username), ' on ', new URL(session.server).host),

@@ -574,7 +574,9 @@ try {
   assert.match(download.suggestedFilename(), /^mysync-notes-\d{4}-\d\d-\d\d\.zip$/)
   const listing = 'import sys, zipfile, json; z = zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; print(json.dumps({n: z.read(n).decode() for n in z.namelist()}))'
   const exported = JSON.parse(execFileSync('python3', ['-c', listing, await download.path()], { encoding: 'utf8' }))
-  assert.deepEqual(Object.keys(exported).sort(), ['Index.md', 'Old diary.md', 'Untitled.md'])
+  assert.deepEqual(Object.keys(exported).sort(), ['Index.md', 'Old diary.md', 'Untitled.md', 'mysync-notes.json'])
+  const metadata = JSON.parse(exported['mysync-notes.json'])
+  assert.equal(metadata.items.find(([, item]) => item.type === 'settings')[1].fields.typingAssistance, false)
   assert.ok(exported['Index.md'].endsWith('See [[Old diary]]\n'), exported['Index.md'])
   assert.ok(exported['Old diary.md'].includes('tags: ["journal"]\ncreated: 2020-05-06T07:08:09.000Z'))
 

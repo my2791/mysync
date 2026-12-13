@@ -3,6 +3,7 @@ import { signIn } from '../account.js'
 import { signInForm } from '../account-forms.js'
 import { send } from '../api.js'
 import { h } from '../dom.js'
+import { transferSettings } from '../transfer.js'
 import { accountSetting, appMenu } from '../menu.js'
 import { leaveSignedOut, openStored, show, showTakenOver, startApp, statusButton } from '../shell.js'
 import { saveSession, setUnsent } from '../storage.js'
@@ -560,6 +561,7 @@ async function openVault(session) {
         h('div.option', {}, h('span', {}, h('strong', {}, 'Export all logins'), h('span.hint', {}, 'A .csv file that other password managers can read. Every password is in it, readable by anyone who opens it. Cards, identities and SSH keys are written as notes; passkeys are left out.'))),
         h('button', { type: 'button', onclick: () => { close(); exportLogins() } }, 'Export…'),
         h('hr'),
+        transferSettings('vault', vault, shell, close, say),
         accountSetting(),
         h('hr'),
         h('p.hint', {}, 'The vault opens with the site\'s sign-in, the same as your notes: sign out when you leave a browser that is not yours.'),

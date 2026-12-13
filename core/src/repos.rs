@@ -179,7 +179,7 @@ pub(crate) fn own_site(provider: &str) -> &'static str {
 
 /// Tidies what was typed as the address of a provider: `git.example.org`
 /// works, and so does a whole address copied from the browser.
-fn host(typed: &str, provider: &str) -> Result<String> {
+pub(crate) fn host(typed: &str, provider: &str) -> Result<String> {
     let typed = typed.trim();
     if typed.is_empty() {
         return Ok(own_site(provider).into());

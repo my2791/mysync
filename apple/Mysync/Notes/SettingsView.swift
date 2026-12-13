@@ -42,9 +42,8 @@ struct SettingsView: View {
                     } label: {
                         Label("Export all notes", systemImage: "square.and.arrow.up")
                     }
-                    .disabled(notes.notes.isEmpty)
                     Button { choosingBackup = true } label: {
-                        Label("Import from Standard Notes", systemImage: "square.and.arrow.down")
+                        Label("Import notes", systemImage: "square.and.arrow.down")
                     }
                     // On the row, not the form: the form already has the sheet that saves the export.
                     .fileImporter(isPresented: $choosingBackup, allowedContentTypes: [.zip, .plainText, .json]) { result in
@@ -53,7 +52,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Backup")
                 } footer: {
-                    Text("The export is a zip with one Markdown file per note, readable without mysync; keep one somewhere that is not this device or your server. To import, choose a decrypted Standard Notes backup: the zip, or the “Standard Notes Backup and Import File.txt” inside it.")
+                    Text("The unencrypted ZIP includes Markdown notes, saved searches and your synced typing preference. Choose a mysync Markdown ZIP or a decrypted Standard Notes backup to import.")
                 }
                 Section {
                     NavigationLink {
@@ -92,7 +91,7 @@ struct SettingsView: View {
             .sheet(item: $found) { found in
                 ImportView(summary: found.summary) {
                     let added = notes.importNotes(found.backup)
-                    finished("Imported \(howMany(added)).")
+                    finished(added == 1 ? "Imported 1 item." : "Imported \(added) items.")
                 }
             }
             .alert("Import", isPresented: Binding(get: { importProblem != nil }, set: { if !$0 { importProblem = nil } })) {
@@ -148,7 +147,7 @@ private struct ImportView: View {
                             .foregroundStyle(.secondary)
                     }
                 } footer: {
-                    Text("Titles, tags, dates and links between notes are kept. Nothing is changed in Standard Notes.")
+                    Text("Titles, tags, dates and links between notes are kept. Existing notes are left unchanged.")
                 }
                 Section {
                     FormButton(title: summary.action, busy: false) {
@@ -158,7 +157,7 @@ private struct ImportView: View {
                     .disabled(summary.fresh == 0)
                 }
             }
-            .navigationTitle("Import from Standard Notes")
+            .navigationTitle("Import notes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

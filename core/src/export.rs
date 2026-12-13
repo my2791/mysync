@@ -96,7 +96,7 @@ impl Replica {
         // Oldest first, so that of two notes with one title the older keeps the plain name.
         notes.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
         let names = file_names(&notes);
-        let files: Vec<File> = notes
+        let mut files: Vec<File> = notes
             .iter()
             .map(|note| File {
                 name: format!("{}.md", names[&note.id]),
@@ -104,6 +104,27 @@ impl Replica {
                 at: Moment::of(note.updated_at),
             })
             .collect();
+        // Only the user-facing search and typing fields belong in plaintext.
+        let mut extra = Vec::new();
+        for mut item in self.list().into_iter().filter(|i| i.content.kind == "view").chain(self.settings_item()) {
+            let settings = item.content.kind == "settings";
+            item.content.fields.retain(|name, _| {
+                if settings {
+                    name == "typingAssistance"
+                } else {
+                    matches!(name.as_str(), "name" | "query")
+                }
+            });
+            if settings && item.content.fields.is_empty() {
+                continue;
+            }
+            extra.push((item.id, item.content));
+        }
+        if !extra.is_empty() {
+            let at = extra.iter().map(|(_, c)| c.updated_at).max().unwrap_or_default();
+            let data = serde_json::json!({"version":1,"items":extra}).to_string().into_bytes();
+            files.push(File { name: "mysync-notes.json".into(), data, at: Moment::of(at) });
+        }
         zip(&files)
     }
 }
@@ -171,7 +192,7 @@ struct File {
     at: Moment,
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for byte in bytes {
         crc ^= u32::from(*byte);

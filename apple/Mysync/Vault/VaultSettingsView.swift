@@ -63,6 +63,7 @@ struct VaultSettingsView: View {
                 } footer: {
                     Text("Fills in your logins in Safari and in other apps, from the keyboard. Turn myvault on in the iPhone’s Settings, under General, AutoFill & Passwords. Filling in asks for Face ID, Touch ID or the passcode each time. To suggest logins over the keyboard, iOS keeps the website and user name of each; passwords stay in the vault.")
                 }
+                AppTransfer(app: "vault", model: vault)
                 Section {
                     NavigationLink {
                         AccountView(

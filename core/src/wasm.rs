@@ -60,9 +60,17 @@ pub fn new_password_problem(password: &str, repeat: &str) -> Option<String> {
     client::new_password_problem(password, repeat)
 }
 
-/// What a Standard Notes backup holds, read but not yet imported.
+/// What a notes backup holds, read but not yet imported.
 #[wasm_bindgen]
 pub struct Backup(crate::import::Backup);
+
+#[wasm_bindgen]
+pub struct AppFile(crate::transfer::AppFile);
+
+#[wasm_bindgen]
+pub fn read_app_file(app: &str, file: &[u8], password: &str, now: f64) -> JsResult<AppFile> {
+    Ok(AppFile(crate::transfer::read_app_file(app, file, password, now as i64)?))
+}
 
 /// Reads the backup file the user chose: the text file or the zip around it.
 #[wasm_bindgen]
@@ -542,6 +550,16 @@ impl Replica {
     /// Every task that is not in the bin, as JSON. Nothing in it is encrypted.
     pub fn export_tasks_json(&self) -> String {
         self.0.export_tasks_json()
+    }
+
+    pub fn export_protected(&self, app: &str, password: &str, repeat: &str) -> JsResult<Vec<u8>> {
+        Ok(self.0.export_protected(app, password, repeat)?)
+    }
+    pub fn app_file_summary(&self, file: &AppFile) -> JsResult<String> {
+        to_json(&file.0.summary(&self.0)?)
+    }
+    pub fn import_app_file(&mut self, file: &AppFile) -> JsResult<u32> {
+        Ok(file.0.apply(&mut self.0)? as u32)
     }
 
     /// Deletes a list; its tasks go to the bin. Says how many.

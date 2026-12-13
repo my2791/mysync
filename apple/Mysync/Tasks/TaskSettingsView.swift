@@ -32,6 +32,7 @@ struct TaskSettingsView: View {
                 } footer: {
                     Text("The export is a .json file with every list and task, done ones included, readable without mysync; keep one somewhere that is not this device or your server.")
                 }
+                AppTransfer(app: "tasks", model: tasks)
                 Section {
                     NavigationLink {
                         AccountView(

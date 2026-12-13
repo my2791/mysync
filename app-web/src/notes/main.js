@@ -226,9 +226,9 @@ async function openNotes(session) {
       h('div.body', {},
         h('label.option', {}, assistance, h('span', {}, h('strong', {}, 'Spelling and autocorrect'), h('span.hint', {}, 'Let the browser check spelling, correct and capitalise while you type. Applies to all your devices.'))),
         h('hr'),
-        h('div.option', {}, h('span', {}, h('strong', {}, 'Import from Standard Notes'), h('span.hint', {}, 'Choose a decrypted backup: the zip, or the “Standard Notes Backup and Import File.txt” inside it.'))),
+        h('div.option', {}, h('span', {}, h('strong', {}, 'Import notes'), h('span.hint', {}, 'Choose a mysync Markdown ZIP or a decrypted Standard Notes backup (.zip, .txt or .json).'))),
         h('button', { type: 'button', onclick: () => importPicker.click() }, 'Choose a backup…'),
-        h('div.option', {}, h('span', {}, h('strong', {}, 'Export all notes'), h('span.hint', {}, 'A zip with one Markdown file per note, readable without mysync. Keep one somewhere that is not this browser or your server.'))),
+        h('div.option', {}, h('span', {}, h('strong', {}, 'Export all notes'), h('span.hint', {}, 'An unencrypted ZIP with Markdown notes, saved searches and your synced typing preference.'))),
         h('button', { type: 'button', onclick: () => { close(); exportNotes() } }, 'Export…'),
         h('hr'),
         accountSetting(),
@@ -258,7 +258,7 @@ async function openNotes(session) {
     const dialog = h('dialog.settings')
     const close = () => dialog.remove()
     const body = h('div.body', {}, h('p.hint', {}, 'Reading the backup…'))
-    dialog.append(h('header.bar', {}, h('strong', {}, 'Import from Standard Notes'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')), body)
+    dialog.append(h('header.bar', {}, h('strong', {}, 'Import notes'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')), body)
     shell.append(dialog)
     dialog.addEventListener('close', close)
     dialog.showModal()
@@ -275,13 +275,14 @@ async function openNotes(session) {
     body.replaceChildren(
       h('p', {}, summary.headline),
       h('ul.import-facts', {}, summary.facts.map((fact) => h('li', {}, fact))),
-      h('p.hint', {}, 'Titles, tags, dates and links between notes are kept. Nothing is changed in Standard Notes.'),
+      h('p.hint', {}, 'Titles, tags, dates and links between notes are kept. Existing notes are left unchanged.'),
       h('button.primary', { type: 'button', disabled: !summary.fresh, onclick: () => {
         save()
+        const before = notes.list().length
         const added = notes.importNotes(backup)
         backup.free()
         close()
-        say(`Imported ${added === 1 ? '1 note' : `${added} notes`}.`)
+        say(added === notes.list().length - before ? `Imported ${howMany(added)}.` : `Imported ${added} ${added === 1 ? 'item' : 'items'}.`)
       } }, summary.action),
     )
   }

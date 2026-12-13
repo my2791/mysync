@@ -8,8 +8,8 @@
 //!
 //! What a site is told and what is signed is decided here, once: a device
 //! only asks who is holding it, and carries the answer to the system. The
-//! private key never leaves the core: no app is given it, and no file that
-//! is exported has it.
+//! private key stays inside the core in plaintext. Only a password-encrypted
+//! vault export can carry it between accounts.
 //!
 //! The count of sign-ins a passkey may keep is always zero, as it is for
 //! every passkey that lives on more than one device: two devices cannot
@@ -125,6 +125,13 @@ pub(crate) fn credential_id(fields: &Fields) -> Vec<u8> {
 /// Whether an entry of the vault is a passkey: it has a private key.
 pub(crate) fn is_one(fields: &Fields) -> bool {
     fields.get(KEY).and_then(Value::as_str).is_some_and(|key| !key.is_empty())
+}
+
+pub(crate) fn check_import(fields: &Fields) -> Result<()> {
+    let material = Material::read(fields)
+        .filter(|m| !m.rp_id.is_empty())
+        .ok_or_else(|| Error::Import("Invalid passkey in vault file.".into()))?;
+    signing_key(&material.key).map(|_| ())
 }
 
 fn encode(bytes: &[u8]) -> String {

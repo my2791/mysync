@@ -20,6 +20,7 @@ pub mod repos;
 pub mod ssh;
 pub mod tables;
 pub mod tasks;
+pub mod transfer;
 pub mod vault;
 #[cfg(target_arch = "wasm32")]
 mod wasm;

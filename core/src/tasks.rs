@@ -380,8 +380,8 @@ pub struct Typed {
 
 /// A task as a copy of all tasks holds it: what a person can read, and what
 /// it takes to make the same task again.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ExportedTask {
     id: String,
     title: String,
@@ -399,8 +399,8 @@ struct ExportedTask {
     updated: String,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ExportedRepeat {
     every: u32,
     unit: Unit,
@@ -409,19 +409,89 @@ struct ExportedRepeat {
     start: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExportedList {
     id: String,
     name: String,
     tasks: Vec<ExportedTask>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Exported {
-    format: &'static str,
+    format: String,
     version: u32,
     inbox: Vec<ExportedTask>,
     lists: Vec<ExportedList>,
+}
+
+/// Parse the complete file before offering any changes. List timestamps were
+/// never written by version 1, so a newly imported list starts today.
+pub fn read_tasks(file: &[u8], now: i64) -> Result<crate::transfer::AppFile> {
+    let invalid = || Error::Import("Choose an intact mytasks version 1 JSON export.".into());
+    let data: Exported = serde_json::from_slice(file).map_err(|_| invalid())?;
+    if data.format != "mytasks" || data.version != 1 {
+        return Err(invalid());
+    }
+    let mut items = BTreeMap::new();
+    let mut add = |id: String, kind: &str, fields: Value, created_at: i64, updated_at: i64| -> Result<()> {
+        if !crate::transfer::valid_id(&id) || items.contains_key(&id) {
+            return Err(invalid());
+        }
+        items.insert(
+            id,
+            Content {
+                kind: kind.into(),
+                fields: fields.as_object().ok_or_else(invalid)?.clone(),
+                created_at,
+                updated_at,
+                version: 1,
+                conflict_of: None,
+            },
+        );
+        Ok(())
+    };
+    let timestamp = |s: &str| crate::import::timestamp(s).filter(|&at| crate::export::iso(at) == s).ok_or_else(invalid);
+    let inbox = ExportedList { id: String::new(), name: String::new(), tasks: data.inbox };
+    for (n, list) in std::iter::once(inbox).chain(data.lists).enumerate() {
+        if n > 0 {
+            if list.name.trim().is_empty() {
+                return Err(invalid());
+            }
+            add(list.id.clone(), LIST, json!({"name":list.name}), now, now)?;
+        }
+        for t in list.tasks {
+            let mut fields = json!({"title":t.title,"notes":t.notes,"list":list.id});
+            for (key, value) in [(DUE, t.due), (FROM, t.from), (LAST_DONE, t.last_done)] {
+                if let Some(value) = value {
+                    day(&value)?;
+                    fields[key] = value.into();
+                }
+            }
+            if let Some(done) = t.done {
+                fields[DONE] = timestamp(&done)?.into();
+            }
+            if let Some(r) = t.repeat {
+                if !(1..=999).contains(&r.every) {
+                    return Err(invalid());
+                }
+                fields[REPEAT] = json!({"every":r.every,"unit":r.unit,"after_done":r.after_done});
+                if let Some(start) = r.start {
+                    day(&start)?;
+                    fields[REPEAT]["start"] = start.into();
+                }
+            }
+            if !t.after.is_empty() {
+                if t.after.iter().any(|id| !crate::transfer::valid_id(id) || id == &t.id) {
+                    return Err(invalid());
+                }
+                fields[AFTER] = t.after.into();
+            }
+            add(t.id, TASK, fields, timestamp(&t.created)?, timestamp(&t.updated)?)?;
+        }
+    }
+    Ok(crate::transfer::AppFile(items))
 }
 
 /// The soonest first, those without a day last; the older first among equals.
@@ -799,7 +869,7 @@ impl Replica {
                 .collect()
         };
         let exported = Exported {
-            format: "mytasks",
+            format: "mytasks".into(),
             version: 1,
             inbox: tasks_of(""),
             lists: self
@@ -1388,6 +1458,17 @@ mod tests {
         replica.trash_task(&binned, 5).unwrap();
 
         let text = replica.export_tasks_json();
+        let file = read_tasks(text.as_bytes(), 123).unwrap();
+        let mut restored = Replica::new(crate::crypto::generate_key().unwrap());
+        assert_eq!(file.apply(&mut restored).unwrap(), 5);
+        assert_eq!(restored.export_tasks_json(), text);
+        assert_eq!(file.apply(&mut restored).unwrap(), 0);
+        restored.save_task_list(Some(&home), "Changed", 234).unwrap();
+        assert!(file.summary(&restored).unwrap().facts.iter().any(|line| line.contains("Different items")));
+        assert_eq!(file.apply(&mut restored).unwrap(), 0);
+        assert_eq!(restored.get(&home).unwrap().content.fields["name"], "Changed");
+        assert!(read_tasks(text.replace("mytasks", "other").as_bytes(), 1).is_err());
+        assert!(read_tasks(text.replace(&paint, &rent).as_bytes(), 1).is_err());
         assert!(
             text.starts_with("{\n  \"format\": \"mytasks\",\n  \"version\": 1,\n  \"inbox\": [")
                 && text.ends_with("}\n")
