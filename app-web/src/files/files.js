@@ -79,7 +79,7 @@ export class Files {
     }
   }
 
-  // Await each write before fetching the next chunk. Pin and restore verify
+  // Await each write before fetching the next chunk. Pinning verifies
   // the same stream without retaining plaintext.
   async stream(data, { pin = false, signal, write } = {}) {
     const cache = globalThis.caches && await offline()
@@ -119,9 +119,9 @@ export class Files {
     return new Blob(parts, { type: data.mime })
   }
 
-  async downloadTo(data, output, progress) {
+  async downloadTo(data, output, progress, signal) {
     try {
-      await this.stream(data, { write: async (bytes, count) => {
+      await this.stream(data, { signal, write: async (bytes, count) => {
         await output.write(bytes)
         progress(count)
       } })

@@ -149,7 +149,12 @@ final class FilesModel: SyncedModel {
         let reader = try FileDownload(manifest: manifest)
         let chunks = try JSONDecoder().decode(LibraryItem.Manifest.self, from: Data(manifest.utf8)).chunks
         // Stage beside the destination so finishing needs no second full-size copy.
-        let partial = folder.appendingPathComponent(".\(UUID().uuidString).partial")
+        // A terminated download cannot clean up; clear what earlier ones left here.
+        for stale in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        where stale.lastPathComponent.hasPrefix(".mysync-") && stale.lastPathComponent.hasSuffix(".partial") {
+            try? FileManager.default.removeItem(at: stale)
+        }
+        let partial = folder.appendingPathComponent(".mysync-\(UUID().uuidString).partial")
         try Data().write(to: partial, options: .withoutOverwriting)
         defer { try? FileManager.default.removeItem(at: partial) }
         let file = try FileHandle(forWritingTo: partial)

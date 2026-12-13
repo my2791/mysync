@@ -208,16 +208,27 @@ async function openFiles(session) {
   }
   async function read(item) {
     if (item.data.size > bufferLimit && window.showSaveFilePicker) {
-      let handle
+      if (busy) throw Error('Wait for the current transfer to finish.')
+      busy = true
+      const controller = new AbortController()
+      const cancel = button('Cancel', () => controller.abort(), '.link')
       try {
-        handle = await window.showSaveFilePicker({ suggestedName: item.name })
+        let handle
+        try {
+          handle = await window.showSaveFilePicker({ suggestedName: item.name })
+        } catch (error) {
+          if (error.name === 'AbortError') return
+          throw error
+        }
+        await library.downloadTo(item.data, await handle.createWritable(), n => {
+          say('Downloading ' + item.name + ' · ' + size(n) + ' of ' + size(item.data.size))
+          message.append(' ', cancel)
+        }, controller.signal)
+        return say('Download complete.')
       } catch (error) {
-        if (error.name === 'AbortError') return
+        if (controller.signal.aborted) return say('Download cancelled.')
         throw error
-      }
-      await library.downloadTo(item.data, await handle.createWritable(),
-        n => say('Downloading ' + item.name + ' · ' + size(n) + ' of ' + size(item.data.size)))
-      return say('Download complete.')
+      } finally { busy = false }
     }
     if (item.data.size > 128 * 1024 ** 2)
       throw Error('For downloads over 128 MiB, use Chrome or Edge on desktop over HTTPS, or the iOS app.')
@@ -273,7 +284,7 @@ async function openFiles(session) {
             library.save(item, { name: fields.name, parent: fields.parent, favorite: fields.favorite })
             reveal(item.id)
           } else {
-            await library.stream(fields.data)
+            // Chunks are authenticated on every later read; no full download here.
             library.save(item, { data: fields.data })
           }
           d.close()
