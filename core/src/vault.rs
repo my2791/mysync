@@ -684,11 +684,15 @@ impl Replica {
     /// signs in: the username, or without one the email or the phone. What
     /// does not fit there is written on top of the notes, so nothing is lost.
     /// A passkey is not written: its key stays in the vault, and no other
-    /// password manager reads one from such a file.
+    /// password manager reads one from such a file. A final namespaced column
+    /// marks leading apostrophes added to keep spreadsheet programs from
+    /// interpreting a cell as a formula; importing this file removes them again.
     pub fn export_logins_csv(&self) -> String {
         let mut file = String::from(
-            "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n",
+            "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,",
         );
+        file.push_str(CSV_ESCAPE_COLUMN);
+        file.push('\n');
         for login in self.logins().into_iter().filter(|login| login.kind != PASSKEY) {
             let mut notes = String::new();
             for detail in login.details.iter().filter(|detail| !detail.value.is_empty()) {
@@ -712,6 +716,7 @@ impl Replica {
                 &login.account,
                 &login.password,
                 &login.totp,
+                CSV_ESCAPE_VERSION,
             ];
             file.push_str(&row.map(csv_cell).join(","));
             file.push('\n');
@@ -725,12 +730,35 @@ fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+const CSV_ESCAPE_COLUMN: &str = "mysync_csv_escape";
+const CSV_ESCAPE_VERSION: &str = "1";
+
 fn csv_cell(text: &str) -> String {
+    // Spreadsheet programs may ignore leading whitespace, control characters
+    // or a byte-order mark before deciding that a cell is a formula.
+    let first = text.chars().next();
+    let visible = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let formula = matches!(visible.chars().next(), Some('=' | '+' | '-' | '@'));
+    // Apostrophes are escaped too, reserving one as a reversible prefix.
+    let prefixed;
+    let text = if formula || first.is_some_and(char::is_control) || first == Some('\'') {
+        prefixed = format!("'{text}");
+        &prefixed
+    } else {
+        text
+    };
     if text.contains([',', '"', '\n', '\r']) || text.trim() != text {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {
         text.into()
     }
+}
+
+fn unescape_csv_cell(mut text: String, escaped: bool) -> String {
+    if escaped && text.starts_with('\'') {
+        text.remove(0);
+    }
+    text
 }
 
 /// What changed between two versions of a login, in words.
@@ -1134,9 +1162,14 @@ fn read_csv(text: &str) -> Result<LoginFile> {
     let totp = column(&["totp", "login_totp", "otpauth", "otp"]);
     let notes = column(&["notes", "note", "extra"]);
     let kind = column(&["type"]);
+    let escape = column(&[CSV_ESCAPE_COLUMN]);
     let mut file = LoginFile::default();
     for row in rows {
-        let cell = |at: Option<usize>| at.and_then(|at| row.get(at)).cloned().unwrap_or_default();
+        let escaped = escape.and_then(|at| row.get(at)).map(String::as_str) == Some(CSV_ESCAPE_VERSION);
+        // An unmarked third-party file keeps a leading apostrophe as data.
+        let cell = |at: Option<usize>| {
+            unescape_csv_cell(at.and_then(|at| row.get(at)).cloned().unwrap_or_default(), escaped)
+        };
         // Bitwarden's file also lists secure notes; other files have no such column.
         let kind = cell(kind).trim().to_lowercase();
         if matches!(kind.as_str(), "note" | "securenote") {
@@ -1356,15 +1389,47 @@ mod tests {
                 7,
             )
             .unwrap();
+        replica
+            .save_login(
+                None,
+                &Typed { notes: "=formula-like note".into(), ..typed("@Work", "+ann", "-secret", "=site.example") },
+                7,
+            )
+            .unwrap();
         let exported = replica.export_logins_csv();
+        assert!(exported.lines().next().unwrap().ends_with(",mysync_csv_escape"));
+        for prefixed in ["'@Work", "'=formula-like note", "'=site.example", "'+ann", "'-secret"] {
+            assert!(exported.contains(prefixed));
+        }
         let mut other = self::replica();
         let back = read_logins(exported.as_bytes()).unwrap();
-        assert_eq!(other.import_logins(&back, 8).unwrap(), 2);
+        assert_eq!(other.import_logins(&back, 8).unwrap(), 3);
         let plain = |replica: &Replica| -> Vec<_> {
             replica.logins().into_iter().map(|l| (l.name, l.username, l.password, l.url, l.totp, l.notes)).collect()
         };
         assert_eq!(plain(&other), plain(&replica));
-        assert_eq!(replica.login_import_summary(&back).facts, ["2 are already here and will be left alone."]);
+        assert_eq!(replica.login_import_summary(&back).facts, ["3 are already here and will be left alone."]);
+    }
+
+    #[test]
+    fn csv_formula_prefixes_are_inert_and_reversible() {
+        for value in [
+            "=formula",
+            "+formula",
+            "-formula",
+            "@formula",
+            " =formula",
+            "\tformula",
+            "\rformula",
+            "\nformula",
+            "\u{feff}=formula",
+            "'=literal",
+        ] {
+            let rows = csv_rows(&format!("value\n{}\n", csv_cell(value)));
+            assert_eq!(rows[1][0], format!("'{value}"));
+            assert_eq!(unescape_csv_cell(rows[1][0].clone(), true), value);
+        }
+        assert_eq!(unescape_csv_cell("'=literal".into(), false), "'=literal");
     }
 
     #[test]
