@@ -289,8 +289,7 @@ fn sessions_from_before_the_list_stay_signed_in_and_get_listed() {
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
-            "ALTER TABLE users DROP COLUMN totp_pending_at;
-             ALTER TABLE sessions DROP COLUMN id;
+            "ALTER TABLE sessions DROP COLUMN id;
              ALTER TABLE sessions DROP COLUMN device;
              ALTER TABLE sessions DROP COLUMN last_used_at;
              PRAGMA user_version = 1;",
@@ -369,11 +368,12 @@ async fn two_step_sign_in_asks_for_a_code_that_works_once() {
     let (_, account) = call(&app, "GET", "/v1/account", Some(&token), Value::Null).await;
     assert_eq!(account, json!({ "username": "ada", "two_step": false, "items": 0 }));
 
-    // A stolen session cannot create a pending secret without the current password.
-    assert_eq!(
-        call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(9)).await.0,
-        StatusCode::UNAUTHORIZED
-    );
+    // A session alone, as somebody could have taken it, does not start it: the password is asked for.
+    assert_eq!(call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(9)).await.0, StatusCode::UNAUTHORIZED);
+    // An app from before that sends none, and is told what to do about it.
+    let (status, body) = call(&app, "POST", "/v1/totp/setup", Some(&token), json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "the current password is needed for this: update this app");
     assert_eq!(
         call(&app, "POST", "/v1/totp/enable", Some(&token), json!({ "code": "000000" })).await.0,
         StatusCode::BAD_REQUEST
@@ -413,6 +413,58 @@ async fn two_step_sign_in_asks_for_a_code_that_works_once() {
     assert!(!store.totp_reset("ada").unwrap());
 }
 
+/// A secret that waits for its first code counts only if it was made after
+/// the password was given, and not long ago.
+#[test]
+fn a_secret_waiting_for_its_code_must_be_recent_and_made_with_the_password() {
+    use mysync_server::store::StoreError;
+    use mysync_server::totp::code;
+    let dir = std::env::temp_dir().join(format!("mysync-pending-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mysync.sqlite");
+    let store = Store::open(&path, Registration::Open).unwrap();
+    store.register(&serde_json::from_value(registration("ada", &[1; 32])).unwrap()).unwrap();
+    let token = store.login(&serde_json::from_value(credentials("ada", 1)).unwrap()).unwrap().token;
+    let user = store.authenticate(&token).unwrap();
+    let auth_key = crypto::encode(&[1; 32]);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let plant = |pending: Vec<u8>| db.execute("UPDATE users SET totp_pending = ?1", [pending]).unwrap();
+    let stored = || db.query_row("SELECT totp_pending FROM users", [], |r| r.get::<_, Option<Vec<u8>>>(0)).unwrap();
+    let started_again = Err(StoreError::Invalid("setting up two-step sign-in took too long: start again"));
+
+    // What a server from before stored: the bare secret, which a session
+    // alone could put there. Its code turns nothing on, and it is cleared.
+    let theirs = [7u8; 20];
+    plant(theirs.to_vec());
+    assert_eq!(store.totp_enable(user, &code(&theirs, step_now())), started_again);
+    assert_eq!(stored(), None);
+    assert!(!store.account(user).unwrap().1);
+
+    // Made with the password, but more than ten minutes ago.
+    store.totp_setup(user, &auth_key).unwrap();
+    let mut old = stored().unwrap();
+    let secret = old[9..].to_vec();
+    let made = i64::from_be_bytes(old[1..9].try_into().unwrap());
+    old[1..9].copy_from_slice(&(made - 11 * 60 * 1000).to_be_bytes());
+    plant(old.clone());
+    assert_eq!(store.totp_enable(user, &code(&secret, step_now())), started_again);
+    // One that claims to be from the future is no better.
+    old[1..9].copy_from_slice(&(made + 60 * 60 * 1000).to_be_bytes());
+    plant(old);
+    assert_eq!(store.totp_enable(user, &code(&secret, step_now())), started_again);
+
+    // In time, it works; a wrong code meanwhile leaves it waiting.
+    let (text, _) = store.totp_setup(user, &auth_key).unwrap();
+    let secret = stored().unwrap()[9..].to_vec();
+    assert_eq!(text.len(), 32);
+    assert_eq!(store.totp_enable(user, "000000"), Err(StoreError::WrongCode));
+    assert_eq!(store.totp_enable(user, &code(&secret, step_now())), Ok(()));
+    assert!(store.account(user).unwrap().1);
+    assert_eq!(stored(), None);
+    drop((db, store));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn two_step_sign_in_can_be_turned_off_with_a_code() {
     use mysync_server::totp::code;
@@ -422,10 +474,7 @@ async fn two_step_sign_in_can_be_turned_off_with_a_code() {
     let secret = secret_of(&setup);
     let step = step_now();
     call(&app, "POST", "/v1/totp/enable", Some(&token), json!({ "code": code(&secret, step) })).await;
-    assert_eq!(
-        call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(1)).await.0,
-        StatusCode::BAD_REQUEST
-    );
+    assert_eq!(call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(1)).await.0, StatusCode::BAD_REQUEST);
     let off = |code: String| json!({ "code": code });
     assert_eq!(
         call(&app, "POST", "/v1/totp/disable", Some(&token), off(code(&secret, step))).await.0,

@@ -322,6 +322,8 @@ async fn password(
 
 #[derive(Deserialize)]
 struct PasswordProofRequest {
+    /// Left out by an app from before it was asked for; that app is told so.
+    #[serde(default)]
     auth_key: String,
 }
 
