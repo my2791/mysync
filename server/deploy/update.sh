@@ -9,6 +9,7 @@
 # to answer. If it doesn't within 30s, the old binary is put back.
 # run.sh must be running: it starts the new binary after the restart.
 set -eu
+# The database, its backups and the settings are the server's alone to read.
 umask 077
 REPO="${MYSYNC_REPO:-my2791/mysync}"
 # Natively on myos (no Linux layer) everything is under /data/mysync, and the
@@ -27,30 +28,6 @@ FILE="mysync-$KIND-$(uname -m)"
 
 say() { echo "update: $*"; }
 die() { echo "update: $*" >&2; exit 1; }
-private_file() {
-  path=$1
-  if [ -e "$path" ] || [ -L "$path" ]; then
-    [ -f "$path" ] && [ ! -L "$path" ] || die "expected a regular file at $path"
-    chmod 600 "$path" || die "cannot make $path private"
-  fi
-}
-secure_data() {
-  mkdir -p "$DATA" || die "cannot create $DATA"
-  [ -d "$DATA" ] && [ ! -L "$DATA" ] || die "expected a directory at $DATA"
-  chmod 700 "$DATA" || die "cannot make $DATA private"
-  for file in "$DATA/env" "$DATA/mysync.sqlite" "$DATA/mysync.sqlite-wal" \
-    "$DATA/mysync.sqlite-shm" "$DATA/mysync.sqlite-journal" "$DATA/mysync.log" "$PIDFILE"; do
-    private_file "$file"
-  done
-  if [ -e "$BACKUPS" ] || [ -L "$BACKUPS" ]; then
-    [ -d "$BACKUPS" ] && [ ! -L "$BACKUPS" ] || die "expected a directory at $BACKUPS"
-    chmod 700 "$BACKUPS" || die "cannot make $BACKUPS private"
-    for file in "$BACKUPS"/*; do
-      [ -e "$file" ] || [ -L "$file" ] || continue
-      private_file "$file"
-    done
-  fi
-}
 # fetch FILE URL: wget where there is one (Alpine), else curl (myos).
 fetch() {
   if command -v wget >/dev/null 2>&1; then
@@ -60,7 +37,18 @@ fetch() {
   fi
 }
 
-secure_data
+# What an earlier version left open to the machine's other users is closed:
+# the backups are whole copies of the database.
+private() {
+  mode=$1; shift
+  for path do
+    [ -e "$path" ] || continue
+    chmod "$mode" "$path" 2>/dev/null || say "$path can be read by other users, and that could not be changed"
+  done
+}
+private 700 "$DATA" "$BACKUPS"
+private 600 "$DATA/env" "$DATA"/mysync.sqlite* "$DATA/mysync.log" "$PIDFILE" "$BACKUPS"/*
+
 [ -f "$DATA/env" ] && { set -a; . "$DATA/env"; set +a; }
 export MYSYNC_DATA="${MYSYNC_DATA:-$DATA/mysync.sqlite}"
 LISTEN="${MYSYNC_LISTEN:-127.0.0.1:8080}"
@@ -135,7 +123,6 @@ say "installed: $current"
 say "latest:    $latest"
 
 mkdir -p "$BACKUPS"
-chmod 700 "$BACKUPS"
 backup="$BACKUPS/mysync-$(date +%Y%m%d-%H%M%S).sqlite"
 "$APP/mysync" backup "$backup" >/dev/null || { rm -f mysync.new; die "database backup failed; nothing was changed"; }
 say "database backed up to $backup"

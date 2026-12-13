@@ -36,9 +36,13 @@ EOF
 chmod 600 $A/var/lib/mysync/env
 ```
 
-Keep these paths owned by the account that runs mysync. On conventional
-Linux, use a dedicated unprivileged service account for `run.sh` and
-`update.sh`; the myos examples require root to enter its Linux layer.
+The database holds what signs your account in, and the settings may hold
+an API key: they are the server's alone to read. The server makes its
+database and its copies that way (mode 600) whatever the machine's umask,
+and `run.sh` and `update.sh` do the same for the settings, the log and the
+directory. Files an earlier version left readable by the machine's other
+users are closed the next time they are used. On a Linux with other users,
+run `run.sh` and `update.sh` as a user of their own rather than as root.
 
 `MYSYNC_ORIGINS` is the address the web app is served from (without a path);
 only pages from there may talk to the server from a browser.
@@ -125,10 +129,11 @@ All data is `/var/lib/mysync/mysync.sqlite`. For a consistent copy while the
 server runs:
 
 ```sh
-linux --root /data/alpine sh -c 'umask 077; MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/mysync/mysync backup /var/lib/mysync/copy.sqlite'
+linux --root /data/alpine sh -c 'MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/mysync/mysync backup /var/lib/mysync/copy.sqlite'
 ```
 
-The command replaces the copy that was there, so it can run on a schedule.
+The command replaces the copy that was there, so it can run on a schedule. The copy
+is, like the database, readable by the server's user only.
 Copy that file off the machine regularly. It holds only encrypted data, but
 without it and without a device that still has the notes, they are gone.
 
@@ -198,7 +203,7 @@ A backup run by hand or on a schedule needs the settings the same way to be
 able to report its failure:
 
 ```sh
-sh -c 'umask 077; set -a; . /data/mysync/data/env; MYSYNC_DATA=/data/mysync/data/mysync.sqlite /data/mysync/mysync backup FILE'
+sh -c 'set -a; . /data/mysync/data/env; MYSYNC_DATA=/data/mysync/data/mysync.sqlite /data/mysync/mysync backup FILE'
 ```
 
 The server sends with `curl`, which myos has. In the Alpine root, install

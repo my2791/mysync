@@ -15,13 +15,16 @@ fn private_dir(path: &Path) -> io::Result<()> {
         dir.mode(0o700);
     }
     dir.recursive(true).create(path)?;
-    if !fs::symlink_metadata(path)?.file_type().is_dir() {
-        return Err(io::Error::other(format!("expected a directory at {}", path.display())));
-    }
+    // One made before, or by hand, holds the same credentials.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o700)) {
+            eprintln!(
+                "{} can be read by other users of this machine, and that could not be changed: {e}",
+                path.display()
+            );
+        }
     }
     Ok(())
 }
