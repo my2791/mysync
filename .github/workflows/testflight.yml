@@ -15,8 +15,8 @@ on:
       app:
         description: Which app
         type: choice
-        default: all five
-        options: [all five, Mysync, Myvault, Mytasks, Mycontacts, Myrepos]
+        default: all six
+        options: [all six, Mysync, Myvault, Mytasks, Mycontacts, Myrepos, Myfiles]
 
 permissions:
   contents: read
@@ -60,7 +60,7 @@ jobs:
           export ASC_KEY_PATH="$RUNNER_TEMP/asc.p8"
           printf '%s\n' "$ASC_KEY_P8" > "$ASC_KEY_PATH"
           trap 'rm -f "$ASC_KEY_PATH"' EXIT
-          if [ "$APP" = "all five" ]; then
+          if [ "$APP" = "all six" ]; then
             sh scripts/testflight.sh upload
           else
             sh scripts/testflight.sh upload "$APP"
