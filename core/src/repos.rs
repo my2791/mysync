@@ -195,6 +195,12 @@ fn host(typed: &str, provider: &str) -> Result<String> {
     if !plain || (scheme != "https" && scheme != "http") {
         return Err(Error::Refused(format!("“{typed}” is not an address; one is written like gitlab.example.org")));
     }
+    let secure = scheme == "https";
+    #[cfg(debug_assertions)]
+    let secure = secure || (scheme == "http" && loopback(name));
+    if !secure {
+        return Err(Error::Refused(format!("“{typed}” is not a secure address; use HTTPS")));
+    }
     // The API of github.com is on a name of its own; whatever way its
     // address was typed, it is the one site.
     let name = if provider == GITHUB && (name == "www.github.com" || name == "api.github.com") {
@@ -203,6 +209,33 @@ fn host(typed: &str, provider: &str) -> Result<String> {
         name
     };
     Ok(format!("{scheme}://{name}"))
+}
+
+/// Plain HTTP is useful only for a development provider on this machine.
+#[cfg(debug_assertions)]
+fn loopback(name: &str) -> bool {
+    let bracketed = name.strip_prefix('[').and_then(|name| name.split_once(']')).map(|(name, _)| name);
+    let name = if let Some(name) = bracketed {
+        name
+    } else {
+        name.split_once(':').map_or(name, |(name, _)| name)
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
+}
+
+/// Checks hosts read from older stored accounts as well as newly typed ones.
+pub(crate) fn checked_host(value: &str) -> Result<&str> {
+    let (scheme, rest) = value.split_once("://").unwrap_or_default();
+    let name = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let secure = scheme.eq_ignore_ascii_case("https");
+    #[cfg(debug_assertions)]
+    let secure = secure || (scheme.eq_ignore_ascii_case("http") && loopback(name));
+    if secure {
+        Ok(value)
+    } else {
+        Err(Error::Refused("a repository account needs an HTTPS address".into()))
+    }
 }
 
 impl RepoAccount {
@@ -220,11 +253,12 @@ impl RepoAccount {
     }
 
     /// Where its questions are sent.
-    fn endpoint(&self) -> String {
+    fn endpoint(&self) -> Result<String> {
+        checked_host(&self.host)?;
         if self.provider == GITHUB && self.host == own_site(GITHUB) {
-            "https://api.github.com/graphql".into()
+            Ok("https://api.github.com/graphql".into())
         } else {
-            format!("{}/api/graphql", self.host)
+            Ok(format!("{}/api/graphql", self.host))
         }
     }
 }
@@ -548,7 +582,7 @@ impl Replica {
         let body = json!({ "query": query, "variables": { "first": first, "after": after } });
         Ok(Request {
             method: "POST",
-            url: account.endpoint(),
+            url: account.endpoint()?,
             token: Some(text(&item, "token")),
             body: Some(body.to_string()),
         })
@@ -646,6 +680,10 @@ mod tests {
         assert!(replica.save_repo_account(None, &typed("gitlab", "", "", ""), 1).is_err());
         assert!(replica.save_repo_account(None, &typed("gitlab", "not an address", "", "t"), 1).is_err());
         assert!(replica.save_repo_account(None, &typed("gitlab", "ftp://git.example.org", "", "t"), 1).is_err());
+        assert!(replica.save_repo_account(None, &typed("gitlab", "http://git.example.org", "", "t"), 1).is_err());
+        assert!(replica.save_repo_account(None, &typed("gitlab", "http://192.168.1.5", "", "t"), 1).is_err());
+        assert!(checked_host("http://git.example.org").is_err());
+        assert_eq!(checked_host("https://git.example.org").unwrap(), "https://git.example.org");
 
         let own =
             replica.save_repo_account(None, &typed("gitlab", "https://Git.Example.org/ada/", "", "t"), 1).unwrap();
@@ -654,12 +692,30 @@ mod tests {
         assert!(replica.save_repo_account(None, &typed("gitlab", "", "", "t"), 1).is_err());
         let second = replica.save_repo_account(None, &typed("gitlab", "", "Backup", "t"), 1).unwrap();
         assert_eq!(replica.repos_request(&second, None).unwrap().url, "https://gitlab.com/api/graphql");
-        let work = replica.save_repo_account(None, &typed("github", "http://127.0.0.1:8080", "Work", "t"), 1).unwrap();
-        assert_eq!(replica.repos_request(&work, None).unwrap().url, "http://127.0.0.1:8080/api/graphql");
+        #[cfg(debug_assertions)]
+        {
+            let work =
+                replica.save_repo_account(None, &typed("github", "http://127.0.0.1:8080", "Work", "t"), 1).unwrap();
+            assert_eq!(replica.repos_request(&work, None).unwrap().url, "http://127.0.0.1:8080/api/graphql");
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(checked_host("http://127.0.0.1:8080").is_err());
+            assert!(
+                replica.save_repo_account(None, &typed("github", "http://127.0.0.1:8080", "Local", "t"), 1).is_err()
+            );
+        }
+        let secure = replica
+            .save_repo_account(None, &typed("github", "https://127.0.0.1:8443", "Secure", "t"), 1)
+            .unwrap();
+        assert_eq!(replica.repos_request(&secure, None).unwrap().url, "https://127.0.0.1:8443/api/graphql");
         let site = replica.save_repo_account(None, &typed("github", "api.github.com", "Site", "t"), 1).unwrap();
         assert_eq!(replica.repos_request(&site, None).unwrap().url, "https://api.github.com/graphql");
         let names: Vec<String> = replica.repo_accounts().into_iter().map(|account| account.name).collect();
-        assert_eq!(names, ["Backup", "GitLab", "Site", "Work"]);
+        #[cfg(debug_assertions)]
+        assert_eq!(names, ["Backup", "GitLab", "Secure", "Site", "Work"]);
+        #[cfg(not(debug_assertions))]
+        assert_eq!(names, ["Backup", "GitLab", "Secure", "Site"]);
     }
 
     #[test]

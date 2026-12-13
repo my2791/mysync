@@ -41,6 +41,19 @@ final class MysyncCoreTests: XCTestCase {
         }
     }
 
+    func testCredentialURLsRequireSecureTransport() {
+        XCTAssertNotNil(credentialURL("https://sync.example.org"))
+        XCTAssertNil(credentialURL("http://192.168.1.5:3000"))
+        XCTAssertNil(credentialURL("http://sync.local"))
+        #if DEBUG
+        XCTAssertNotNil(credentialURL("http://127.0.0.1:3000"))
+        XCTAssertNotNil(credentialURL("http://[::1]:3000"))
+        #else
+        XCTAssertNil(credentialURL("http://127.0.0.1:3000"))
+        XCTAssertNil(credentialURL("http://[::1]:3000"))
+        #endif
+    }
+
     /// The whole life of an account, against a real server: set
     /// MYSYNC_TEST_SERVER to the address of one that takes new accounts.
     func testTwoDevicesAgainstARealServer() async throws {
