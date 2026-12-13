@@ -314,11 +314,14 @@ pub struct FileUpload(crate::files::Manifest);
 #[wasm_bindgen]
 impl FileUpload {
     #[wasm_bindgen(constructor)]
-    pub fn new(size: usize, mime: String) -> JsResult<FileUpload> {
+    pub fn new(size: u64, mime: String) -> JsResult<FileUpload> {
         Ok(Self(crate::files::Manifest::new(size, mime)?))
     }
     pub fn push(&mut self, bytes: &[u8]) -> JsResult<Vec<u8>> {
         Ok(self.0.push(bytes)?)
+    }
+    pub fn last_hash(&self) -> Option<String> {
+        self.0.chunks.last().cloned()
     }
     pub fn manifest(&self) -> JsResult<String> {
         to_json(&self.0)
@@ -326,14 +329,27 @@ impl FileUpload {
 }
 
 #[wasm_bindgen]
-pub fn file_chunk(manifest: &str, index: usize, bytes: &[u8]) -> JsResult<Vec<u8>> {
-    let m: crate::files::Manifest = serde_json::from_str(manifest)?;
-    m.validate()?;
-    Ok(m.read(index, bytes)?)
+pub struct FileDownload(crate::files::Manifest);
+
+#[wasm_bindgen]
+impl FileDownload {
+    #[wasm_bindgen(constructor)]
+    pub fn new(manifest: &str) -> JsResult<FileDownload> {
+        let m: crate::files::Manifest = serde_json::from_str(manifest)?;
+        m.validate()?;
+        Ok(Self(m))
+    }
+
+    pub fn read(&self, index: usize, bytes: &[u8]) -> JsResult<Vec<u8>> {
+        Ok(self.0.read(index, bytes)?)
+    }
 }
 
 #[wasm_bindgen]
 impl Replica {
+    pub fn file_manifest(&self, id: &str, key: &str) -> JsResult<String> {
+        to_json(&self.0.file_manifest(id, key)?)
+    }
     pub fn files(&self) -> JsResult<String> {
         to_json(&self.0.files())
     }

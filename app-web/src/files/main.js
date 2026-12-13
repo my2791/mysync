@@ -8,10 +8,15 @@ import { claimTab, releaseTab } from '../tab.js'
 import { updateNotice } from '../update.js'
 import { hierarchy } from './tree.js'
 import { previewPane } from './preview.js'
-import { Files } from './files.js'
+import { Files, bufferLimit } from './files.js'
 import { Synced } from '../sync.js'
 
-const size = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.ceil(n / 1024) + ' KiB' : (n / 1048576).toFixed(1) + ' MiB'
+function size(n) {
+  if (n < 1024) return n + ' B'
+  if (n < 1024 ** 2) return Math.ceil(n / 1024) + ' KiB'
+  if (n < 1024 ** 3) return (n / 1024 ** 2).toFixed(1) + ' MiB'
+  return (n / 1024 ** 3).toFixed(2) + ' GiB'
+}
 const app = 'myfiles'
 // Capture entries during the drop event, before the browser clears the transfer.
 async function droppedItems(transfer) {
@@ -65,7 +70,24 @@ function login(last, notice) {
 async function openFiles(session) {
   const { records, model } = await openStored(Synced, session, app, 'files')
   const library = new Files(model)
-  let parent = '', selectedId = '', busy = false, flat = false, tree
+  let parent = '', selectedId = '', busy = false, flat = false
+  let items, tree, refreshTimer, stale = true
+  function refreshTree() {
+    if (!stale) return
+    items = library.list()
+    tree = hierarchy(items)
+    stale = false
+  }
+  function changed(event) {
+    stale = true
+    pending()
+    // Batch folder creation and uploads without rebuilding the list per file.
+    if (!busy || event.type === 'synced') return render()
+    refreshTimer ??= setTimeout(() => {
+      refreshTimer = undefined
+      if (stale && !model.stopped) render()
+    }, 500)
+  }
   const expanded = new Set()
   let scope = ''
   const localOnly = h('input', { type: 'checkbox', onchange: () => {
@@ -112,14 +134,14 @@ async function openFiles(session) {
   }
   function reveal(id) {
     scope = ''
-    tree = hierarchy(library.list())
+    refreshTree()
     const item = tree.byId.get(id)
     filter.value = item?.trashed ? 'Recycle bin' : 'All files'
     search.value = ''
     parent = item?.folder ? id : tree.parents.get(id) || ''
     selectedId = item && (!item.folder || item.trashed) ? id : ''
     for (const f of tree.path(parent)) expanded.add(f.id)
-    render()
+    render(id)
     list.querySelector('.selected')?.scrollIntoView({ block: 'nearest' })
   }
   function edit(item, destination = parent) {
@@ -169,6 +191,8 @@ async function openFiles(session) {
       if (!entries.length) return say('No files selected.')
       reveal(folders.size ? folders.values().next().value : last)
       await model.writes
+      // A sync already under way began before this save and cannot carry it.
+      while (model.syncing) await new Promise(resolve => model.addEventListener('status', resolve, { once: true }))
       await model.syncNow()
       say(model.unsent ? 'Waiting for metadata sync. Keep this tab open.' : 'Upload complete.')
     } catch (error) {
@@ -185,6 +209,31 @@ async function openFiles(session) {
     input.click()
   }
   async function read(item) {
+    if (item.data.size > bufferLimit && window.showSaveFilePicker) {
+      if (busy) throw Error('Wait for the current transfer to finish.')
+      busy = true
+      const controller = new AbortController()
+      const cancel = button('Cancel', () => controller.abort(), '.link')
+      try {
+        let handle
+        try {
+          handle = await window.showSaveFilePicker({ suggestedName: item.name })
+        } catch (error) {
+          if (error.name === 'AbortError') return
+          throw error
+        }
+        await library.downloadTo(item.data, await handle.createWritable(), n => {
+          say('Downloading ' + item.name + ' · ' + size(n) + ' of ' + size(item.data.size))
+          message.append(' ', cancel)
+        }, controller.signal)
+        return say('Download complete.')
+      } catch (error) {
+        if (controller.signal.aborted) return say('Download cancelled.')
+        throw error
+      } finally { busy = false }
+    }
+    if (item.data.size > 128 * 1024 ** 2)
+      throw Error('For downloads over 128 MiB, use Chrome or Edge on desktop over HTTPS, or the iOS app.')
     const url = URL.createObjectURL(await library.read(item.data))
     h('a', { download: item.name, href: url }).click()
     setTimeout(() => URL.revokeObjectURL(url), 60000)
@@ -237,7 +286,7 @@ async function openFiles(session) {
             library.save(item, { name: fields.name, parent: fields.parent, favorite: fields.favorite })
             reveal(item.id)
           } else {
-            await library.read(fields.data)
+            // Chunks are authenticated on every later read; no full download here.
             library.save(item, { data: fields.data })
           }
           d.close()
@@ -260,7 +309,7 @@ async function openFiles(session) {
       action(item.favorite ? 'Remove favorite' : 'Add favorite', () => library.save(item, { favorite: !item.favorite })),
       !item.folder && action('Upload new version', () => pick(item)),
       action('Version history', () => history(item)),
-      !item.folder && action('Keep offline', async () => { await library.read(item.data, true); say('This version is saved in this browser.') }),
+      !item.folder && action('Keep offline', async () => { await library.stream(item.data, { pin: true }); say('This version is saved in this browser.') }),
       !item.folder && action('Remove offline copy', async () => { await library.removeOffline(item.data); say('Local copy removed.') }),
       action('Copy link', async () => { await navigator.clipboard.writeText(new URL('./#' + item.id, location.href).href); say('Link copied. Sign-in required.') }),
       action('Move to bin', () => {
@@ -332,9 +381,10 @@ async function openFiles(session) {
       name, isFolder && options)
   }
 
-  function render() {
-    const items = library.list()
-    tree = hierarchy(items)
+  let page = 0, lastView
+  const pageSize = 200
+  function render(focusId) {
+    refreshTree()
     const link = location.hash.slice(1)
     if (link && tree.byId.has(link)) {
       window.history.replaceState(null, '', location.pathname)
@@ -368,8 +418,22 @@ async function openFiles(session) {
     const locationPath = tree.path(parent)
     trail.replaceChildren(button('Root', () => reveal(''), '.link'),
       ...locationPath.flatMap(f => [' / ', button(f.name, () => reveal(f.id), '.link')]))
-    const scroll = list.scrollTop
-    list.replaceChildren(...rows.map(row))
+    const key = JSON.stringify([query, view, scope])
+    const scroll = key === lastView ? list.scrollTop : 0
+    if (key !== lastView) page = 0
+    lastView = key
+    if (typeof focusId === 'string') page = Math.max(0, Math.floor(rows.findIndex(r => r.item.id === focusId) / pageSize))
+    page = Math.min(page, Math.max(0, Math.ceil(rows.length / pageSize) - 1))
+    const start = page * pageSize
+    function turn(delta) {
+      page += delta
+      render()
+      list.scrollTop = 0
+    }
+    list.replaceChildren(...rows.slice(start, start + pageSize).map(row))
+    if (page) list.prepend(h('li', {}, button('Previous ' + pageSize, () => turn(-1))))
+    if (start + pageSize < rows.length)
+      list.append(h('li', {}, button('Next ' + Math.min(pageSize, rows.length - start - pageSize), () => turn(1))))
     if (!rows.length) list.append(h('li.none', {}, model.fetching ? 'Syncing files…' : query ?
       'No matches.' : view === 'All files' ? 'Drop files here or choose Upload.' : 'Nothing here yet.'))
     list.scrollTop = scroll
@@ -406,6 +470,7 @@ async function openFiles(session) {
   h('div.empty', {}, h('p', {}, 'No file selected.'), button('Upload a file', () => pick(), '.primary')),
   message)
   const close = async () => {
+    clearTimeout(refreshTimer)
     preview.clear()
     model.stop()
     releaseTab()
@@ -413,9 +478,9 @@ async function openFiles(session) {
     records.close()
   }
   const pending = () => setUnsent(app, model.unsent)
-  model.addEventListener('change', () => { render(); pending() })
+  model.addEventListener('change', changed)
   model.addEventListener('status', pending)
-  model.addEventListener('synced', () => { render(); pending() })
+  model.addEventListener('synced', changed)
   model.addEventListener('fetching', render)
   model.addEventListener('signedout', async () => { await close(); leaveSignedOut(app, session) })
   window.addEventListener('beforeunload', event => { if (busy) event.preventDefault() })
