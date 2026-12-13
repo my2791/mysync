@@ -30,6 +30,10 @@ struct VaultSettingsView: View {
                         Label(done, systemImage: "checkmark.circle.fill").foregroundStyle(Color.mysync)
                     }
                 }
+                PlainJsonExport(title: "Save full vault as JSON", filename: "myvault",
+                                warning: "Anyone with this file can read your passwords and use your passkeys, SSH private keys and one-time code secrets. It includes all active vault entries.") {
+                    vault.replica.exportVaultJson()
+                }
                 Section {
                     Button { choosingFile = true } label: {
                         Label("Import logins", systemImage: "square.and.arrow.down")

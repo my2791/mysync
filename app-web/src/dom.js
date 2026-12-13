@@ -11,3 +11,10 @@ export function h(spec, props = {}, ...children) {
   element.append(...children.flat().filter((child) => child != null && child !== false))
   return element
 }
+
+/** The caller confirms before reading any secrets out of the replica. */
+export function saveJson(name, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
+  h('a', { href: url, download: `${name}-${new Date().toISOString().slice(0, 10)}.json` }).click()
+  setTimeout(() => URL.revokeObjectURL(url), 60000)
+}

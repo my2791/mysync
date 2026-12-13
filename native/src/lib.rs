@@ -1639,6 +1639,14 @@ impl Replica {
         lock(&self.0).export_logins_csv()
     }
 
+    pub fn export_vault_json(&self) -> String {
+        lock(&self.0).export_vault_json()
+    }
+
+    pub fn export_repo_accounts_json(&self) -> String {
+        lock(&self.0).export_repo_accounts_json()
+    }
+
     /// Every passkey that is not in the bin.
     pub fn passkeys(&self) -> Vec<Passkey> {
         let passkeys = lock(&self.0).passkeys();

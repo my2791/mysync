@@ -620,6 +620,10 @@ mod tests {
             ("GitHub", "https://github.com", "github")
         );
         assert!(!serde_json::to_string(&accounts).unwrap().contains("ghp_one"));
+        let file: serde_json::Value = serde_json::from_str(&replica.export_repo_accounts_json()).unwrap();
+        assert_eq!(file["accounts"][0]["token"], "ghp_one");
+        assert_eq!(file["accounts"][0]["host"], "https://github.com");
+        assert!(!replica.export_vault_json().contains("ghp_one"));
         let request = replica.repos_request(&id, None).unwrap();
         assert_eq!(request.url, "https://api.github.com/graphql");
         assert_eq!(request.token.as_deref(), Some("ghp_one"));

@@ -42,7 +42,6 @@ struct SettingsView: View {
                     } label: {
                         Label("Export all notes", systemImage: "square.and.arrow.up")
                     }
-                    .disabled(notes.notes.isEmpty)
                     Button { choosingBackup = true } label: {
                         Label("Import from Standard Notes", systemImage: "square.and.arrow.down")
                     }
@@ -53,7 +52,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Backup")
                 } footer: {
-                    Text("The export is a zip with one Markdown file per note, readable without mysync; keep one somewhere that is not this device or your server. To import, choose a decrypted Standard Notes backup: the zip, or the “Standard Notes Backup and Import File.txt” inside it.")
+                    Text("The unencrypted ZIP includes Markdown notes and a JSON file for saved searches and typing settings. To import, choose a decrypted Standard Notes backup.")
                 }
                 Section {
                     NavigationLink {

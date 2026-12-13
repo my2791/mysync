@@ -1,6 +1,6 @@
 import { signIn } from '../account.js'
 import { signInForm } from '../account-forms.js'
-import { h } from '../dom.js'
+import { h, saveJson } from '../dom.js'
 import { accountSetting, appMenu } from '../menu.js'
 import { leaveSignedOut, openStored, show, showTakenOver, startApp, statusButton } from '../shell.js'
 import { saveSession, setUnsent } from '../storage.js'
@@ -422,6 +422,14 @@ async function openRepos(session) {
       h('header.bar', {}, h('strong', {}, 'Settings'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')),
       h('div.body', {},
         h('div.option', {}, h('span', {}, h('strong', {}, 'Accounts'), h('span.hint', {}, 'Your accounts with GitHub and GitLab are in the list on the left; choose one to change its name or its token, or to remove it. The repositories are read from your own device, straight from GitHub and GitLab; what they last said is kept in this browser, encrypted, so that the list is there at once the next time.'))),
+        h('hr'),
+        h('div.option', {}, h('span', {}, h('strong', {}, 'Provider accounts as JSON'), h('span.hint', {}, 'Includes provider names, hosts and access tokens. Git contents stay with the provider.'))),
+        h('button', { type: 'button', onclick: () => {
+          if (!confirm('Export accounts without encryption? Anyone with this file can read and use your repository access tokens.')) return
+          saveJson('myrepos-accounts', repos.replica.export_repo_accounts_json())
+          close()
+          say('Exported provider accounts. Keep the unencrypted JSON file somewhere safe.')
+        } }, 'Save accounts JSON…'),
         h('hr'),
         accountSetting(),
         h('hr'),

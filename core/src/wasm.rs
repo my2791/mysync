@@ -678,6 +678,14 @@ impl Replica {
         self.0.export_logins_csv()
     }
 
+    pub fn export_vault_json(&self) -> String {
+        self.0.export_vault_json()
+    }
+
+    pub fn export_repo_accounts_json(&self) -> String {
+        self.0.export_repo_accounts_json()
+    }
+
     pub fn linking_to(&self, id: &str) -> JsResult<String> {
         to_json(&self.0.linking_to(id))
     }

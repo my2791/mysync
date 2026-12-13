@@ -910,6 +910,11 @@ fn vcard(contact: &Contact) -> String {
         lines.push(format!("NOTE:{}", escaped(&contact.notes)));
     }
     lines.push(format!("UID:{}", escaped(&contact.id)));
+    lines.push(format!("X-MYSYNC-CREATED:{}", crate::export::iso(contact.created_at)));
+    lines.push(format!("X-MYSYNC-UPDATED:{}", crate::export::iso(contact.updated_at)));
+    if contact.me {
+        lines.push("X-MYSYNC-ME:TRUE".into());
+    }
     lines.push("END:VCARD".into());
     lines.iter().map(|line| folded(line)).collect()
 }
@@ -1277,6 +1282,17 @@ mod tests {
         let back = read_vcards(exported.as_bytes()).unwrap();
         assert_eq!(back.contacts, file.contacts);
         assert_eq!(replica.contact_import_summary(&back).fresh, 0);
+    }
+
+    #[test]
+    fn vcard_includes_dates_and_the_own_card_marker() {
+        let mut replica = replica();
+        let id = replica.save_contact(None, &named("Ada", "Lovelace"), 1).unwrap();
+        replica.set_my_contact(&id, true, 2).unwrap();
+        let file = replica.export_contacts_vcf();
+        assert!(file.contains("X-MYSYNC-CREATED:1970-01-01T00:00:00.001Z"));
+        assert!(file.contains("X-MYSYNC-UPDATED:1970-01-01T00:00:00.002Z"));
+        assert!(file.contains("X-MYSYNC-ME:TRUE"));
     }
 
     #[test]

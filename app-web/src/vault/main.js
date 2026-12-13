@@ -2,7 +2,7 @@ import { locked_logout_request } from '../core/mysync_core.js'
 import { signIn } from '../account.js'
 import { signInForm } from '../account-forms.js'
 import { send } from '../api.js'
-import { h } from '../dom.js'
+import { h, saveJson } from '../dom.js'
 import { accountSetting, appMenu } from '../menu.js'
 import { leaveSignedOut, openStored, show, showTakenOver, startApp, statusButton } from '../shell.js'
 import { saveSession, setUnsent } from '../storage.js'
@@ -559,6 +559,13 @@ async function openVault(session) {
         h('button', { type: 'button', onclick: () => picker.click() }, 'Choose a file…'),
         h('div.option', {}, h('span', {}, h('strong', {}, 'Export all logins'), h('span.hint', {}, 'A .csv file that other password managers can read. Every password is in it, readable by anyone who opens it. Cards, identities and SSH keys are written as notes; passkeys are left out.'))),
         h('button', { type: 'button', onclick: () => { close(); exportLogins() } }, 'Export…'),
+        h('div.option', {}, h('span', {}, h('strong', {}, 'Full vault as JSON'), h('span.hint', {}, 'Readable in a text editor. Includes all active entries, even passkey private keys, SSH keys and one-time code secrets.'))),
+        h('button', { type: 'button', onclick: () => {
+          if (!confirm('Export the vault without encryption? Anyone with this file can read your passwords and use your passkeys, SSH private keys and one-time code secrets.')) return
+          saveJson('myvault', vault.replica.export_vault_json())
+          close()
+          say('Exported the vault. Keep the unencrypted JSON file somewhere safe.')
+        } }, 'Save vault JSON…'),
         h('hr'),
         accountSetting(),
         h('hr'),

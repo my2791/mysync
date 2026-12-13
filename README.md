@@ -99,6 +99,24 @@ localhost. All of them show one menu (Notes, Passwords, Tasks, Contacts, Repos, 
 their screens: the sync (`sync.js`) and the
 starting up, status line and leaving (`shell.js`).
 
+**Offline copies.** Export from each app's Settings after syncing. These
+are unencrypted files you can read with a text editor even if the server
+is gone. They cover current entries outside the bin and omit history.
+
+- Notes writes Markdown files and `mysync-notes.json` with saved searches
+  and the typing preference. Unzip the file first.
+- Vault JSON includes passwords, one-time code secrets, structured cards,
+  identities, secure notes, SSH keys and passkeys. The `passkeyKey` field
+  is an unencrypted PKCS#8 private key encoded as base64url. Using it to
+  sign in requires compatible software. CSV still omits passkeys.
+- Tasks writes JSON with lists, dependencies and completed tasks.
+- Contacts writes vCard with IDs, dates and a marker for the Me card.
+- Repositories writes JSON with provider accounts, hosts and access tokens.
+  Back up the Git repositories separately.
+
+Anyone who can read the files can use the credentials. Keep copies on
+storage you control. The account password does not protect exported files.
+
 **Password vault.** `vault/` is a second web app. It keeps logins (username, email and
 phone, all optional; password, website, the key for one-time codes, notes) in the same account as
 the notes: same server, same password, same encryption. The notes apps do not
@@ -115,7 +133,8 @@ The vault also keeps **passkeys** (`core/src/passkeys.rs`): the key pair a
 site makes in place of a password. A passkey is an entry beside the logins,
 synced and encrypted like them, and the core does all of it: it makes the
 key, tells the site the public half, and signs each sign-in; no app is
-handed the private key and no export has it. Passkeys are made and used on
+handed the private key during sign-in. The full vault JSON export explicitly
+includes it after confirmation. Passkeys are made and used on
 an iPhone or iPad, where the system asks the vault's AutoFill extension for
 them (see `apple/README.md`); Bitwarden's `.json` export brings its passkeys
 along. The web vault lists them, renames them and deletes them, and cannot

@@ -228,7 +228,7 @@ async function openNotes(session) {
         h('hr'),
         h('div.option', {}, h('span', {}, h('strong', {}, 'Import from Standard Notes'), h('span.hint', {}, 'Choose a decrypted backup: the zip, or the “Standard Notes Backup and Import File.txt” inside it.'))),
         h('button', { type: 'button', onclick: () => importPicker.click() }, 'Choose a backup…'),
-        h('div.option', {}, h('span', {}, h('strong', {}, 'Export all notes'), h('span.hint', {}, 'A zip with one Markdown file per note, readable without mysync. Keep one somewhere that is not this browser or your server.'))),
+        h('div.option', {}, h('span', {}, h('strong', {}, 'Export all notes'), h('span.hint', {}, 'An unencrypted ZIP with Markdown notes and a JSON file for saved searches and typing settings.'))),
         h('button', { type: 'button', onclick: () => { close(); exportNotes() } }, 'Export…'),
         h('hr'),
         accountSetting(),
