@@ -1393,27 +1393,43 @@ pub struct FileUpload(Mutex<mysync_core::files::Manifest>);
 #[uniffi::export]
 impl FileUpload {
     #[uniffi::constructor]
-    pub fn new(size: u32, mime: String) -> Result<Arc<Self>> {
-        Ok(Arc::new(Self(Mutex::new(mysync_core::files::Manifest::new(size as usize, mime)?))))
+    pub fn new(size: u64, mime: String) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self(Mutex::new(mysync_core::files::Manifest::new(size, mime)?))))
     }
 
     pub fn push(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
         Ok(lock(&self.0).push(&bytes)?)
+    }
+    pub fn last_hash(&self) -> Option<String> {
+        lock(&self.0).chunks.last().cloned()
     }
     pub fn manifest(&self) -> Result<String> {
         serde_json::to_string(&*lock(&self.0)).map_err(invalid)
     }
 }
 
+#[derive(uniffi::Object)]
+pub struct FileDownload(mysync_core::files::Manifest);
+
 #[uniffi::export]
-pub fn file_chunk(manifest: String, index: u32, bytes: Vec<u8>) -> Result<Vec<u8>> {
-    let m: mysync_core::files::Manifest = serde_json::from_str(&manifest).map_err(invalid)?;
-    m.validate()?;
-    Ok(m.read(index as usize, &bytes)?)
+impl FileDownload {
+    #[uniffi::constructor]
+    pub fn new(manifest: String) -> Result<Arc<Self>> {
+        let m: mysync_core::files::Manifest = serde_json::from_str(&manifest).map_err(invalid)?;
+        m.validate()?;
+        Ok(Arc::new(Self(m)))
+    }
+
+    pub fn read(&self, index: u32, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        Ok(self.0.read(index as usize, &bytes)?)
+    }
 }
 
 #[uniffi::export]
 impl Replica {
+    pub fn file_manifest(&self, id: String, key: String) -> Result<String> {
+        serde_json::to_string(&lock(&self.0).file_manifest(&id, &key)?).map_err(invalid)
+    }
     pub fn file_records(&self) -> Result<String> {
         serde_json::to_string(&lock(&self.0).files()).map_err(invalid)
     }

@@ -36,7 +36,7 @@ struct FileTransfer {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         let length = try file.seekToEnd()
-        guard length <= 128 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
+        guard length <= 256 * 1024 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
         if let expectedSize, expectedSize != length { throw CocoaError(.fileReadCorruptFile) }
         try file.seek(toOffset: 0)
         #if canImport(UniformTypeIdentifiers)
@@ -44,26 +44,36 @@ struct FileTransfer {
         #else
         let mime = "application/octet-stream"
         #endif
-        let upload = try FileUpload(size: UInt32(length), mime: mime)
-        while let bytes = try file.read(upToCount: 4 * 1024 * 1024), !bytes.isEmpty {
+        let upload = try FileUpload(size: length, mime: mime)
+        var sent: UInt64 = 0
+        while sent < length {
+            let count = Int(min(length - sent, 4 * 1024 * 1024))
+            var bytes = Data()
+            while bytes.count < count {
+                guard let part = try file.read(upToCount: count - bytes.count), !part.isEmpty else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                bytes.append(part)
+            }
             let sealed = try upload.push(bytes: bytes)
-            let manifest = try JSONDecoder().decode(LibraryItem.Manifest.self, from: Data(upload.manifest().utf8))
-            guard let hash = manifest.chunks.last else { throw URLError(.cannotDecodeContentData) }
+            guard let hash = upload.lastHash() else { throw URLError(.cannotDecodeContentData) }
             _ = try await transfer(hash, body: sealed)
+            sent += UInt64(count)
         }
         guard try file.offset() == length else { throw CocoaError(.fileReadCorruptFile) }
         _ = try authorize()
         return try JSONSerialization.jsonObject(with: Data(upload.manifest().utf8))
     }
 
-    func download(_ item: LibraryItem, write: (Data) throws -> Void) async throws {
+    /// `manifest` is the replica's `fileManifest` for the file.
+    func download(_ manifest: String, write: (Data) throws -> Void) async throws {
         _ = try authorize()
-        guard let data = item.fields.data else { throw URLError(.cannotDecodeContentData) }
-        let manifest = String(decoding: try JSONEncoder().encode(data), as: UTF8.self)
+        let reader = try FileDownload(manifest: manifest)
+        let data = try JSONDecoder().decode(LibraryItem.Manifest.self, from: Data(manifest.utf8))
         var count = 0
         for (index, hash) in data.chunks.enumerated() {
             let sealed = try await transfer(hash)
-            let bytes = try fileChunk(manifest: manifest, index: UInt32(index), bytes: sealed)
+            let bytes = try reader.read(index: UInt32(index), bytes: sealed)
             _ = try authorize()
             try write(bytes)
             count += bytes.count

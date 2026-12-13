@@ -29,7 +29,7 @@ collision. Rename one copy first. Files submits a folder before its children.
 Each item is acknowledged separately after server sync. If a copy stops,
 already confirmed items remain. Check for missing children before retrying
 or removing the source. A lost response can leave a committed item on the
-server. Refresh before retrying. The limit is 128 MiB per file.
+server. Refresh before retrying. The limit is 256 GiB per file.
 
 **Privacy and availability.** The extension uses a separate in-memory replica.
 File names and chunk keys are inside encrypted sync records. Only sealed chunks

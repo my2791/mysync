@@ -103,8 +103,17 @@ all newer files have been reconciled.
 
 ## Current limits
 
-- 128 MiB per file. Downloads assemble in memory. Interrupted uploads need
-  a retry. There is no automatic cleanup, quota or paid-storage cap. Limit
+- Up to 256 GiB per file, in authenticated 4 MiB chunks. Update both
+  clients before uploading large files. Browsing syncs metadata for the
+  entire library, including one digest per chunk. Allow room for metadata,
+  history, temporary files and backups in addition to the original bytes.
+- Web downloads above 128 MiB require a browser with showSaveFilePicker
+  (desktop Chrome or Edge over HTTPS). Previews stop at 32 MiB or less.
+  On iOS choose a writable destination folder with space for the file.
+  An existing file of the same name must be moved or renamed first.
+- Keep the app open during transfers. Transient chunk failures retry up to
+  three times. After interruption restart the transfer from the beginning.
+  There is no automatic cleanup, quota or paid-storage cap. Limit
   registration to trusted users and configure billing alerts.
 - Version history covers synced revisions. Binning retains all versions.
   Move children out of folders before binning. No automatic permanent deletion.
@@ -115,6 +124,10 @@ all newer files have been reconciled.
   through Files and retain the full backup for relationships and history.
 - Remote transfers currently launch rclone per chunk. Benchmark backup and
   restore times before relying on this for large archives.
+
+After building the web app, run `node app-web/test/files-large.mjs` to
+check a simulated 200 GiB library, real chunk transfers over 128 MiB,
+transient failures and corrupted data. Allow 150 MiB of temporary disk space.
 
 For a local end-to-end test after building the server and site, run
 `node app-web/test/files-e2e.mjs`. With rclone and Python installed, set

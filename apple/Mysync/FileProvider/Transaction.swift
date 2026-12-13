@@ -29,6 +29,12 @@ struct Transaction {
         return try FileTree(replica.fileRecords())
     }
 
+    func download(_ item: LibraryItem, write: (Data) throws -> Void) async throws {
+        _ = try authorize()
+        guard let data = item.fields.data else { throw URLError(.cannotDecodeContentData) }
+        try await transfer.download(try replica.fileManifest(id: item.id, key: data.key), write: write)
+    }
+
     func create(name: String, parent: String, folder: Bool, url: URL?, size: Int64?, tree: FileTree) async throws -> LibraryItem {
         try tree.checkName(name, parent: parent)
         var fields: [String: Any] = ["name": name, "parent": parent, "folder": folder]

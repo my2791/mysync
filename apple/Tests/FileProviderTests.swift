@@ -53,7 +53,7 @@ struct FileProviderTests {
         precondition(Set(files.map { $0.fields.name }) == Set(fixtures.keys))
         for record in files {
             var copy = Data()
-            try await other.transfer.download(record) { copy.append($0) }
+            try await other.download(record) { copy.append($0) }
             precondition(copy == fixtures[record.fields.name])
         }
 
@@ -66,7 +66,8 @@ struct FileProviderTests {
             return other.info
         }
         do {
-            try await interrupted.download(large) { delivered += $0.count }
+            let manifest = try other.replica.fileManifest(id: large.id, key: large.fields.data?.key ?? "")
+            try await interrupted.download(manifest) { delivered += $0.count }
             fatalError("Reported a partial transfer as successful")
         } catch URLError.userAuthenticationRequired {
             precondition(delivered == 4 * 1024 * 1024)
@@ -78,7 +79,7 @@ struct FileProviderTests {
             fatalError("Allowed locked enumeration")
         } catch URLError.userAuthenticationRequired { }
         do {
-            try await locked.transfer.download(files[0]) { _ in fatalError("Wrote locked content") }
+            try await locked.download(files[0]) { _ in fatalError("Wrote locked content") }
             fatalError("Allowed locked download")
         } catch URLError.userAuthenticationRequired { }
         do {

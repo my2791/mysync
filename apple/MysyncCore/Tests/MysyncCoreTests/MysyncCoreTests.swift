@@ -2,6 +2,22 @@ import XCTest
 @testable import MysyncCore
 
 final class MysyncCoreTests: XCTestCase {
+    func testFileSizesAndEncryptedChunks() throws {
+        let size: UInt64 = 200 * 1024 * 1024 * 1024 + 1
+        let large = try FileUpload(size: size, mime: "")
+        let manifest = try JSONSerialization.jsonObject(with: Data(large.manifest().utf8)) as? [String: Any]
+        XCTAssertEqual(manifest?["size"] as? UInt64, size)
+        XCTAssertThrowsError(try FileUpload(size: 256 * 1024 * 1024 * 1024 + 1, mime: ""))
+
+        let upload = try FileUpload(size: 3, mime: "")
+        let bytes = Data([1, 2, 3])
+        let sealed = try upload.push(bytes: bytes)
+        XCTAssertEqual(upload.lastHash()?.count, 64)
+        let reader = try FileDownload(manifest: upload.manifest())
+        XCTAssertEqual(try reader.read(index: 0, bytes: sealed), bytes)
+        XCTAssertThrowsError(try reader.read(index: 1, bytes: sealed))
+    }
+
     func testTextRulesAreTheCores() {
         XCTAssertEqual(serverUrl(text: " sync.example.org/ "), "https://sync.example.org")
         XCTAssertEqual(cleanTag(text: " #Shopping List "), "shopping-list")

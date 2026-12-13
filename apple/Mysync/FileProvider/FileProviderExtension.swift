@@ -41,7 +41,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             let file = try Download(directory: manager.temporaryDirectoryURL())
             let handle = try FileHandle(forWritingTo: file.url)
             do {
-                try await transaction.transfer.download(record) { try handle.write(contentsOf: $0) }
+                try await transaction.download(record) { try handle.write(contentsOf: $0) }
                 try handle.close()
             } catch {
                 try? handle.close()
