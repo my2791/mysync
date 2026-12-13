@@ -191,6 +191,8 @@ async function openFiles(session) {
       if (!entries.length) return say('No files selected.')
       reveal(folders.size ? folders.values().next().value : last)
       await model.writes
+      // A sync already under way began before this save and cannot carry it.
+      while (model.syncing) await new Promise(resolve => model.addEventListener('status', resolve, { once: true }))
       await model.syncNow()
       say(model.unsent ? 'Waiting for metadata sync. Keep this tab open.' : 'Upload complete.')
     } catch (error) {
