@@ -1,8 +1,6 @@
-//! Slows down guessing: after too many failed attempts from one address, or
-//! on one account, further attempts are refused for a while.
-//!
-//! Only failures count, and only sign-in style checks (password, code). The
-//! counts live in memory; restarting the server forgets them.
+//! Keeps short-lived request budgets. Failed sign-in checks and successful
+//! session creation use separate instances, so neither can consume the
+//! other's allowance. The counts live in memory; restarting forgets them.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -19,48 +17,71 @@ pub const PER_ADDRESS: Rule = Rule { failures: 10, within: Duration::from_secs(1
 /// On one account, from anywhere: 50 failures in an hour. Loose on purpose, so
 /// that somebody else's guessing does not easily lock the owner out.
 pub const PER_ACCOUNT: Rule = Rule { failures: 50, within: Duration::from_secs(60 * 60) };
+/// Successful session creations by one account in one minute.
+pub const LOGIN_PER_ACCOUNT: Rule = Rule { failures: 10, within: Duration::from_secs(60) };
+/// Successful session creations across the server in one minute.
+pub const LOGIN_GLOBAL: Rule = Rule { failures: 100, within: Duration::from_secs(60) };
 
 #[derive(Default)]
 pub struct Limiter {
-    failures: Mutex<HashMap<String, VecDeque<Instant>>>,
+    events: Mutex<HashMap<String, VecDeque<Instant>>>,
 }
 
 impl Limiter {
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, VecDeque<Instant>>> {
-        self.failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.events.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// How long to wait before the next attempt, if at all.
     pub fn blocked(&self, keys: &[(String, Rule)], now: Instant) -> Option<Duration> {
         let map = self.map();
-        keys.iter()
-            .filter_map(|(key, rule)| {
-                let recent: Vec<&Instant> =
-                    map.get(key)?.iter().filter(|at| now.duration_since(**at) < rule.within).collect();
-                // Free again once the oldest of the last `failures` has aged out.
-                (recent.len() >= rule.failures)
-                    .then(|| rule.within - now.duration_since(*recent[recent.len() - rule.failures]))
-            })
-            .max()
+        blocked(&map, keys, now)
+    }
+
+    /// Atomically consumes one event from every budget, or returns how long
+    /// the most restrictive exhausted budget needs. No budget is consumed on
+    /// rejection.
+    pub fn admit(&self, keys: &[(String, Rule)], now: Instant) -> Result<(), Duration> {
+        let mut map = self.map();
+        if let Some(wait) = blocked(&map, keys, now) {
+            return Err(wait);
+        }
+        record(&mut map, keys, now);
+        Ok(())
     }
 
     pub fn failed(&self, keys: &[(String, Rule)], now: Instant) {
-        let mut map = self.map();
-        for (key, rule) in keys {
-            let times = map.entry(key.clone()).or_default();
-            while times.front().is_some_and(|at| now.duration_since(*at) >= rule.within) {
-                times.pop_front();
-            }
-            times.push_back(now);
-            if times.len() > rule.failures {
-                times.pop_front();
-            }
+        record(&mut self.map(), keys, now);
+    }
+}
+
+fn blocked(map: &HashMap<String, VecDeque<Instant>>, keys: &[(String, Rule)], now: Instant) -> Option<Duration> {
+    keys.iter()
+        .filter_map(|(key, rule)| {
+            let recent: Vec<&Instant> =
+                map.get(key)?.iter().filter(|at| now.duration_since(**at) < rule.within).collect();
+            // Free again once the oldest of the last allowed events has aged out.
+            (recent.len() >= rule.failures)
+                .then(|| rule.within - now.duration_since(*recent[recent.len() - rule.failures]))
+        })
+        .max()
+}
+
+fn record(map: &mut HashMap<String, VecDeque<Instant>>, keys: &[(String, Rule)], now: Instant) {
+    for (key, rule) in keys {
+        let times = map.entry(key.clone()).or_default();
+        while times.front().is_some_and(|at| now.duration_since(*at) >= rule.within) {
+            times.pop_front();
         }
-        // Keep the table small whatever is thrown at it.
-        if map.len() > 10_000 {
-            let longest = PER_ACCOUNT.within.max(PER_ADDRESS.within);
-            map.retain(|_, times| times.back().is_some_and(|at| now.duration_since(*at) < longest));
+        times.push_back(now);
+        if times.len() > rule.failures {
+            times.pop_front();
         }
+    }
+    // Keep the table small whatever is thrown at it.
+    if map.len() > 10_000 {
+        let longest = PER_ACCOUNT.within.max(PER_ADDRESS.within).max(LOGIN_GLOBAL.within);
+        map.retain(|_, times| times.back().is_some_and(|at| now.duration_since(*at) < longest));
     }
 }
 
@@ -85,5 +106,17 @@ mod tests {
         assert_eq!(limiter.blocked(&keys, start + Duration::from_secs(60)), None);
         limiter.failed(&keys, start + Duration::from_secs(60));
         assert_eq!(limiter.blocked(&keys, start + Duration::from_secs(60)), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn admission_checks_and_records_all_budgets_atomically() {
+        let limiter = Limiter::default();
+        let rule = Rule { failures: 2, within: Duration::from_secs(60) };
+        let keys = [("account:ada".to_string(), rule), ("global".to_string(), rule)];
+        let start = Instant::now();
+        assert_eq!(limiter.admit(&keys, start), Ok(()));
+        assert_eq!(limiter.admit(&keys, start + Duration::from_secs(1)), Ok(()));
+        assert_eq!(limiter.admit(&keys, start + Duration::from_secs(2)), Err(Duration::from_secs(58)));
+        assert_eq!(limiter.blocked(&keys, start + Duration::from_secs(2)), Some(Duration::from_secs(58)));
     }
 }

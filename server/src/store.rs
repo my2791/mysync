@@ -27,6 +27,8 @@ pub enum StoreError {
     CodeRequired,
     /// The code from the authenticator app is wrong, or was used before (401).
     WrongCode,
+    /// Correct credentials, but successful sign-ins have filled their short budget (429).
+    LoginLimited(std::time::Duration),
     /// Registration is closed (403).
     RegistrationClosed,
     /// The username is taken (409).
@@ -78,11 +80,19 @@ impl Default for Page {
 }
 
 /// The newest layout of the tables this program knows; see `migrate`.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// How stale a session's "last used" may get before it is written again:
 /// a write on every request would cost each sync a second trip to the disk.
 const LAST_USED_STEP: i64 = 5 * 60 * 1000;
+
+/// Inactive sessions expire after this long, even if their account never
+/// opens the session list.
+const SESSION_IDLE_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+
+/// The most active sessions one account keeps. A new sign-in replaces the
+/// least recently used one after this many.
+pub const MAX_SESSIONS_PER_ACCOUNT: i64 = 20;
 
 /// The most characters of a device's name that are kept.
 const DEVICE_CHARS: usize = 60;
@@ -103,6 +113,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_id INTEGER NOT NULL REFERENCES users(id),
     created_at INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions (user_id);
 CREATE TABLE IF NOT EXISTS file_objects (
     user_id INTEGER NOT NULL REFERENCES users(id),
     digest TEXT NOT NULL,
@@ -159,6 +170,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
+        maintain_all_sessions(&conn, now())?;
         let secret = crypto::generate_key().map_err(|e| StoreError::Internal(e.to_string()))?;
         conn.execute("INSERT OR IGNORE INTO settings (name, value) VALUES ('secret', ?1)", params![secret.to_vec()])?;
         conn.execute("INSERT OR IGNORE INTO settings (name, value) VALUES ('epoch', ?1)", params![new_epoch()?])?;
@@ -254,11 +266,24 @@ impl Store {
     }
 
     pub fn login(&self, request: &LoginRequest) -> Result<LoginResponse> {
+        self.login_permitted(request, || None)
+    }
+
+    /// Signs in after `limited` atomically admits this successful credential
+    /// check. Keeping admission between authentication and insertion prevents
+    /// failed guesses from spending the success budget and concurrent valid
+    /// requests from racing past it.
+    pub fn login_permitted(
+        &self,
+        request: &LoginRequest,
+        limited: impl FnOnce() -> Option<std::time::Duration>,
+    ) -> Result<LoginResponse> {
         let username = normalize_username(&request.username).map_err(|_| StoreError::Unauthorized)?;
         let auth_key = crypto::decode_key(&request.auth_key).map_err(|_| StoreError::Unauthorized)?;
-        let conn = self.conn();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         type Row = (i64, Vec<u8>, String, Option<Vec<u8>>, u64);
-        let user: Option<Row> = conn
+        let user: Option<Row> = tx
             .query_row(
                 "SELECT id, auth_hash, wrapped_master_key, totp_secret, totp_last_step FROM users WHERE username = ?1",
                 params![username],
@@ -271,21 +296,30 @@ impl Store {
         if !bool::from(hash(&auth_key).ct_eq(auth_hash.as_slice())) {
             return Err(StoreError::Unauthorized);
         }
-        if let Some(secret) = totp_secret {
+        let totp_step = if let Some(secret) = totp_secret {
             let code =
                 request.totp.as_deref().filter(|code| !code.trim().is_empty()).ok_or(StoreError::CodeRequired)?;
-            let step = totp::verify(&secret, code, now_step(), last_step).ok_or(StoreError::WrongCode)?;
-            conn.execute("UPDATE users SET totp_last_step = ?1 WHERE id = ?2", params![step, user_id])?;
+            Some(totp::verify(&secret, code, now_step(), last_step).ok_or(StoreError::WrongCode)?)
+        } else {
+            None
+        };
+        if let Some(wait) = limited() {
+            return Err(StoreError::LoginLimited(wait));
+        }
+        if let Some(step) = totp_step {
+            tx.execute("UPDATE users SET totp_last_step = ?1 WHERE id = ?2", params![step, user_id])?;
         }
         let token = crypto::generate_key().map_err(|e| StoreError::Internal(e.to_string()))?;
         let id = crypto::random_bytes::<12>().map_err(|e| StoreError::Internal(e.to_string()))?;
         let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
-        let now = now();
-        conn.execute(
+        let timestamp = now();
+        maintain_user_sessions(&tx, user_id, timestamp)?;
+        tx.execute(
             "INSERT INTO sessions (token_hash, user_id, created_at, id, device, last_used_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?3)",
-            params![hash(&token).to_vec(), user_id, now, id, device_name(&request.device)],
+            params![hash(&token).to_vec(), user_id, timestamp, id, device_name(&request.device)],
         )?;
+        tx.commit()?;
         Ok(LoginResponse { token: crypto::encode(&token), wrapped_master_key })
     }
 
@@ -300,6 +334,10 @@ impl Store {
             .optional()?
             .ok_or(StoreError::Unauthorized)?;
         let now = now();
+        if last_used < now.saturating_sub(SESSION_IDLE_MS) {
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?1", params![token])?;
+            return Err(StoreError::Unauthorized);
+        }
         if now - last_used >= LAST_USED_STEP {
             conn.execute("UPDATE sessions SET last_used_at = ?1 WHERE token_hash = ?2", params![now, token])?;
         }
@@ -322,9 +360,9 @@ impl Store {
         }
         let mut statement = conn.prepare(
             "SELECT id, device, created_at, last_used_at, token_hash = ?2 AS current FROM sessions
-             WHERE user_id = ?1 ORDER BY current DESC, last_used_at DESC, created_at DESC",
+             WHERE user_id = ?1 ORDER BY current DESC, last_used_at DESC, created_at DESC LIMIT ?3",
         )?;
-        let rows = statement.query_map(params![user_id, token], |r| {
+        let rows = statement.query_map(params![user_id, token, MAX_SESSIONS_PER_ACCOUNT], |r| {
             Ok(SessionEntry {
                 id: r.get(0)?,
                 device: r.get(1)?,
@@ -627,6 +665,58 @@ fn migrate(conn: &Connection) -> Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 3 {
+        // Version 2 represented sessions migrated from the original table
+        // with last_used_at=0. Their creation time is the best safe activity
+        // estimate and preserves recently created sessions across this update.
+        conn.execute_batch(
+            "BEGIN;
+             UPDATE sessions SET last_used_at = created_at WHERE last_used_at = 0;
+             PRAGMA user_version = 3;
+             COMMIT;",
+        )?;
+    }
+    Ok(())
+}
+
+/// Drops expired sessions and excess rows left by an older server before any
+/// request can list or use them.
+fn maintain_all_sessions(conn: &Connection, timestamp: i64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM sessions WHERE last_used_at < ?1",
+        params![timestamp.saturating_sub(SESSION_IDLE_MS)],
+    )?;
+    conn.execute(
+        "DELETE FROM sessions WHERE token_hash IN (
+             SELECT token_hash FROM (
+                 SELECT token_hash,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY user_id ORDER BY last_used_at DESC, created_at DESC, token_hash DESC
+                        ) AS position
+                 FROM sessions
+             ) WHERE position > ?1
+         )",
+        params![MAX_SESSIONS_PER_ACCOUNT],
+    )?;
+    Ok(())
+}
+
+/// Makes room for one new session while retaining the account's most recently
+/// active sessions. Called inside the same transaction as insertion.
+fn maintain_user_sessions(conn: &Connection, user_id: i64, timestamp: i64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM sessions WHERE user_id = ?1 AND last_used_at < ?2",
+        params![user_id, timestamp.saturating_sub(SESSION_IDLE_MS)],
+    )?;
+    conn.execute(
+        "DELETE FROM sessions WHERE token_hash IN (
+             SELECT token_hash FROM sessions
+             WHERE user_id = ?1
+             ORDER BY last_used_at DESC, created_at DESC, token_hash DESC
+             LIMIT -1 OFFSET ?2
+         )",
+        params![user_id, MAX_SESSIONS_PER_ACCOUNT - 1],
+    )?;
     Ok(())
 }
 

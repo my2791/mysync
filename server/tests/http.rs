@@ -438,6 +438,78 @@ async fn too_many_wrong_passwords_close_the_door_for_a_while() {
 }
 
 #[tokio::test]
+async fn successful_sign_ins_have_account_and_server_budgets() {
+    use mysync_server::limiter::{LOGIN_GLOBAL, LOGIN_PER_ACCOUNT};
+
+    let account_app = app(Registration::Open);
+    call(&account_app, "POST", "/v1/register", None, registration("ada", &[1; 32])).await;
+    // A failed credential check does not spend the successful-login budget.
+    assert_eq!(
+        call(&account_app, "POST", "/v1/login", None, credentials("ada", 9)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let mut latest = String::new();
+    for _ in 0..LOGIN_PER_ACCOUNT.failures {
+        let (status, login) = call(&account_app, "POST", "/v1/login", None, credentials("ADA", 1)).await;
+        assert_eq!(status, StatusCode::OK);
+        latest = login["token"].as_str().unwrap().to_string();
+    }
+    let (status, body) = call(&account_app, "POST", "/v1/login", None, credentials(" ada ", 1)).await;
+    assert_eq!((status, &body["error"]), (StatusCode::TOO_MANY_REQUESTS, &json!("too many successful sign-ins; try again shortly")));
+    assert_eq!(call(&account_app, "GET", "/v1/account", Some(&latest), Value::Null).await.0, StatusCode::OK);
+
+    let global_app = app(Registration::Open);
+    for i in 0..LOGIN_GLOBAL.failures {
+        let name = format!("user{i}");
+        assert_eq!(
+            call(&global_app, "POST", "/v1/register", None, registration(&name, &[1; 32])).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(call(&global_app, "POST", "/v1/login", None, credentials(&name, 1)).await.0, StatusCode::OK);
+    }
+    assert_eq!(call(&global_app, "POST", "/v1/register", None, registration("overflow", &[1; 32])).await.0, StatusCode::OK);
+    assert_eq!(
+        call(&global_app, "POST", "/v1/login", None, credentials("overflow", 1)).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[test]
+fn sessions_are_capped_and_inactive_ones_expire() {
+    use mysync_server::store::MAX_SESSIONS_PER_ACCOUNT;
+
+    let store = Store::in_memory(Registration::Open).unwrap();
+    store.register(&serde_json::from_value(registration("ada", &[1; 32])).unwrap()).unwrap();
+    let mut latest = String::new();
+    for i in 0..MAX_SESSIONS_PER_ACCOUNT + 5 {
+        let mut request = credentials("ada", 1);
+        request["device"] = json!(format!("device {i}"));
+        latest = store.login(&serde_json::from_value(request).unwrap()).unwrap().token;
+    }
+    let user = store.authenticate(&latest).unwrap();
+    let sessions = store.sessions(user, &latest, "").unwrap();
+    assert_eq!(sessions.len(), MAX_SESSIONS_PER_ACCOUNT as usize);
+    let latest_device = format!("device {}", MAX_SESSIONS_PER_ACCOUNT + 4);
+    assert!(sessions[0].current && sessions.iter().any(|session| session.device == latest_device));
+
+    let dir = std::env::temp_dir().join(format!("mysync-session-expiry-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mysync.sqlite");
+    let expired = {
+        let store = Store::open(&path, Registration::Open).unwrap();
+        store.register(&serde_json::from_value(registration("grace", &[2; 32])).unwrap()).unwrap();
+        store.login(&serde_json::from_value(credentials("grace", 2)).unwrap()).unwrap().token
+    };
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE sessions SET last_used_at = 1", []).unwrap();
+    drop(conn);
+    let store = Store::open(&path, Registration::Open).unwrap();
+    assert_eq!(store.authenticate(&expired), Err(mysync_server::store::StoreError::Unauthorized));
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_deletion_keeps_the_proof_that_a_device_made_it() {
     let app = app(Registration::Open);
     let token = signed_in(&app, "ada", 1).await;

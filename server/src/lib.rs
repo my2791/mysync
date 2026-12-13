@@ -17,7 +17,7 @@ use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode}
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use limiter::{Limiter, Rule, PER_ACCOUNT, PER_ADDRESS};
+use limiter::{Limiter, Rule, LOGIN_GLOBAL, LOGIN_PER_ACCOUNT, PER_ACCOUNT, PER_ADDRESS};
 use mysync_core::protocol::{LoginRequest, PasswordRequest, RegisterRequest, SyncRequest};
 use serde::Deserialize;
 use serde_json::json;
@@ -38,6 +38,7 @@ const MAX_SMALL_BODY: usize = 64 * 1024;
 struct App {
     store: Arc<Store>,
     limiter: Arc<Limiter>,
+    login_limiter: Arc<Limiter>,
     alerts: Option<Arc<Alerts>>,
 }
 
@@ -85,7 +86,7 @@ pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<
         )
         .layer(DefaultBodyLimit::max(MAX_SMALL_BODY))
         .layer(cors)
-        .with_state(App { store, limiter: Arc::default(), alerts })
+        .with_state(App { store, limiter: Arc::default(), login_limiter: Arc::default(), alerts })
 }
 
 impl IntoResponse for StoreError {
@@ -102,6 +103,12 @@ impl IntoResponse for StoreError {
             StoreError::WrongCode => {
                 let body = json!({ "error": "that code is not right, or was used already", "wrong_code": true });
                 return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
+            }
+            StoreError::LoginLimited(wait) => {
+                let seconds = wait.as_secs().max(1);
+                let body = json!({ "error": "too many successful sign-ins; try again shortly" });
+                let retry = [(header::RETRY_AFTER, seconds.to_string())];
+                return (StatusCode::TOO_MANY_REQUESTS, retry, Json(body)).into_response();
             }
             StoreError::RegistrationClosed => {
                 (StatusCode::FORBIDDEN, "this server does not accept new accounts".into())
@@ -143,6 +150,16 @@ fn client_address(headers: &HeaderMap, extensions: &Extensions) -> String {
 }
 
 impl App {
+    /// Atomically takes from both successful-login budgets. Called only after
+    /// credentials have been accepted and before a session is inserted.
+    fn limit_login(&self, username: &str) -> Option<std::time::Duration> {
+        let keys = [
+            (format!("login-account:{}", username.trim().to_lowercase()), LOGIN_PER_ACCOUNT),
+            ("login-global".to_string(), LOGIN_GLOBAL),
+        ];
+        self.login_limiter.admit(&keys, Instant::now()).err()
+    }
+
     /// Runs a check of a password or a code. Wrong answers are counted, per
     /// address and per account, and too many of them close the door for a while.
     fn guarded<T>(
@@ -205,6 +222,15 @@ impl App {
         alerts.notify(format!("mysync: {subject}"), text);
     }
 
+    /// Sign-in mail is useful, but repeated valid logins for the same account
+    /// are represented by at most one notification per aggregation interval.
+    fn alert_sign_in(&self, username: &str, what: &str, address: &str, headers: &HeaderMap) {
+        let Some(alerts) = &self.alerts else { return };
+        if alerts.sign_in_due(username, Instant::now()) {
+            self.alert("new sign-in", username, what, address, headers);
+        }
+    }
+
     /// The signed-in account: its id and name.
     fn session(&self, headers: &HeaderMap) -> Result<(i64, String), StoreError> {
         let user = self.store.authenticate(token(headers)?)?;
@@ -242,13 +268,15 @@ async fn login(
     Json(request): Json<LoginRequest>,
 ) -> Response {
     let address = client_address(&headers, &extensions);
-    match app.guarded(&address, &request.username, || app.store.login(&request)) {
+    match app.guarded(&address, &request.username, || {
+        app.store.login_permitted(&request, || app.limit_login(&request.username))
+    }) {
         Ok(login) => {
             let what = match request.device.trim() {
                 "" => "A device signed in to your mysync account.".to_string(),
                 device => format!("A device signed in to your mysync account: {}.", plain(device)),
             };
-            app.alert("new sign-in", &request.username, &what, &address, &headers);
+            app.alert_sign_in(&request.username, &what, &address, &headers);
             Json(login).into_response()
         }
         Err(response) => response,
