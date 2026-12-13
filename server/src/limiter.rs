@@ -17,7 +17,8 @@ pub struct Rule {
 /// From one address: 10 failures in a quarter of an hour.
 pub const PER_ADDRESS: Rule = Rule { failures: 10, within: Duration::from_secs(15 * 60) };
 /// On one account, from anywhere: 50 failures in an hour. Loose on purpose, so
-/// that somebody else's guessing does not easily lock the owner out.
+/// that somebody else's guessing does not easily lock the owner out; and
+/// where the account is at home it does not at all (`App::guarded`).
 pub const PER_ACCOUNT: Rule = Rule { failures: 50, within: Duration::from_secs(60 * 60) };
 
 #[derive(Default)]

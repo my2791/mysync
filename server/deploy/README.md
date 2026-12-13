@@ -143,6 +143,16 @@ visitor's address from the `X-Forwarded-For` header, and only when the
 connection comes from the machine itself, which is how Caddy's `reverse_proxy`
 reaches it. Nothing has to be set up.
 
+Somebody who knows your username can use up the 50 from many addresses. The
+account is then closed for the hour to every address but those it is at home
+in: where one of your devices signed in, or is signed in and syncs (the
+newest 16, kept in the database in a form only this server can match, and
+forgotten when the password changes). So you can still sign in from home
+while it lasts; from a network none of your devices has used you have to
+wait, or restart the server, which forgets the counts. Devices that are
+signed in are never affected, and can change the password meanwhile. An
+IPv6 address counts as its /64 network.
+
 If the authenticator app for two-step sign-in is lost, turn it off here:
 
 ```sh

@@ -11,7 +11,23 @@ use std::sync::Arc;
 use tower::ServiceExt;
 
 async fn call(app: &axum::Router, method: &str, path: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+    call_from(app, None, method, path, token, body).await
+}
+
+/// The same, as a request that comes from `address`.
+async fn call_from(
+    app: &axum::Router,
+    address: Option<&str>,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
     let mut request = Request::builder().method(method).uri(path).header("content-type", "application/json");
+    if let Some(address) = address {
+        let peer = std::net::SocketAddr::new(address.parse().unwrap(), 40000);
+        request = request.extension(axum::extract::ConnectInfo(peer));
+    }
     if let Some(token) = token {
         request = request.header("authorization", format!("Bearer {token}"));
     }
@@ -435,6 +451,108 @@ async fn too_many_wrong_passwords_close_the_door_for_a_while() {
     // Whoever is signed in already is not affected.
     let sync = json!({ "since": 0, "changes": [] });
     assert_eq!(call(&app, "POST", "/v1/sync", Some(&token), sync).await.0, StatusCode::OK);
+}
+
+/// Fifty wrong passwords for `name`, ten from each of five addresses of the
+/// network `net`: what one account takes in an hour from wherever.
+async fn guess_from_many_places(app: &axum::Router, name: &str, net: &str) {
+    for place in 1..=5 {
+        let address = format!("{net}.{place}");
+        for _ in 0..10 {
+            let (status, _) = call_from(app, Some(&address), "POST", "/v1/login", None, credentials(name, 9)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+}
+
+#[tokio::test]
+async fn guessing_from_many_places_closes_the_account_except_where_it_is_at_home() {
+    let app = app(Registration::Open);
+    call(&app, "POST", "/v1/register", None, registration("ada", &[1; 32])).await;
+    let login = |address: &'static str, key: u8| {
+        let app = app.clone();
+        async move { call_from(&app, Some(address), "POST", "/v1/login", None, credentials("ada", key)).await }
+    };
+    let (home, away, stranger) = ("203.0.113.7", "192.0.2.50", "198.51.100.200");
+    let (status, session) = login(home, 1).await;
+    assert_eq!(status, StatusCode::OK);
+    let token = session["token"].as_str().unwrap();
+
+    guess_from_many_places(&app, "ada", "198.51.100").await;
+
+    // The account is closed to everybody else, whatever the answer: a right
+    // one let through would tell the wrong ones apart, and nothing would be limited.
+    let (status, body) = login(stranger, 1).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "too many failed attempts; try again in 60 minutes");
+    assert_eq!(login(stranger, 9).await.0, StatusCode::TOO_MANY_REQUESTS);
+    // A name that does not exist is closed the same way.
+    guess_from_many_places(&app, "nobody", "192.0.2").await;
+    let nobody = call_from(&app, Some(stranger), "POST", "/v1/login", None, credentials("nobody", 1)).await;
+    assert_eq!(nobody.0, StatusCode::TOO_MANY_REQUESTS);
+
+    // Where a device of the account signed in before, the owner still gets
+    // in, and a wrong answer is a wrong answer, counted for that address.
+    assert_eq!(login(home, 1).await.0, StatusCode::OK);
+    assert_eq!(login(home, 9).await.0, StatusCode::UNAUTHORIZED);
+
+    // Somewhere new, not yet; but a device that is signed in goes on there,
+    // and where it is the account is at home too.
+    assert_eq!(login(away, 1).await.0, StatusCode::TOO_MANY_REQUESTS);
+    let sync = json!({ "since": 0, "changes": [] });
+    assert_eq!(call_from(&app, Some(away), "POST", "/v1/sync", Some(token), sync).await.0, StatusCode::OK);
+    assert_eq!(login(away, 1).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn guessing_at_the_sign_in_does_not_keep_the_owner_from_changing_the_password() {
+    let app = app(Registration::Open);
+    call(&app, "POST", "/v1/register", None, registration("ada", &[1; 32])).await;
+    let (home, other) = ("203.0.113.7", "203.0.113.99");
+    let (_, session) = call_from(&app, Some(home), "POST", "/v1/login", None, credentials("ada", 1)).await;
+    let token = session["token"].as_str().unwrap();
+    let (_, lost) = call_from(&app, Some(other), "POST", "/v1/login", None, credentials("ada", 1)).await;
+    let lost = lost["token"].as_str().unwrap();
+    guess_from_many_places(&app, "ada", "198.51.100").await;
+
+    let change = |current: u8| {
+        json!({
+            "auth_key": crypto::encode(&[current; 32]),
+            "kdf": KdfParams::with_salt(b"fedcba9876543210"),
+            "new_auth_key": crypto::encode(&[2; 32]),
+            "wrapped_master_key": "wrapped again",
+        })
+    };
+    // Wrong answers of a signed-in device are counted too, on their own.
+    let wrong = call_from(&app, Some(home), "POST", "/v1/password", Some(token), change(9)).await;
+    assert_eq!(wrong.0, StatusCode::UNAUTHORIZED);
+    let right = call_from(&app, Some(home), "POST", "/v1/password", Some(token), change(1)).await;
+    assert_eq!(right.0, StatusCode::OK);
+
+    // The other sign-in is over, and where it was is no longer a place the
+    // account is at home in; where the password was changed still is.
+    let sync = json!({ "since": 0, "changes": [] });
+    assert_eq!(call_from(&app, Some(other), "POST", "/v1/sync", Some(lost), sync).await.0, StatusCode::UNAUTHORIZED);
+    let elsewhere = call_from(&app, Some(other), "POST", "/v1/login", None, credentials("ada", 2)).await;
+    assert_eq!(elsewhere.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(call_from(&app, Some(home), "POST", "/v1/login", None, credentials("ada", 2)).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn one_network_of_ipv6_addresses_counts_as_one_address() {
+    let app = app(Registration::Open);
+    call(&app, "POST", "/v1/register", None, registration("ada", &[1; 32])).await;
+    for host in 1..=10 {
+        let address = format!("2001:db8:1:2::{host:x}");
+        let (status, _) = call_from(&app, Some(&address), "POST", "/v1/login", None, credentials("ada", 9)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let login = |address: &'static str| {
+        let app = app.clone();
+        async move { call_from(&app, Some(address), "POST", "/v1/login", None, credentials("ada", 1)).await.0 }
+    };
+    assert_eq!(login("2001:db8:1:2:aaaa::1").await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(login("2001:db8:1:3::1").await, StatusCode::OK);
 }
 
 #[tokio::test]
