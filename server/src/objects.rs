@@ -1,7 +1,6 @@
 //! Only the authenticated account and the digest of the ciphertext enter a path.
 //! No delete operation: old revisions and backup snapshots may still use a chunk.
 use super::*;
-use crate::store::ObjectReservation;
 use axum::body::Bytes;
 use mysync_core::files::{digest, CHUNK};
 use std::io::{self, Read, Write};
@@ -98,7 +97,8 @@ pub(super) async fn upload(
     if bytes.len() <= 41 || digest(&bytes) != hash {
         return Err(StoreError::Invalid("invalid encrypted chunk"));
     }
-    transfer(app, user, hash, Some(bytes)).await
+    let result = transfer(app.clone(), user, hash, Some(bytes)).await;
+    app.noting_full(user, result)
 }
 
 pub(super) async fn download(State(app): State<App>, SignedIn(user): SignedIn, Path(hash): Path<String>) -> ApiResult {
@@ -114,38 +114,35 @@ async fn transfer(app: App, user: i64, hash: String, upload: Option<Bytes>) -> A
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let path = format!("{user}/{hash}");
-        let reservation =
-            upload.as_ref().map(|bytes| app.store.reserve_object(user, &hash, bytes.len())).transpose()?;
-        if upload.is_none() && !app.store.has_object(user, &hash)? {
+        let known = app.store.has_object(user, &hash)?;
+        // The room for a new chunk is taken before it is written anywhere,
+        // and given back if it does not get stored.
+        let mut charged = 0;
+        if let Some(bytes) = &upload {
+            if !known {
+                charged = app.store.charge_object(user, bytes.len())?;
+                store.write(&path, bytes).map_err(failed).inspect_err(|_| app.store.refund(user, charged))?;
+            }
+        } else if !known {
             return Ok(StatusCode::NOT_FOUND.into_response());
         }
-        let result: ApiResult = (|| {
-            if let (Some(bytes), Some(ObjectReservation::New(_))) = (&upload, &reservation) {
-                store.write(&path, bytes).map_err(failed)?;
-            }
-            let bytes = store.read(&path).map_err(failed)?;
-            if digest(&bytes) != hash {
-                return Err(failed("object integrity check failed"));
-            }
-            if let Some(ObjectReservation::New(token)) = &reservation {
-                app.store.complete_object(user, &hash, bytes.len(), token)?;
-            }
-            if upload.is_some() {
-                Ok(StatusCode::NO_CONTENT.into_response())
-            } else {
-                Ok((
-                    [(header::CACHE_CONTROL, "private, no-store"), (header::CONTENT_TYPE, "application/octet-stream")],
-                    bytes,
-                )
-                    .into_response())
-            }
-        })();
-        if result.is_err() {
-            if let Some(ObjectReservation::New(token)) = &reservation {
-                let _ = app.store.cancel_object(user, &hash, token);
-            }
+        let bytes = store
+            .read(&path)
+            .map_err(failed)
+            .and_then(
+                |bytes| if digest(&bytes) == hash { Ok(bytes) } else { Err(failed("object integrity check failed")) },
+            )
+            .inspect_err(|_| app.store.refund(user, charged))?;
+        if upload.is_some() {
+            app.store.record_object(user, &hash, bytes.len(), charged)?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        } else {
+            Ok((
+                [(header::CACHE_CONTROL, "private, no-store"), (header::CONTENT_TYPE, "application/octet-stream")],
+                bytes,
+            )
+                .into_response())
         }
-        result
     })
     .await
     .map_err(failed)?

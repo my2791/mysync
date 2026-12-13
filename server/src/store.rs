@@ -12,6 +12,7 @@ use mysync_core::protocol::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,10 +32,8 @@ pub enum StoreError {
     RegistrationClosed,
     /// The username is taken (409).
     UsernameTaken,
-    /// A concurrent operation is already storing the same resource (503).
-    Busy(&'static str),
-    /// A persistent-storage quota would be exceeded (507).
-    StorageLimit(&'static str),
+    /// A limit on what is stored would be passed (507); see `StorageLimits`.
+    StorageFull(&'static str),
     /// Something is wrong on the server (500).
     Internal(String),
 }
@@ -65,51 +64,36 @@ pub struct Store {
     /// The most one answer to a sync carries; see `Page`.
     page: Page,
     limits: StorageLimits,
+    /// What each account stores, in bytes; kept only where there is a limit.
+    usage: Mutex<HashMap<i64, u64>>,
 }
 
-/// Persistent-storage ceilings. Byte limits include object bytes, current
-/// item blobs and revision blobs; the other limits cap rows whose contents
-/// may be empty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How much may be stored, in bytes: by one account, and by all together.
+/// `None` is no limit, which is how a server starts unless it is told
+/// otherwise: nothing is ever removed, so an account that reached a limit
+/// nobody chose for it would stop syncing until somebody raised it.
+///
+/// What counts is what the server keeps for good: every version of every
+/// item, the current ones a second time, the files' chunks, and `ROW_BYTES`
+/// for each of them, so that empty ones are not free.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StorageLimits {
-    pub account_bytes: u64,
-    pub server_bytes: u64,
-    pub account_objects: u64,
-    pub server_objects: u64,
-    pub account_items: u64,
-    pub server_items: u64,
-    pub account_revisions: u64,
-    pub server_revisions: u64,
+    pub account: Option<u64>,
+    pub server: Option<u64>,
 }
 
-impl Default for StorageLimits {
-    fn default() -> Self {
-        Self {
-            account_bytes: 10 * 1024 * 1024 * 1024,
-            server_bytes: 100 * 1024 * 1024 * 1024,
-            account_objects: 100_000,
-            server_objects: 1_000_000,
-            account_items: 100_000,
-            server_items: 1_000_000,
-            account_revisions: 1_000_000,
-            server_revisions: 10_000_000,
-        }
+impl StorageLimits {
+    fn any(&self) -> bool {
+        self.account.is_some() || self.server.is_some()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ObjectReservation {
-    Existing,
-    New(String),
-}
+/// What a row is counted as beside its contents: its ids, its numbers and
+/// its place in the index.
+const ROW_BYTES: u64 = 128;
 
-#[derive(Debug, Clone, Copy, Default)]
-struct StorageUsage {
-    bytes: u64,
-    objects: u64,
-    items: u64,
-    revisions: u64,
-}
+const ACCOUNT_FULL: &str = "the server has no more room for this account; nothing is lost on this device,                             and it is sent once whoever runs the server allows more";
+const SERVER_FULL: &str = "the server has no more room; nothing is lost on this device,                            and it is sent once whoever runs the server allows more";
 
 /// How much of what is new one answer to a sync carries: so many items, or
 /// so many bytes of them, whichever comes first, and always at least one.
@@ -127,7 +111,7 @@ impl Default for Page {
 }
 
 /// The newest layout of the tables this program knows; see `migrate`.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 2;
 
 /// How stale a session's "last used" may get before it is written again:
 /// a write on every request would cost each sync a second trip to the disk.
@@ -135,10 +119,6 @@ const LAST_USED_STEP: i64 = 5 * 60 * 1000;
 
 /// The most characters of a device's name that are kept.
 const DEVICE_CHARS: usize = 60;
-
-/// A crashed transfer stops consuming quota after this long. A live remote
-/// transfer has a one-minute timeout and two retries, so it finishes sooner.
-const OBJECT_RESERVATION_MS: i64 = 15 * 60 * 1000;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -160,14 +140,6 @@ CREATE TABLE IF NOT EXISTS file_objects (
     user_id INTEGER NOT NULL REFERENCES users(id),
     digest TEXT NOT NULL,
     bytes INTEGER NOT NULL,
-    PRIMARY KEY (user_id, digest)
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS object_reservations (
-    user_id INTEGER NOT NULL REFERENCES users(id),
-    digest TEXT NOT NULL,
-    bytes INTEGER NOT NULL,
-    token TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
     PRIMARY KEY (user_id, digest)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS items (
@@ -199,95 +171,92 @@ impl Store {
         )?)
     }
 
-    /// Reserves both account and server capacity before an object backend is
-    /// allowed to persist bytes. The committed reservation makes concurrent
-    /// processes include an in-flight upload in their quota decisions.
-    pub(crate) fn reserve_object(&self, user: i64, hash: &str, size: usize) -> Result<ObjectReservation> {
-        let size = u64::try_from(size).map_err(|_| StoreError::StorageLimit("object is too large"))?;
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        clear_stale_reservations(&tx)?;
-        let stored: Option<u64> = tx
-            .query_row("SELECT bytes FROM file_objects WHERE user_id = ?1 AND digest = ?2", params![user, hash], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if stored.is_some() {
-            tx.commit()?;
-            return Ok(ObjectReservation::Existing);
+    /// Notes that the account has the chunk `hash`. `charged` is what
+    /// `charge_object` took for it; it is given back if the chunk was there
+    /// already, as when two uploads of it ran at once.
+    pub(crate) fn record_object(&self, user: i64, hash: &str, size: usize, charged: u64) -> Result<()> {
+        let added =
+            self.conn().execute("INSERT OR IGNORE INTO file_objects VALUES (?1,?2,?3)", params![user, hash, size]);
+        if !matches!(added, Ok(1)) {
+            self.refund(user, charged);
         }
-        let pending: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM object_reservations WHERE user_id = ?1 AND digest = ?2)",
-            params![user, hash],
-            |r| r.get(0),
-        )?;
-        if pending {
-            return Err(StoreError::Busy("this object is already being stored"));
-        }
-
-        let mut account = storage_usage(&tx, Some(user))?;
-        let mut server = storage_usage(&tx, None)?;
-        account.add_object(size)?;
-        server.add_object(size)?;
-        self.limits.check(account, server)?;
-
-        let token = crypto::new_id().map_err(|e| StoreError::Internal(e.to_string()))?;
-        tx.execute(
-            "INSERT INTO object_reservations (user_id, digest, bytes, token, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![user, hash, size, token, now()],
-        )?;
-        tx.commit()?;
-        Ok(ObjectReservation::New(token))
-    }
-
-    /// Turns an in-flight reservation into durable object metadata without
-    /// changing the amount charged to either quota.
-    pub(crate) fn complete_object(&self, user: i64, hash: &str, size: usize, token: &str) -> Result<()> {
-        let size = u64::try_from(size).map_err(|_| StoreError::StorageLimit("object is too large"))?;
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let reservation: Option<(u64, String)> = tx
-            .query_row(
-                "SELECT bytes, token FROM object_reservations WHERE user_id = ?1 AND digest = ?2",
-                params![user, hash],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        match reservation {
-            Some((reserved, owner)) if reserved == size && owner == token => {}
-            Some(_) => return Err(StoreError::Busy("this object reservation changed")),
-            None => {
-                let stored: Option<u64> = tx
-                    .query_row(
-                        "SELECT bytes FROM file_objects WHERE user_id = ?1 AND digest = ?2",
-                        params![user, hash],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                return match stored {
-                    Some(stored) if stored == size => Ok(()),
-                    _ => Err(StoreError::Busy("this object reservation expired")),
-                };
-            }
-        }
-        tx.execute("INSERT INTO file_objects VALUES (?1, ?2, ?3)", params![user, hash, size])?;
-        tx.execute(
-            "DELETE FROM object_reservations WHERE user_id = ?1 AND digest = ?2 AND token = ?3",
-            params![user, hash, token],
-        )?;
-        tx.commit()?;
+        added?;
         Ok(())
     }
 
-    /// Releases capacity after a backend or integrity failure. Matching the
-    /// token prevents an old request from cancelling a later reservation.
-    pub(crate) fn cancel_object(&self, user: i64, hash: &str, token: &str) -> Result<()> {
-        self.conn().execute(
-            "DELETE FROM object_reservations WHERE user_id = ?1 AND digest = ?2 AND token = ?3",
-            params![user, hash, token],
-        )?;
+    /// Takes the room for a chunk of `size` bytes out of what the account
+    /// and the server may store, before the chunk is written anywhere, so
+    /// that uploads under way at the same time cannot all fit in the room
+    /// left for one. Returns what was taken: `record_object` keeps it, and
+    /// `refund` gives it back when the chunk was not stored after all.
+    pub(crate) fn charge_object(&self, user: i64, size: usize) -> Result<u64> {
+        if !self.limits.any() {
+            return Ok(0);
+        }
+        let bytes = (size as u64).saturating_add(ROW_BYTES);
+        let mut usage = self.usage();
+        self.room(&usage, user, bytes as i128)?;
+        let used = usage.entry(user).or_default();
+        *used = used.saturating_add(bytes);
+        Ok(bytes)
+    }
+
+    pub(crate) fn refund(&self, user: i64, bytes: u64) {
+        if bytes > 0 {
+            let mut usage = self.usage();
+            let used = usage.entry(user).or_default();
+            *used = used.saturating_sub(bytes);
+        }
+    }
+
+    fn usage(&self) -> std::sync::MutexGuard<'_, HashMap<i64, u64>> {
+        self.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether `more` bytes for `user` still fit. What makes an account
+    /// smaller always does, also for one that is over a limit set later.
+    fn room(&self, usage: &HashMap<i64, u64>, user: i64, more: i128) -> Result<()> {
+        if more <= 0 {
+            return Ok(());
+        }
+        let fits = |used: u64, limit: Option<u64>| limit.is_none_or(|limit| used as i128 + more <= limit as i128);
+        if !fits(usage.get(&user).copied().unwrap_or(0), self.limits.account) {
+            return Err(StoreError::StorageFull(ACCOUNT_FULL));
+        }
+        if !fits(usage.values().fold(0u64, |sum, used| sum.saturating_add(*used)), self.limits.server) {
+            return Err(StoreError::StorageFull(SERVER_FULL));
+        }
         Ok(())
+    }
+
+    /// Sets how much may be stored. Where there is a limit, what each
+    /// account stores is added up once, here, and kept up from then on:
+    /// counting it again at every sync would read the whole database each time.
+    pub fn with_storage_limits(mut self, limits: StorageLimits) -> Result<Self> {
+        let mut usage = HashMap::new();
+        if limits.any() {
+            let conn = self.conn();
+            let mut statement = conn.prepare(
+                "SELECT user_id, SUM(bytes) FROM (
+                     SELECT user_id, COALESCE(SUM(length(blob)), 0) + COUNT(*) * ?1 AS bytes FROM items GROUP BY user_id
+                     UNION ALL
+                     SELECT user_id, COALESCE(SUM(length(blob)), 0) + COUNT(*) * ?1 FROM revisions GROUP BY user_id
+                     UNION ALL
+                     SELECT user_id, COALESCE(SUM(bytes), 0) + COUNT(*) * ?1 FROM file_objects GROUP BY user_id
+                 ) GROUP BY user_id",
+            )?;
+            let rows = statement.query_map(params![ROW_BYTES], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            usage = rows.collect::<rusqlite::Result<_>>()?;
+        }
+        self.limits = limits;
+        self.usage = Mutex::new(usage);
+        Ok(self)
+    }
+
+    /// What the account stores, as it counts toward a limit; `None` where
+    /// there is no limit and so no count.
+    pub fn stored_bytes(&self, user: i64) -> Option<u64> {
+        self.limits.any().then(|| self.usage().get(&user).copied().unwrap_or(0))
     }
 
     pub fn open(path: &Path, registration: Registration) -> Result<Self> {
@@ -316,18 +285,13 @@ impl Store {
             epoch: crypto::encode(&epoch),
             page: Page::default(),
             limits: StorageLimits::default(),
+            usage: Mutex::default(),
         })
     }
 
     /// Another page size than the usual one; the tests use small ones.
     pub fn with_page(mut self, page: Page) -> Self {
         self.page = page;
-        self
-    }
-
-    /// Applies deployment-specific storage ceilings.
-    pub fn with_storage_limits(mut self, limits: StorageLimits) -> Self {
-        self.limits = limits;
         self
     }
 
@@ -352,9 +316,6 @@ impl Store {
         self.conn().execute("VACUUM INTO ?1", params![part.to_str().ok_or(StoreError::Invalid("bad path"))?])?;
         let copy = Connection::open(part)?;
         copy.pragma_update(None, "synchronous", "FULL")?;
-        // Reservations describe writes in this running process, not durable
-        // objects, and must not become phantom usage after a restore.
-        copy.execute("DELETE FROM object_reservations", [])?;
         copy.execute("INSERT OR REPLACE INTO settings (name, value) VALUES ('epoch', ?1)", params![new_epoch()?])?;
         copy.close().map_err(|(_, e)| e)?;
         std::fs::rename(part, path).map_err(io)
@@ -644,12 +605,11 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut seq: u64 = tx.query_row("SELECT seq FROM users WHERE id = ?1", params![user_id], |r| r.get(0))?;
         let mut response = SyncResponse::default();
-        let mut usage = if request.changes.is_empty() {
-            None
-        } else {
-            clear_stale_reservations(&tx)?;
-            Some((storage_usage(&tx, Some(user_id))?, storage_usage(&tx, None)?))
-        };
+        // Held until the changes are in, where there is a limit: what an
+        // upload takes meanwhile must not fit in the same room.
+        let mut usage = self.limits.any().then(|| self.usage());
+        // By how much the changes accepted so far make the account larger.
+        let mut more: i128 = 0;
 
         {
             let mut newer = tx.prepare(
@@ -693,13 +653,15 @@ impl Store {
             let current_rev = current.as_ref().map_or(0, |c| c.0);
 
             if current_rev == change.base_rev {
-                let old_bytes = current.as_ref().map_or(0, |c| c.2.len());
-                let new_item = current.is_none();
-                let (account, server) = usage.as_mut().expect("changes have storage usage");
-                account.add_revision(old_bytes, blob.len(), new_item)?;
-                server.add_revision(old_bytes, blob.len(), new_item)?;
-                self.limits.check(*account, *server)?;
-
+                if let Some(usage) = &usage {
+                    // The version is kept for good, and is the current one
+                    // in place of the one before.
+                    let (new, old) = (blob.len() as i128, current.as_ref().map(|c| c.2.len() as i128));
+                    let rows = if old.is_some() { 1 } else { 2 };
+                    more += 2 * new - old.unwrap_or(0) + rows * ROW_BYTES as i128;
+                    // All or nothing: the device keeps what it sent, and sends it again.
+                    self.room(usage, user_id, more)?;
+                }
                 seq += 1;
                 tx.execute(
                     "INSERT INTO items (user_id, id, rev, deleted, blob) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -736,6 +698,10 @@ impl Store {
         response.items.retain(|item| !response.accepted.iter().any(|a| a.id == item.id));
         tx.execute("UPDATE users SET seq = ?1 WHERE id = ?2", params![seq, user_id])?;
         tx.commit()?;
+        if let Some(usage) = &mut usage {
+            let used = usage.entry(user_id).or_default();
+            *used = (*used as i128 + more).clamp(0, u64::MAX as i128) as u64;
+        }
         response.cursor = page_end.unwrap_or(seq);
         response.epoch = self.epoch.clone();
         Ok(response)
@@ -802,103 +768,6 @@ fn migrate(conn: &Connection) -> Result<()> {
              COMMIT;",
         )?;
     }
-    if version < 3 {
-        // Object writes reserve quota before leaving SQLite for the disk or
-        // remote backend. Existing objects are already complete and need no
-        // reservation rows.
-        conn.execute_batch(
-            "BEGIN;
-             CREATE TABLE IF NOT EXISTS object_reservations (
-                 user_id INTEGER NOT NULL REFERENCES users(id),
-                 digest TEXT NOT NULL,
-                 bytes INTEGER NOT NULL,
-                 token TEXT NOT NULL,
-                 created_at INTEGER NOT NULL,
-                 PRIMARY KEY (user_id, digest)
-             ) WITHOUT ROWID;
-             PRAGMA user_version = 3;
-             COMMIT;",
-        )?;
-    }
-    Ok(())
-}
-
-impl StorageLimits {
-    fn check(&self, account: StorageUsage, server: StorageUsage) -> Result<()> {
-        let checks = [
-            (account.bytes, self.account_bytes, "account storage quota exceeded"),
-            (server.bytes, self.server_bytes, "server storage quota exceeded"),
-            (account.objects, self.account_objects, "account object quota exceeded"),
-            (server.objects, self.server_objects, "server object quota exceeded"),
-            (account.items, self.account_items, "account item quota exceeded"),
-            (server.items, self.server_items, "server item quota exceeded"),
-            (account.revisions, self.account_revisions, "account revision quota exceeded"),
-            (server.revisions, self.server_revisions, "server revision quota exceeded"),
-        ];
-        checks
-            .into_iter()
-            .find(|(used, limit, _)| used > limit)
-            .map_or(Ok(()), |(_, _, message)| Err(StoreError::StorageLimit(message)))
-    }
-}
-
-impl StorageUsage {
-    fn add_object(&mut self, bytes: u64) -> Result<()> {
-        self.bytes = self.bytes.checked_add(bytes).ok_or(StoreError::StorageLimit("storage quota exceeded"))?;
-        self.objects = self.objects.checked_add(1).ok_or(StoreError::StorageLimit("object quota exceeded"))?;
-        Ok(())
-    }
-
-    /// Replacing an item changes the current-item bytes and appends the same
-    /// new blob to history. A first version also consumes an item row.
-    fn add_revision(&mut self, old_bytes: usize, new_bytes: usize, new_item: bool) -> Result<()> {
-        let old_bytes = u64::try_from(old_bytes).map_err(|_| StoreError::StorageLimit("storage quota exceeded"))?;
-        let new_bytes = u64::try_from(new_bytes).map_err(|_| StoreError::StorageLimit("storage quota exceeded"))?;
-        self.bytes = self
-            .bytes
-            .checked_sub(old_bytes)
-            .and_then(|bytes| bytes.checked_add(new_bytes))
-            .and_then(|bytes| bytes.checked_add(new_bytes))
-            .ok_or(StoreError::StorageLimit("storage quota exceeded"))?;
-        if new_item {
-            self.items = self.items.checked_add(1).ok_or(StoreError::StorageLimit("item quota exceeded"))?;
-        }
-        self.revisions = self.revisions.checked_add(1).ok_or(StoreError::StorageLimit("revision quota exceeded"))?;
-        Ok(())
-    }
-}
-
-/// Counts every representation that consumes the bounded stores. Pending
-/// objects are included so concurrent uploads cannot all pass the same check.
-fn storage_usage(conn: &Connection, user: Option<i64>) -> Result<StorageUsage> {
-    let (bytes, objects, items, revisions): (i64, i64, i64, i64) = conn.query_row(
-        "SELECT
-             COALESCE((SELECT SUM(bytes) FROM file_objects WHERE ?1 IS NULL OR user_id = ?1), 0) +
-             COALESCE((SELECT SUM(bytes) FROM object_reservations WHERE ?1 IS NULL OR user_id = ?1), 0) +
-             COALESCE((SELECT SUM(length(blob)) FROM items WHERE ?1 IS NULL OR user_id = ?1), 0) +
-             COALESCE((SELECT SUM(length(blob)) FROM revisions WHERE ?1 IS NULL OR user_id = ?1), 0),
-             (SELECT COUNT(*) FROM file_objects WHERE ?1 IS NULL OR user_id = ?1) +
-             (SELECT COUNT(*) FROM object_reservations WHERE ?1 IS NULL OR user_id = ?1),
-             (SELECT COUNT(*) FROM items WHERE ?1 IS NULL OR user_id = ?1),
-             (SELECT COUNT(*) FROM revisions WHERE ?1 IS NULL OR user_id = ?1)",
-        params![user],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
-    let nonnegative =
-        |value: i64| u64::try_from(value).map_err(|_| StoreError::Internal("negative persistent-storage usage".into()));
-    Ok(StorageUsage {
-        bytes: nonnegative(bytes)?,
-        objects: nonnegative(objects)?,
-        items: nonnegative(items)?,
-        revisions: nonnegative(revisions)?,
-    })
-}
-
-fn clear_stale_reservations(conn: &Connection) -> Result<()> {
-    conn.execute(
-        "DELETE FROM object_reservations WHERE created_at < ?1",
-        params![now().saturating_sub(OBJECT_RESERVATION_MS)],
-    )?;
     Ok(())
 }
 
@@ -953,106 +822,4 @@ fn hash(bytes: &[u8]) -> [u8; 32] {
 
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mysync_core::protocol::Change;
-
-    fn unlimited() -> StorageLimits {
-        StorageLimits {
-            account_bytes: u64::MAX,
-            server_bytes: u64::MAX,
-            account_objects: u64::MAX,
-            server_objects: u64::MAX,
-            account_items: u64::MAX,
-            server_items: u64::MAX,
-            account_revisions: u64::MAX,
-            server_revisions: u64::MAX,
-        }
-    }
-
-    fn account(store: &Store, username: &str) -> i64 {
-        let request = RegisterRequest {
-            username: username.into(),
-            kdf: KdfParams::with_salt(b"0123456789abcdef"),
-            auth_key: crypto::encode(&[1; 32]),
-            wrapped_master_key: "wrapped".into(),
-        };
-        store.register(&request).unwrap();
-        store.conn().query_row("SELECT id FROM users WHERE username = ?1", params![username], |r| r.get(0)).unwrap()
-    }
-
-    fn change(id: &str, base_rev: u64, bytes: &[u8]) -> Change {
-        Change { id: id.into(), base_rev, deleted: false, blob: crypto::encode(bytes) }
-    }
-
-    #[test]
-    fn object_count_is_reserved_before_persistence() {
-        let mut limits = unlimited();
-        limits.account_objects = 1;
-        let store = Store::in_memory(Registration::Open).unwrap().with_storage_limits(limits);
-        let user = account(&store, "ada");
-
-        let ObjectReservation::New(token) = store.reserve_object(user, "first", 6).unwrap() else {
-            panic!("a new object must reserve capacity")
-        };
-        assert!(matches!(
-            store.reserve_object(user, "first", 6),
-            Err(StoreError::Busy("this object is already being stored"))
-        ));
-        store.complete_object(user, "first", 6, &token).unwrap();
-        assert_eq!(store.reserve_object(user, "first", 6).unwrap(), ObjectReservation::Existing);
-        assert_eq!(
-            store.reserve_object(user, "second", 1).unwrap_err(),
-            StoreError::StorageLimit("account object quota exceeded")
-        );
-    }
-
-    #[test]
-    fn pending_objects_count_toward_global_bytes() {
-        let mut limits = unlimited();
-        limits.server_bytes = 10;
-        let store = Store::in_memory(Registration::Open).unwrap().with_storage_limits(limits);
-        let (first, second) = (account(&store, "ada"), account(&store, "grace"));
-        let ObjectReservation::New(token) = store.reserve_object(first, "object", 6).unwrap() else {
-            panic!("a new object must reserve capacity")
-        };
-        let request = SyncRequest { since: 0, changes: vec![change("note", 0, &[1, 2, 3])] };
-
-        assert_eq!(
-            store.sync(second, &request).unwrap_err(),
-            StoreError::StorageLimit("server storage quota exceeded")
-        );
-        store.cancel_object(first, "object", &token).unwrap();
-        assert_eq!(store.sync(second, &request).unwrap().accepted.len(), 1);
-        assert_eq!(
-            store.reserve_object(first, "object", 6).unwrap_err(),
-            StoreError::StorageLimit("server storage quota exceeded")
-        );
-    }
-
-    #[test]
-    fn sync_quota_rejection_is_atomic_and_retries_work() {
-        let mut limits = unlimited();
-        limits.account_items = 1;
-        limits.account_revisions = 1;
-        let store = Store::in_memory(Registration::Open).unwrap().with_storage_limits(limits);
-        let user = account(&store, "ada");
-        let too_many = SyncRequest { since: 0, changes: vec![change("first", 0, &[1]), change("second", 0, &[2])] };
-
-        assert_eq!(store.sync(user, &too_many).unwrap_err(), StoreError::StorageLimit("account item quota exceeded"));
-        assert_eq!(store.item_count(user).unwrap(), 0);
-        assert!(store.revisions(user, "first").unwrap().is_empty());
-
-        let first = SyncRequest { since: 0, changes: vec![change("first", 0, &[1])] };
-        assert_eq!(store.sync(user, &first).unwrap().accepted.len(), 1);
-        assert_eq!(store.sync(user, &first).unwrap().accepted[0].rev, 1);
-        assert_eq!(store.revisions(user, "first").unwrap().len(), 1);
-
-        let update = SyncRequest { since: 1, changes: vec![change("first", 1, &[2])] };
-        assert_eq!(store.sync(user, &update).unwrap_err(), StoreError::StorageLimit("account revision quota exceeded"));
-        assert_eq!(store.revisions(user, "first").unwrap().len(), 1);
-    }
 }

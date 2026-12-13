@@ -149,6 +149,33 @@ If the authenticator app for two-step sign-in is lost, turn it off here:
 linux --root /data/alpine sh -c 'MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/mysync/mysync two-step-off USERNAME'
 ```
 
+## Storage limits
+
+The server never removes anything: every version of every note stays, and
+every chunk of every file. Out of the box it also takes as much as it is
+sent. That is right for a server that is yours alone. Where other people
+have accounts, or to keep a device gone wrong from filling the disk, set a
+limit in `/var/lib/mysync/env` and restart:
+
+```sh
+MYSYNC_ACCOUNT_QUOTA=50G     # the most one account may store
+MYSYNC_SERVER_QUOTA=200G     # the most all accounts together may store
+```
+
+A number of bytes, or one with `K`, `M`, `G` or `T`. What counts is what
+the server keeps: file chunks, every version of every item and the current
+ones once more, with 128 bytes for each of them. With a limit set, the
+server adds this up once when it starts (it reads the whole database, which
+takes a moment on a large one).
+
+An account that reaches its limit is not cut down, and nothing is lost: the
+server refuses what does not fit, the apps say that the server has no more
+room, keep the changes on the device and send them again later. They go
+through once you raise the limit, the only way to make room. Choose it with
+that in mind, well above what the account holds today, and below what the
+disk has left after backups. The log says when a limit was reached, and so
+does an email if alerts are on.
+
 ## Email alerts
 
 The server can email you when something happens that you would want to
@@ -159,6 +186,7 @@ know about:
 - two-step sign-in is turned on or off;
 - sign-ins are refused after too many wrong passwords or codes (once an
   hour at most);
+- a storage limit is reached (once an hour at most);
 - a backup fails (`mysync backup`, which `update.sh` also runs).
 
 The emails say only what the server knows: the account's name, the
