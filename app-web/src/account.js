@@ -120,12 +120,13 @@ export async function signOut(session, link) {
   endSession(link)
   saveSession({ server: session.server, username: session.username })
   forgetRepoCache()
-  await clearOfflineFiles()
+  // Start every deletion before yielding in case the sign-out tab closes.
   const removals = Object.keys(APPS).map((app) => {
     setUnsent(app, 0)
     forgetSynced(app)
     return deleteRecords(session, app).catch(() => {})
   })
+  removals.push(clearOfflineFiles())
   // Removed before anything signs in again and opens them anew. A page that
   // will not let go is not waited for long.
   await Promise.race([Promise.all(removals), new Promise((done) => setTimeout(done, 3000))])
