@@ -210,3 +210,89 @@ final class MysyncCoreTests: XCTestCase {
         return outcome
     }
 }
+
+extension MysyncCoreTests {
+    @MainActor
+    func testRetryFolderImport() async throws {
+        guard let server = ProcessInfo.processInfo.environment["MYSYNC_TEST_SERVER"] else {
+            throw XCTSkip("MYSYNC_TEST_SERVER is not set")
+        }
+        let username = "files\(UInt32.random(in: 0 ..< .max))"
+        let password = "correct horse battery staple"
+        try check(response: await send(try registerRequest(server: server, username: username, password: password)))
+        let account = try await signIn(server, username, password)
+        func object(_ hash: String, body: Data? = nil) async throws -> Data {
+            let url = try XCTUnwrap(URL(string: server + "/v1/objects/" + hash))
+            var request = URLRequest(url: url)
+            request.httpMethod = body == nil ? "GET" : "POST"
+            request.httpBody = body
+            request.setValue("Bearer " + account.token, forHTTPHeaderField: "Authorization")
+            let (bytes, response) = try await URLSession.shared.data(for: request)
+            let http = try XCTUnwrap(response as? HTTPURLResponse)
+            guard (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
+            return bytes
+        }
+
+        let manager = FileManager.default
+        let temp = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: temp) }
+        let root = temp.appendingPathComponent("Archive")
+        try manager.createDirectory(at: root.appendingPathComponent("Nested/Empty"), withIntermediateDirectories: true)
+        let originals = ["same.txt": Data("hello".utf8), "Nested/same.txt": Data(repeating: 7, count: 4194305)]
+        for (path, bytes) in originals { try bytes.write(to: root.appendingPathComponent(path)) }
+        try manager.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: temp)
+
+        var folders = Set<String>()
+        var manifests = [String: String]()
+        var interrupted = false
+        var progress: FolderImport.Progress?
+        func attempt() async {
+            await FolderImport.run(root: root, parent: "here", lookup: { parent, name in
+                let path = parent + "/" + name
+                if folders.contains(path) { return .folder(path) }
+                return manifests[path] == nil ? .missing : .conflict
+            }, createFolder: { parent, name in
+                let path = parent + "/" + name
+                XCTAssertTrue(folders.insert(path).inserted)
+                return path
+            }, upload: { url, parent in
+                let path = parent + "/" + url.lastPathComponent
+                XCTAssertNil(manifests[path])
+                var sent = 0
+                manifests[path] = try await uploadEncryptedFile(url, mime: "text/plain") { hash, sealed in
+                    if sent == 1 && !interrupted {
+                        interrupted = true
+                        throw URLError(.networkConnectionLost)
+                    }
+                    _ = try await object(hash, body: sealed)
+                    sent += 1
+                }
+            }, describe: { $0.localizedDescription }, update: { progress = $0 })
+        }
+
+        await attempt()
+        XCTAssertEqual(progress?.failed.count, 1)
+        XCTAssertEqual(progress?.files, 1)
+        XCTAssertEqual(manifests.count, 1)
+        XCTAssertTrue(interrupted)
+        await attempt()
+        XCTAssertEqual(progress?.failed.count, 0)
+        XCTAssertEqual(progress?.files, 1)
+        XCTAssertEqual(progress?.skipped.count, 2)
+        XCTAssertEqual(folders, ["here/Archive", "here/Archive/Nested", "here/Archive/Nested/Empty"])
+        XCTAssertEqual(manifests.count, 2)
+        for (path, bytes) in originals {
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(path)), bytes)
+            let manifest = try XCTUnwrap(manifests["here/Archive/" + path])
+            let fields = try JSONSerialization.jsonObject(with: Data(manifest.utf8)) as? [String: Any]
+            let chunks = try XCTUnwrap(fields?["chunks"] as? [String])
+            let reader = try FileDownload(manifest: manifest)
+            var downloaded = Data()
+            for (index, hash) in chunks.enumerated() {
+                let sealed = try await object(hash)
+                downloaded.append(try reader.read(index: UInt32(index), bytes: sealed))
+            }
+            XCTAssertEqual(downloaded, bytes)
+        }
+    }
+}

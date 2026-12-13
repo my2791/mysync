@@ -36,22 +36,60 @@ final class FilesModel: SyncedModel {
     }
 
     @Published var failure: String?
+    @Published var folderProgress: FolderImport.Progress?
+    private var retrySource: (URL, String)?
+    private var importTask: Task<Void, Never>?
+    var importing: Bool { importTask != nil }
+    /// Live items by parent and name, rebuilt with `items`.
+    private var index: [String: [LibraryItem]] = [:]
+    /// What a running import created since the last `stored()`.
+    private var added: [String: FolderImport.Destination] = [:]
+    private var unstored = 0
+
+    private static func key(_ parent: String, _ name: String) -> String { parent + "/" + name }
 
     override func refresh() {
         super.refresh()
         do {
             items = try JSONDecoder().decode([LibraryItem].self, from: Data(replica.fileRecords().utf8))
                 .sorted { $0.fields.name.localizedStandardCompare($1.fields.name) == .orderedAscending }
+            index = Dictionary(grouping: items.filter { $0.fields.trashed == nil }) {
+                Self.key($0.fields.parent, $0.fields.name)
+            }
         } catch { failure = words(error) }
     }
 
     func save(_ id: String, _ patch: [String: Any]) {
-        do {
-            let bytes = try JSONSerialization.data(withJSONObject: patch)
-            _ = try replica.saveFile(id: id, patch: String(decoding: bytes, as: UTF8.self),
-                                     now: Int64(Date().timeIntervalSince1970 * 1000))
-            stored()
-        } catch { failure = words(error) }
+        do { _ = try write(id, patch) }
+        catch { failure = words(error) }
+    }
+
+    private func write(_ id: String, _ patch: [String: Any]) throws -> String {
+        let bytes = try JSONSerialization.data(withJSONObject: patch)
+        let saved = try replica.saveFile(id: id, patch: String(decoding: bytes, as: UTF8.self), now: now())
+        // An import stores and refreshes once for many records, not for each.
+        if importing, id.isEmpty, let parent = patch["parent"] as? String, let name = patch["name"] as? String {
+            added[Self.key(parent, name)] = patch["folder"] as? Bool == true ? .folder(saved) : .conflict
+            unstored += 1
+            if unstored >= 50 { flush() }
+        } else {
+            flush()
+        }
+        return saved
+    }
+
+    private func flush() {
+        unstored = 0
+        added = [:]
+        stored()
+    }
+
+    /// The core's own rules for a name, checked before any chunk is sent.
+    private func checkName(_ name: String) throws {
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name == "." || name == ".."
+            || name.utf8.count > 255 || name.contains(where: { $0 == "/" || $0 == "\\" || $0 == "\0" }) {
+            throw FolderImport.Skip("unsupported name")
+        }
     }
 
     private func transfer(_ hash: String, body: Data? = nil) async throws -> Data {
@@ -95,37 +133,70 @@ final class FilesModel: SyncedModel {
         } catch { failure = words(error) }
     }
 
-    private func uploadFile(_ url: URL, parent: String) async throws {
+    private func uploadFile(_ url: URL, parent: String, importing: Bool = false) async throws {
+        try checkName(url.lastPathComponent)
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        let length = try file.seekToEnd()
-        guard length <= 256 * 1024 * 1024 * 1024 else { failure = "Maximum file size is 256 GiB."; return }
-        try file.seek(toOffset: 0)
+        progress = 0
         let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-        let upload = try FileUpload(size: length, mime: mime)
-        var sent: UInt64 = 0
-        while sent < length {
-            let count = Int(min(length - sent, 4 * 1024 * 1024))
-            let sealed = try await Task.detached {
-                var bytes = Data()
-                while bytes.count < count {
-                    guard let part = try file.read(upToCount: count - bytes.count), !part.isEmpty else {
-                        throw URLError(.cannotDecodeContentData)
-                    }
-                    bytes.append(part)
-                }
-                return try upload.push(bytes: bytes)
-            }.value
-            guard let hash = upload.lastHash() else { throw URLError(.cannotDecodeContentData) }
-            _ = try await transfer(hash, body: sealed)
-            sent += UInt64(count)
-            report(Double(sent) / Double(length))
+        let manifest = try await uploadEncryptedFile(url, mime: mime, send: { hash, sealed in
+            _ = try await self.transfer(hash, body: sealed)
+        }, progress: { self.report($0) })
+        try Task.checkCancellation()
+        // A sync may have added a sibling while the chunks were in flight.
+        if importing {
+            guard case .missing = destination(parent, url.lastPathComponent) else {
+                throw FolderImport.Skip("name already exists")
+            }
         }
-        guard try file.seekToEnd() == length else { throw URLError(.cannotDecodeContentData) }
-        let data = try JSONSerialization.jsonObject(with: Data(upload.manifest().utf8))
-        save("", ["folder": false, "parent": parent, "name": url.lastPathComponent, "data": data])
+        let data = try JSONSerialization.jsonObject(with: Data(manifest.utf8))
+        _ = try write("", ["folder": false, "parent": parent, "name": url.lastPathComponent, "data": data])
+    }
+
+    private func destination(_ parent: String, _ name: String) -> FolderImport.Destination {
+        if let created = added[Self.key(parent, name)] { return created }
+        let matches = index[Self.key(parent, name)] ?? []
+        guard let first = matches.first else { return .missing }
+        return matches.count == 1 && first.fields.folder ? .folder(first.id) : .conflict
+    }
+
+    func importFolder(_ root: URL, parent: String) async {
+        guard !busy else { return }
+        // Until the first sync is through, what the account already holds is unknown.
+        guard !fetching else {
+            failure = "Wait for the first sync to finish, then import the folder."
+            return
+        }
+        busy = true
+        retrySource = (root, parent)
+        let scoped = root.startAccessingSecurityScopedResource()
+        let task = Task {
+            await FolderImport.run(root: root, parent: parent, lookup: destination, createFolder: { parent, name in
+                try self.checkName(name)
+                return try self.write("", ["folder": true, "parent": parent, "name": name])
+            }, upload: { url, parent in
+                try await self.uploadFile(url, parent: parent, importing: true)
+            }, describe: words, update: { self.folderProgress = $0 })
+        }
+        importTask = task
+        await task.value
+        importTask = nil
+        flush()
+        if scoped { root.stopAccessingSecurityScopedResource() }
+        busy = false
+    }
+
+    func cancelImport() {
+        importTask?.cancel()
+    }
+
+    func retryImport() async {
+        if let (root, parent) = retrySource { await importFolder(root, parent: parent) }
+    }
+
+    func dismissImport() {
+        retrySource = nil
+        folderProgress = nil
     }
 
     func download(_ item: LibraryItem, to folder: URL) async throws {

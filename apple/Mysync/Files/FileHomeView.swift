@@ -1,3 +1,4 @@
+import MysyncCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -8,6 +9,7 @@ struct FileHomeView: View {
     @State private var bin = false
     @State private var query = ""
     @State private var importing = false
+    @State private var importingFolder = false
     @State private var download: LibraryItem?
     @State private var naming = false
     @State private var editing: LibraryItem?
@@ -27,6 +29,9 @@ struct FileHomeView: View {
             let rows = visible
             List {
                 if let status = files.status { Text(status).font(.caption) }
+                if let progress = files.folderProgress {
+                    importReport(progress)
+                }
                 if files.busy { ProgressView(value: files.progress) }
                 if bin || !parent.isEmpty {
                     Button("All files") { parent = ""; bin = false; query = "" }
@@ -41,6 +46,7 @@ struct FileHomeView: View {
                     Menu {
                         if !bin {
                             Button("Upload") { download = nil; importing = true }
+                            Button("Import folder") { importingFolder = true }
                             Button("New folder") { editing = nil; name = ""; naming = true }
                             Button("Recycle bin") { bin = true; query = "" }
                         }
@@ -65,6 +71,15 @@ struct FileHomeView: View {
                 case .failure(let error): files.failure = words(error)
                 }
             }
+            // On a view of its own: one view presents only one importer.
+            .background {
+                Color.clear.fileImporter(isPresented: $importingFolder, allowedContentTypes: [.folder]) { result in
+                    switch result {
+                    case .success(let url): Task { await files.importFolder(url, parent: parent) }
+                    case .failure(let error): files.failure = words(error)
+                    }
+                }
+            }
             .alert(editing == nil ? "New folder" : "Rename", isPresented: $naming) {
                 TextField("Name", text: $name)
                 Button("Cancel", role: .cancel) {}
@@ -80,6 +95,33 @@ struct FileHomeView: View {
             .alert("myfiles", isPresented: Binding(get: { files.failure != nil }, set: { if !$0 { files.failure = nil } })) {
                 Button("OK") { files.failure = nil }
             } message: { Text(files.failure ?? "") }
+        }
+    }
+
+    private func importReport(_ progress: FolderImport.Progress) -> some View {
+        Section("Folder import") {
+            Text("\(progress.files) files copied, \(progress.folders) folders created")
+            if !progress.current.isEmpty {
+                ProgressView { Text(progress.current) }
+            }
+            if !progress.failed.isEmpty {
+                DisclosureGroup("Failed (\(progress.failed.count))") {
+                    ForEach(progress.failed.indices, id: \.self) { Text(progress.failed[$0]) }
+                }
+            }
+            if !progress.skipped.isEmpty {
+                DisclosureGroup("Skipped (\(progress.skipped.count))") {
+                    ForEach(progress.skipped.indices, id: \.self) { Text(progress.skipped[$0]) }
+                }
+            }
+            if files.importing {
+                Button("Cancel import", role: .destructive) { files.cancelImport() }
+            } else if !files.busy {
+                if !progress.failed.isEmpty {
+                    Button("Retry import") { Task { await files.retryImport() } }
+                }
+                Button("Dismiss") { files.dismissImport() }
+            }
         }
     }
 
@@ -99,7 +141,7 @@ struct FileHomeView: View {
         }
         .disabled(files.busy)
         .contextMenu {
-            if !bin {
+            if !bin && !files.busy {
                 Button("Rename") { editing = item; name = f.name; naming = true }
                 Button(f.favorite == true ? "Remove favorite" : "Add favorite") {
                     files.save(item.id, ["favorite": f.favorite != true])

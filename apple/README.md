@@ -8,7 +8,8 @@ a Mac with `sh scripts/build-apple.sh`, select the Myfiles scheme and configure
 the same team and Keychain group as the other targets. See the
 [storage setup](../server/deploy/files.md) before attempting uploads.
 
-Use the menu to import a document, create folders or open the recycle bin.
+Use the menu to upload a document, import a folder from iCloud Drive,
+create folders or open the recycle bin.
 Tap a file to export a decrypted copy through the system picker. Long press
 for rename, favorite and recycle actions. Tapping a binned item restores it
 at the root. The standalone target does not register a Files provider.
@@ -46,7 +47,7 @@ One test runs a whole account against a real server. Start one that takes new
 accounts and point the test at it:
 
 ```sh
-MYSYNC_LISTEN=127.0.0.1:3199 MYSYNC_DATA=/tmp/mysync-test.sqlite MYSYNC_REGISTRATION=open cargo run -p mysync-server &
+MYSYNC_LISTEN=127.0.0.1:3199 MYSYNC_DATA=/tmp/mysync-test.sqlite MYSYNC_OBJECTS=/tmp/mysync-test-objects MYSYNC_REGISTRATION=open cargo run -p mysync-server &
 MYSYNC_TEST_SERVER=http://127.0.0.1:3199 swift test
 ```
 
@@ -302,3 +303,20 @@ syncing and searching from start to end.
 Stretching a password (`registerRequest`, `SignIn.loginRequest`,
 `Session.passwordRequest`) takes a second or two: call those off the main
 thread.
+
+## Checking myfiles folder import on iPhone and iPad
+
+1. In iCloud Drive, make an Archive folder containing `same.txt`,
+   `Nested/same.txt` with different contents, `Nested/Empty/` and a file
+   larger than 4 MiB but smaller than 128 MiB. Record the files' SHA-256
+   hashes. Use Remove Download on one file and confirm the cloud icon.
+2. In myfiles, open a destination folder and choose **Import folder**.
+   Pick Archive. Check the displayed paths and counts. Interrupt the
+   connection after a file finishes, then restore it and use **Retry import**.
+3. Check that Archive appears once under the destination, both copies of
+   same.txt appear in their own folders, and Empty exists. Existing folders
+   are reused. Files with matching names are reported as skipped, even if
+   their contents differ. After a restart, select the same source and
+   destination again to resume.
+4. After sync, download the files on another device. Compare their hashes
+   with the originals and confirm the originals remain in iCloud Drive.
