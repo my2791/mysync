@@ -143,8 +143,18 @@ fn client_address(headers: &HeaderMap, extensions: &Extensions) -> String {
 }
 
 impl App {
+    fn too_many_attempts(wait: std::time::Duration) -> Response {
+        let minutes = wait.as_secs().div_ceil(60).max(1);
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
+        let body = json!({ "error": format!("too many failed attempts; try again in {minutes} {unit}") });
+        let retry = [(header::RETRY_AFTER, wait.as_secs().max(1).to_string())];
+        (StatusCode::TOO_MANY_REQUESTS, retry, Json(body)).into_response()
+    }
+
     /// Runs a check of a password or a code. Wrong answers are counted, per
-    /// address and per account, and too many of them close the door for a while.
+    /// address and per account. An address with too many failures is stopped
+    /// before the check; an account-wide burst only hides another wrong answer,
+    /// so somebody else cannot use it to lock out the right answer.
     fn guarded<T>(
         &self,
         address: &str,
@@ -155,19 +165,20 @@ impl App {
             (format!("address:{address}"), PER_ADDRESS),
             (format!("account:{}", username.trim().to_lowercase()), PER_ACCOUNT),
         ];
-        if let Some(wait) = self.limiter.blocked(&keys, Instant::now()) {
-            let minutes = wait.as_secs().div_ceil(60).max(1);
-            let unit = if minutes == 1 { "minute" } else { "minutes" };
-            let body = json!({ "error": format!("too many failed attempts; try again in {minutes} {unit}") });
-            let retry = [(header::RETRY_AFTER, wait.as_secs().max(1).to_string())];
-            return Err((StatusCode::TOO_MANY_REQUESTS, retry, Json(body)).into_response());
+        let (address_keys, account_keys) = keys.split_at(1);
+        if let Some(wait) = self.limiter.blocked(address_keys, Instant::now()) {
+            return Err(Self::too_many_attempts(wait));
         }
         check().map_err(|error| {
             if matches!(error, StoreError::Unauthorized | StoreError::WrongCode) {
                 let now = Instant::now();
+                let account_wait = self.limiter.blocked(account_keys, now);
                 self.limiter.failed(&keys, now);
                 if let Some(wait) = self.limiter.blocked(&keys, now) {
                     self.alert_burst(address, username, wait, now);
+                }
+                if let Some(wait) = account_wait {
+                    return Self::too_many_attempts(wait);
                 }
             }
             error.into_response()
@@ -183,7 +194,7 @@ impl App {
         let text = format!(
             "Too many wrong passwords or codes were given to your mysync server.\n\n\
              Last account tried: {}\nLast address: {}\n\n\
-             Further attempts are refused for {minutes} min. Nothing was let in. \
+             Further wrong answers are refused for {minutes} min. Nothing was let in. \
              If this goes on, it is reported again in an hour at the earliest.",
             plain(username),
             plain(address),
@@ -396,4 +407,32 @@ async fn sync(State(app): State<App>, SignedIn(user): SignedIn, Json(request): J
 async fn revisions(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
     let user = app.store.authenticate(token(&headers)?)?;
     Ok(Json(app.store.revisions(user, &id)?).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distributed_failures_do_not_lock_out_the_right_answer() {
+        let app = App {
+            store: Arc::new(Store::in_memory(Registration::First).unwrap()),
+            limiter: Arc::default(),
+            alerts: None,
+        };
+
+        for attempt in 0..PER_ACCOUNT.failures {
+            let address = format!("attacker-{}", attempt / PER_ADDRESS.failures);
+            let response =
+                app.guarded(&address, "Ada", || Err::<(), StoreError>(StoreError::Unauthorized)).unwrap_err();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let owner = app.guarded("owner", "ada", || Ok::<_, StoreError>("signed in"));
+        assert!(matches!(owner, Ok("signed in")));
+
+        let response =
+            app.guarded("another-attacker", "ADA", || Err::<(), StoreError>(StoreError::Unauthorized)).unwrap_err();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
 }
