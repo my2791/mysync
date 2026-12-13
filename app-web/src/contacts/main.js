@@ -49,6 +49,7 @@ async function openContacts(session) {
   let inBin = false
   /** While a contact is being written: `{ id }`, the id null for a new one. */
   let editing = null
+  contacts.hasDraft = () => editing?.changed?.() ?? false
   // A contact that is being typed and not yet saved counts as unsent too, so
   // that signing out elsewhere on the site warns about it.
   const tellUnsent = () => setUnsent('mycontacts', contacts.unsent + (editing?.changed?.() ? 1 : 0))

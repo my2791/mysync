@@ -40,9 +40,13 @@ const unsentKnown = {}
 
 export function setUnsent(app, count) {
   if (unsentKnown[app] === count) return
-  unsentKnown[app] = count
-  if (count) localStorage.setItem(UNSENT + app, String(count))
-  else localStorage.removeItem(UNSENT + app)
+  try {
+    if (count) localStorage.setItem(UNSENT + app, String(count))
+    else localStorage.removeItem(UNSENT + app)
+    unsentKnown[app] = count
+  } catch {
+    // A full localStorage must not interrupt an edit or its IndexedDB write.
+  }
 }
 
 export const unsentIn = (app) => Number(localStorage.getItem(UNSENT + app)) || 0
@@ -106,6 +110,41 @@ export function syncedWhen(at, now = new Date()) {
 // share what the browser keeps, but each is a replica of its own.
 const databaseName = ({ server, username }, app) => `${app}:${username}@${new URL(server).host}`
 
+const recoveryKey = (session, app) => 'mysync.recovery.' + databaseName(session, app)
+
+// A tab can disappear before even starting an IndexedDB transaction. Only
+// store the core's sealed records and deletions here, never editor contents.
+export function recoveryLog(session, app) {
+  const key = recoveryKey(session, app)
+  let saved = localStorage.getItem(key)
+  const ops = saved ? JSON.parse(saved) : []
+  return {
+    ops,
+    overlay(entries) {
+      const records = new Map(entries)
+      for (const { key, value } of ops) {
+        if (value === null) records.delete(key)
+        else records.set(key, value)
+      }
+      return [...records]
+    },
+    replace(batch) {
+      try {
+        // A tab that lost the account must not erase its successor's edits
+        // or recreate the backup after explicit sign-out.
+        if (loadSession()?.token !== session.token || localStorage.getItem(key) !== saved) return false
+        const next = batch.length ? JSON.stringify(batch) : null
+        if (next) localStorage.setItem(key, next)
+        else localStorage.removeItem(key)
+        saved = next
+        return true
+      } catch {
+        return false
+      }
+    },
+  }
+}
+
 function request(req) {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result)
@@ -120,12 +159,14 @@ export async function openRecords(session, app = 'mysync') {
   // Signing out removes the database. A page that is still open, or asleep
   // in the background, must not hold that up.
   db.onversionchange = () => db.close()
+  const recovery = recoveryLog(session, app)
   return {
+    recovery,
     /** All records, as `[[key, value], ...]`. */
     async all() {
       const store = db.transaction('records').objectStore('records')
       const [keys, values] = await Promise.all([request(store.getAllKeys()), request(store.getAll())])
-      return keys.map((key, i) => [key, values[i]])
+      return recovery.overlay(keys.map((key, i) => [key, values[i]]))
     },
     /** Applies `[{key, value}]` in one transaction; a null value removes. */
     apply(ops) {
@@ -147,5 +188,6 @@ export async function openRecords(session, app = 'mysync') {
 }
 
 export function deleteRecords(session, app = 'mysync') {
+  localStorage.removeItem(recoveryKey(session, app))
   return request(indexedDB.deleteDatabase(databaseName(session, app)))
 }

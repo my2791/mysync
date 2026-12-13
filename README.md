@@ -51,6 +51,14 @@ confirms it, so a dropped connection or a crash only means sending it again.
 If the server is restored from a backup (one made with `mysync backup`),
 devices notice and send everything again.
 
+**Closing a browser tab.** While an edit is waiting for IndexedDB, the web
+app keeps a temporary copy of the encrypted records in localStorage. Reopening
+the app recovers those changes even offline. The copy is removed after the
+write succeeds or when you sign out. If storage is full or a form still has
+unsaved changes, the browser may warn you before leaving. Some browsers skip
+that warning, especially on mobile. Save open forms and keep the tab open
+if the app reports a storage problem.
+
 ## Building and running
 
 Needs Rust (with the `wasm32-unknown-unknown` target), `wasm-bindgen-cli`
@@ -204,6 +212,7 @@ server as a new release.
 
 ```sh
 cargo test                            # core rules, server, randomised multi-device runs
+npm --prefix app-web test             # web sync and recovery tests
 node app-web/test/e2e.mjs             # two browsers, web app and server on separate origins
 node app-web/test/vault-e2e.mjs       # the password vault, beside the notes app
 node app-web/test/tasks-e2e.mjs       # the tasks, beside the notes app

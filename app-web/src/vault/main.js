@@ -60,6 +60,7 @@ async function openVault(session) {
   let kindShown = null
   /** While a login is being written: `{ id }`, the id null for a new one. */
   let editing = null
+  vault.hasDraft = () => editing?.changed?.() ?? false
   // A login that is being typed and not yet saved counts as unsent too, so
   // that signing out elsewhere on the site warns about it.
   const tellUnsent = () => setUnsent('myvault', vault.unsent + (editing?.changed?.() ? 1 : 0))

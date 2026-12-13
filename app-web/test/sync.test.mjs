@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
+import { recoveryLog } from '../src/storage.js'
 
 // Replace only the generated WASM bindings. Use the real sync loop, HTTP
 // adapter and last-sync marker without needing a Rust build or a browser.
@@ -19,7 +20,11 @@ function setup(t, apply) {
   const markers = new Map()
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   Object.defineProperty(globalThis, 'localStorage', {
-    configurable: true, value: { setItem: (key, value) => markers.set(key, value) },
+    configurable: true, value: {
+      getItem: key => markers.get(key) ?? null,
+      setItem: (key, value) => markers.set(key, value),
+      removeItem: key => markers.delete(key),
+    },
   })
   t.after(() => {
     if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
@@ -129,4 +134,87 @@ test('the next page waits for a successful commit', async t => {
   await done
   assert.equal(schedule.mock.callCount(), 1)
   assert.equal(markers.size, 1)
+})
+
+test('reopening replays sealed edits and deletions before a successful retry', async t => {
+  const { client } = setup(t, async () => { throw Error('disk full') })
+  const log = () => recoveryLog(client.session, client.app)
+  client.records.recovery = log()
+  const ops = [first[0], { key: 'old', value: null }]
+  client.replica.ops = ops
+  client.changed()
+  assert.deepEqual(log().ops, ops, 'backup exists synchronously')
+  assert.equal(await client.writes, false)
+  const recovery = log()
+  const stored = recovery.overlay([['old', 'deleted'], ['other', 'kept']])
+  assert.deepEqual(stored, [['other', 'kept'], ['a', 'one']])
+  let committed
+  const reopened = new Synced({
+    session: client.session, app: client.app, stored,
+    records: { recovery, apply: async batch => { committed = batch } },
+  })
+  await reopened.persist()
+  assert.deepEqual(committed, ops)
+  assert.deepEqual(log().ops, [])
+})
+
+test('an earlier commit cannot clear a newer edit to the same record', async t => {
+  const writing = Promise.withResolvers()
+  const { client } = setup(t, ops => {
+    if (ops[0].value === 'one') return writing.promise
+    throw Error('aborted')
+  })
+  const log = () => recoveryLog(client.session, client.app)
+  client.records.recovery = log()
+  client.replica.ops = [first[0]]
+  client.changed()
+  await Promise.resolve()
+  const newer = [{ key: 'a', value: 'updated' }]
+  client.replica.ops = newer
+  client.changed()
+  writing.resolve()
+  await client.writes
+  assert.deepEqual(log().ops, newer)
+})
+
+test('recovery stays with its app and account and respects sign-out and tab takeover', t => {
+  const { client } = setup(t)
+  const session = { ...client.session, token: 'active' }
+  localStorage.setItem('mysync.session', JSON.stringify(session))
+  const old = recoveryLog(session, client.app)
+  assert.ok(old.replace(first))
+  assert.deepEqual(recoveryLog(session, 'myvault').ops, [])
+  assert.deepEqual(recoveryLog({ ...session, username: 'other' }, client.app).ops, [])
+  const current = recoveryLog(session, client.app)
+  assert.ok(current.replace(second))
+  assert.equal(old.replace([]), false)
+  assert.deepEqual(recoveryLog(session, client.app).ops, second)
+  localStorage.removeItem('mysync.session')
+  assert.equal(current.replace(first), false)
+})
+
+test('warn before leaving an unprotected edit or dirty form and stop warning after commit', async t => {
+  const writing = Promise.withResolvers()
+  const { client } = setup(t, () => writing.promise)
+  client.records.recovery = recoveryLog(client.session, client.app)
+  t.mock.method(localStorage, 'setItem', () => { throw Error('quota exceeded') })
+  globalThis.window = new EventTarget()
+  globalThis.document = new EventTarget()
+  t.after(() => {
+    client.stop()
+    delete globalThis.window
+    delete globalThis.document
+  })
+  const leave = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }))
+  client.start()
+  assert.ok(leave())
+  client.hasDraft = () => true
+  assert.equal(leave(), false)
+  client.hasDraft = () => false
+  client.flush = () => client.changed()
+  client.replica.ops = first
+  assert.equal(leave(), false)
+  writing.resolve()
+  await client.writes
+  assert.ok(leave())
 })

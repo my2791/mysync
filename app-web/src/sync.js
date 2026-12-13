@@ -29,7 +29,10 @@ export class Synced extends EventTarget {
     /** Nothing is stored here yet, and no sync has said that this is all there is. */
     this.first = stored.length === 0
     this.writes = Promise.resolve(true)
-    this.pending = new Map()
+    this.pending = new Map((records.recovery?.ops ?? []).map(op => [op.key, op]))
+    this.backingUp = this.pending.size > 0
+    this.atRisk = false
+    this.hasDraft = () => false
     this.storageProblem = ''
     /** Set by the interface: writes what is being typed into the replica. */
     this.flush = () => {}
@@ -62,27 +65,36 @@ export class Synced extends EventTarget {
   }
 
   changed() {
-    this.persist()
+    this.persist(true)
     this.emit('change')
     this.syncSoon(EDIT_SYNC_DELAY)
   }
 
   /** Stores what the core wants stored, one batch after another. */
-  persist() {
+  persist(localEdit = false) {
     const ops = JSON.parse(this.replica.drain_persist())
     // drain_persist forgets these keys. Keep them until the transaction
     // commits, so a newer cursor can never be saved past a failed batch.
+    for (const op of ops) this.pending.set(op.key, op)
+    // pagehide may be the last synchronous code this tab runs. Ordinary
+    // downloads can be fetched again and need no localStorage space.
+    if (localEdit && ops.length) this.backingUp = true
+    if (this.backingUp && ops.length) this.backup()
     this.writes = this.writes.then(async () => {
-      for (const op of ops) this.pending.set(op.key, op)
       if (!this.pending.size) return true
+      const batch = [...this.pending.values()]
       try {
-        await this.records.apply([...this.pending.values()])
+        await this.records.apply(batch)
       } catch (error) {
         this.storageProblem = `Changes cannot be saved in this browser (${error?.message || error}).`
         this.emit('status')
         return false
       }
-      this.pending.clear()
+      // An edit made during the transaction can replace the same key.
+      for (const op of batch) {
+        if (this.pending.get(op.key) === op) this.pending.delete(op.key)
+      }
+      if (this.backingUp) this.backup()
       if (this.storageProblem) {
         this.storageProblem = ''
         this.emit('status')
@@ -92,7 +104,25 @@ export class Synced extends EventTarget {
     return this.writes
   }
 
+  backup() {
+    this.backingUp = this.pending.size > 0
+    const saved = this.records.recovery?.replace([...this.pending.values()])
+    this.atRisk = this.backingUp && !saved
+  }
+
   start() {
+    if (this.pending.size) this.persist()
+    const beforeClose = event => {
+      try {
+        this.flush()
+        if (!this.atRisk && !this.hasDraft()) return
+      } catch {
+        // A failed editor flush also needs the browser's leave warning.
+      }
+      event.preventDefault()
+      event.returnValue = true
+    }
+    window.addEventListener('beforeunload', beforeClose)
     const wake = () => document.visibilityState === 'visible' && this.syncSoon(0)
     document.addEventListener('visibilitychange', wake)
     window.addEventListener('online', wake)
@@ -103,6 +133,7 @@ export class Synced extends EventTarget {
       clearInterval(interval)
       document.removeEventListener('visibilitychange', wake)
       window.removeEventListener('online', wake)
+      window.removeEventListener('beforeunload', beforeClose)
     }
     this.syncSoon(0)
   }
