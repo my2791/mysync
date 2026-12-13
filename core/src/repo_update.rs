@@ -273,11 +273,7 @@ impl Replica {
         let item = self.repo_account_item(&place.account)?;
         let account = RepoAccount::of(&item);
         checked_host(&account.host)?;
-        Ok(Copy {
-            account,
-            token: text(&item, "token"),
-            path: checked_path(&place.path)?.to_string(),
-        })
+        Ok(Copy { account, token: text(&item, "token"), path: checked_path(&place.path)?.to_string() })
     }
 
     /// The question of what a copy has: its branches and tags. `writing`

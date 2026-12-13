@@ -2,7 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- A server with trusted HTTPS may be reached by its local-network name. -->
+	<!-- Without TLS only this device itself is reached (a server tried out
+	     on the Mac the simulator runs on). The apps refuse every other
+	     http:// address themselves: the rule is the core's. -->
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

@@ -10,7 +10,7 @@ use mysync_server::store::{Page, Registration, Store};
 use std::sync::Arc;
 use tower::ServiceExt;
 
-const SERVER: &str = "http://server.test";
+const SERVER: &str = "https://server.test";
 
 /// What an app does with a request: carry it over, bring the answer back.
 async fn send(app: &axum::Router, request: Request) -> Response {

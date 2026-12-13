@@ -32,6 +32,11 @@ impl Request {
     }
 
     fn post(server: &str, path: &str, body: &impl Serialize) -> Result<Request> {
+        // Nothing that carries a password's key or a session is even written
+        // for an address it would reach unencrypted.
+        if !encrypted_address(server) {
+            return Err(not_encrypted());
+        }
         let body = serde_json::to_string(body).map_err(|error| crate::Error::Invalid(error.to_string()))?;
         Ok(Request { method: "POST", url: format!("{server}{path}"), token: None, body: Some(body) })
     }
@@ -39,6 +44,14 @@ impl Request {
     fn with(mut self, session: &Session) -> Request {
         self.token = Some(session.token.clone());
         self
+    }
+
+    /// What to answer in place of sending this request, if it would travel
+    /// unencrypted. Whatever carries requests asks this first, and sends
+    /// only if there is no such answer; the core reads the answer as it
+    /// reads any other, and says why nothing was sent.
+    pub fn refused(&self) -> Option<Response> {
+        (!encrypted_address(&self.url)).then(|| Response { status: 0, body: REFUSED.into() })
     }
 }
 
@@ -85,6 +98,9 @@ impl Response {
         if (200..300).contains(&self.status) {
             return Ok(&self.body);
         }
+        if self.status == 0 && self.body == REFUSED {
+            return Err(not_encrypted());
+        }
         let mut failure = Failure {
             status: self.status,
             message: format!("The server answered with an error ({}).", self.status),
@@ -114,6 +130,46 @@ impl Response {
 
 fn unexpected() -> Failure {
     crate::Error::Invalid("the server's answer cannot be read".into()).into()
+}
+
+/// What a refused request is answered with; see [`Request::refused`].
+const REFUSED: &str = "refused: the address is not encrypted";
+
+/// Whether anything may be sent to this address. Not over plain `http://`:
+/// what signs a device in, and the token of a repository account, would
+/// cross the network for anybody on it to read. This device itself
+/// (`localhost`) is no network to cross, so a server tried out there needs
+/// no certificate. The one rule for the server's address and for a
+/// repository provider's, in every app.
+pub fn encrypted_address(url: &str) -> bool {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once(':') else { return true };
+    if !scheme.eq_ignore_ascii_case("http") {
+        // `https`, or no address at all but a path on the page's own site.
+        return true;
+    }
+    // Whatever a browser would still read as the start of a host.
+    let rest = rest.trim_start_matches(['/', '\\']);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let name = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
+}
+
+fn not_encrypted() -> Failure {
+    Failure {
+        status: 0,
+        message: "This server’s address is not encrypted (http://), so nothing is sent to it. \
+                  What is on this device stays here. Give the server HTTPS, then sign in with its https:// address."
+            .into(),
+        unreachable: false,
+        code_required: false,
+        wrong_code: false,
+    }
 }
 
 /// Tidies what was typed as the server's address: `sync.example.org` works.
@@ -234,6 +290,9 @@ pub fn new_password_problem(password: &str, repeat: &str) -> Option<String> {
 /// Creates an account; signing in comes after, as on any other device.
 /// Stretching the password takes a second or two.
 pub fn register_request(server: &str, username: &str, password: &str) -> Result<Request> {
+    if !encrypted_address(&server_url(server)) {
+        return Err(not_encrypted());
+    }
     let kdf = KdfParams::generate()?;
     let keys = crypto::derive_password_keys(password, &kdf)?;
     let request = RegisterRequest {
@@ -666,6 +725,61 @@ mod tests {
         assert_eq!(server_url(" sync.example.org// "), "https://sync.example.org");
         assert_eq!(server_url("HTTP://localhost:3100"), "HTTP://localhost:3100");
         assert_eq!(server_url(" "), "");
+    }
+
+    #[test]
+    fn nothing_is_sent_to_an_address_that_is_not_encrypted() {
+        for fine in [
+            "",
+            "/v1/sync",
+            "https://sync.example.org/v1/sync",
+            "HTTPS://192.168.1.5",
+            "http://localhost:3100/v1/info",
+            "HTTP://127.0.0.1:8080",
+            "http://[::1]:3100/",
+            "http://127.9.9.9",
+        ] {
+            assert!(encrypted_address(fine), "{fine}");
+        }
+        for open in [
+            "http://192.168.1.5:3000/v1/sync",
+            " HTTP://sync.local/",
+            "http://sync.example.org",
+            "http://localhost.example.org",
+            "http://[fe80::1]:3000",
+            "http://ann@127.0.0.1.example.org",
+            "http://127.0.0.1@sync.example.org",
+            "http:/sync.example.org",
+            "http:\\\\sync.example.org",
+            "http://",
+        ] {
+            assert!(!encrypted_address(open), "{open}");
+        }
+
+        // Signing in: no request with the password's key is written at all,
+        // and the first one, which carries nothing, is answered without being sent.
+        let sign_in = SignIn::new("http://192.168.1.5:3000", "Ada", "iPhone");
+        let refused = sign_in.params_request().refused().expect("not to be sent");
+        let failure = refused.ok().unwrap_err();
+        assert!(failure.message.contains("not encrypted") && !failure.unreachable, "{failure:?}");
+        assert!(register_request("http://sync.local", "ada", "correct horse battery").is_err());
+        assert!(!registration_open(&registration_request("http://sync.local").refused().unwrap()));
+
+        // A device that signed in to such an address before: nothing goes
+        // out, the reason is said, and what was not sent yet stays so.
+        let mut session = session();
+        session.server = "http://192.168.1.5:3000".into();
+        let mut replica = Replica::new([7; 32]);
+        replica.create("note", serde_json::Map::new(), 1).unwrap();
+        let failure = session.sync_request(&mut replica).unwrap_err();
+        assert!(failure.message.contains("stays here"), "{failure:?}");
+        assert_eq!(replica.unsent(), 1);
+        assert!(session.history_request("a").refused().is_some());
+        assert!(session.history(&replica, "a", &session.history_request("a").refused().unwrap()).is_err());
+
+        // This device itself and https go out as ever.
+        session.server = "http://127.0.0.1:3100".into();
+        assert!(session.sync_request(&mut replica).unwrap().refused().is_none());
         let request = SignIn::new("s.example/", " Dà vide ", "").params_request();
         assert_eq!(request.url, "https://s.example/v1/auth/params?username=d%C3%A0%20vide");
         assert_eq!((request.method, request.token, request.body), ("GET", None, None));

@@ -523,6 +523,12 @@ impl From<Response> for client::Response {
     }
 }
 
+impl From<client::Response> for Response {
+    fn from(response: client::Response) -> Response {
+        Response { status: response.status, body: response.body }
+    }
+}
+
 /// A device that is signed in. Apps keep this between runs, in the keychain.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SessionInfo {
@@ -1160,6 +1166,22 @@ pub struct TextTable {
 #[uniffi::export]
 pub fn server_url(text: String) -> String {
     client::server_url(&text)
+}
+
+/// Whether anything may be sent to this address: only where it travels
+/// encrypted (`https://`), or not at all (this device itself). The one rule
+/// for every request an app makes with a session or a token.
+#[uniffi::export]
+pub fn encrypted_address(url: String) -> bool {
+    client::encrypted_address(&url)
+}
+
+/// The answer to give in place of sending a request to this address, if it
+/// would travel unencrypted: the core reads it and says why nothing was sent.
+#[uniffi::export]
+pub fn request_refused(url: String) -> Option<Response> {
+    let request = client::Request { method: "GET", url, token: None, body: None };
+    request.refused().map(Response::from)
 }
 
 /// The sync in a few words, for the line every app shows.

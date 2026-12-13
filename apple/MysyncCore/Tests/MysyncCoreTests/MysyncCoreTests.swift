@@ -41,17 +41,27 @@ final class MysyncCoreTests: XCTestCase {
         }
     }
 
-    func testCredentialURLsRequireSecureTransport() {
+    func testNothingIsSentToAnAddressThatIsNotEncrypted() async {
         XCTAssertNotNil(credentialURL("https://sync.example.org"))
         XCTAssertNil(credentialURL("http://192.168.1.5:3000"))
         XCTAssertNil(credentialURL("http://sync.local"))
-        #if DEBUG
+        XCTAssertNil(credentialURL("http://127.0.0.1.example.org"))
+        // This device itself is no network to cross: the same in every build.
         XCTAssertNotNil(credentialURL("http://127.0.0.1:3000"))
         XCTAssertNotNil(credentialURL("http://[::1]:3000"))
-        #else
-        XCTAssertNil(credentialURL("http://127.0.0.1:3000"))
-        XCTAssertNil(credentialURL("http://[::1]:3000"))
-        #endif
+        XCTAssertNotNil(credentialURL("http://localhost:3000"))
+
+        // The request is answered without being sent, and the answer says why:
+        // not that the server cannot be reached.
+        let answer = await send(registrationRequest(server: "http://192.168.1.5:3000"))
+        XCTAssertEqual(answer.status, 0)
+        XCTAssertFalse(registrationOpen(response: answer))
+        XCTAssertThrowsError(try check(response: answer)) { error in
+            guard case let MysyncError.Failed(_, message, unreachable, _, _) = error else { return XCTFail("\(error)") }
+            XCTAssertFalse(unreachable)
+            XCTAssertTrue(message.contains("not encrypted"), message)
+        }
+        XCTAssertThrowsError(try registerRequest(server: "http://sync.local", username: "ada", password: "correct horse battery"))
     }
 
     /// The whole life of an account, against a real server: set
