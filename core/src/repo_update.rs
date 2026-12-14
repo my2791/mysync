@@ -25,7 +25,7 @@
 //! for a terminal, with no token in it.
 
 use crate::client::{self, Failure, Request, Response};
-use crate::repos::{failure, own_site, provider_name, text, RepoAccount, GITHUB, GITLAB};
+use crate::repos::{checked_host, failure, own_site, provider_name, text, RepoAccount, GITHUB, GITLAB};
 use crate::{Error, Replica, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -271,11 +271,9 @@ fn complaint(body: &[u8]) -> Option<String> {
 impl Replica {
     fn repo_copy(&self, place: &Place) -> Result<Copy> {
         let item = self.repo_account_item(&place.account)?;
-        Ok(Copy {
-            account: RepoAccount::of(&item),
-            token: text(&item, "token"),
-            path: checked_path(&place.path)?.to_string(),
-        })
+        let account = RepoAccount::of(&item);
+        checked_host(&account.host)?;
+        Ok(Copy { account, token: text(&item, "token"), path: checked_path(&place.path)?.to_string() })
     }
 
     /// The question of what a copy has: its branches and tags. `writing`

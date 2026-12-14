@@ -82,8 +82,12 @@ async fn register_sign_in_and_sync() {
     let outcome = device.finish_sync(&serde_json::from_value(response).unwrap()).unwrap();
     assert_eq!(outcome.pushed, 1);
 
-    let (status, history) = call(&app, "GET", &format!("/v1/items/{id}/revisions"), Some(token), Value::Null).await;
+    let path = format!("/v1/items/{id}/revisions");
+    let (status, history) = call(&app, "GET", &path, Some(token), Value::Null).await;
     assert_eq!((status, history.as_array().unwrap().len()), (StatusCode::OK, 1));
+    let (_, page) = call(&app, "GET", &format!("{path}?before={}", u64::MAX), Some(token), Value::Null).await;
+    assert_eq!(page["revisions"].as_array().unwrap().len(), 1);
+    assert!(page.get("more").is_none());
 
     assert_eq!(call(&app, "POST", "/v1/logout", Some(token), json!({})).await.0, StatusCode::OK);
     let (status, _) = call(&app, "POST", "/v1/sync", Some(token), json!({ "since": 0, "changes": [] })).await;
@@ -170,6 +174,49 @@ async fn signed_in(app: &axum::Router, name: &str, key: u8) -> String {
 
 fn credentials(name: &str, key: u8) -> Value {
     json!({ "username": name, "auth_key": crypto::encode(&[key; 32]) })
+}
+
+fn password_proof(key: u8) -> Value {
+    json!({ "auth_key": crypto::encode(&[key; 32]) })
+}
+
+#[tokio::test]
+async fn an_items_versions_come_a_page_at_a_time() {
+    let store = Store::in_memory(Registration::Open).unwrap().with_page(Page { items: 2, bytes: usize::MAX });
+    let app = mysync_server::router(Arc::new(store), &[]);
+    let token = signed_in(&app, "ada", 1).await;
+    for base_rev in 0..5 {
+        let change =
+            json!({ "id": "a", "base_rev": base_rev, "deleted": false, "blob": crypto::encode(&[base_rev as u8]) });
+        let (_, sent) = call(&app, "POST", "/v1/sync", Some(&token), json!({ "since": 0, "changes": [change] })).await;
+        assert_eq!(sent["accepted"][0]["rev"], base_rev + 1);
+    }
+    let revs =
+        |page: &Value| -> Vec<u64> { page.as_array().unwrap().iter().map(|r| r["rev"].as_u64().unwrap()).collect() };
+
+    // Asked the old way, the answer is a list as before, of the newest page.
+    let (status, old) = call(&app, "GET", "/v1/items/a/revisions", Some(&token), Value::Null).await;
+    assert_eq!((status, revs(&old)), (StatusCode::OK, vec![5, 4]));
+
+    // Asked with a cursor, each page says where the next one starts.
+    let mut before = u64::MAX;
+    let mut seen = Vec::new();
+    loop {
+        let path = format!("/v1/items/a/revisions?before={before}");
+        let (status, page) = call(&app, "GET", &path, Some(&token), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page["revisions"].as_array().unwrap().len() <= 2);
+        seen.extend(revs(&page["revisions"]));
+        if page.get("more").is_none() {
+            break;
+        }
+        before = page["before"].as_u64().unwrap();
+    }
+    assert_eq!(seen, [5, 4, 3, 2, 1]);
+    // Another account's item, or one that never was: nothing, and no error.
+    let other = signed_in(&app, "grace", 2).await;
+    let (_, none) = call(&app, "GET", "/v1/items/a/revisions?before=3", Some(&other), Value::Null).await;
+    assert_eq!(none, json!({ "revisions": [] }));
 }
 
 #[tokio::test]
@@ -380,7 +427,18 @@ async fn two_step_sign_in_asks_for_a_code_that_works_once() {
     let (_, account) = call(&app, "GET", "/v1/account", Some(&token), Value::Null).await;
     assert_eq!(account, json!({ "username": "ada", "two_step": false, "items": 0 }));
 
-    let (status, setup) = call(&app, "POST", "/v1/totp/setup", Some(&token), json!({})).await;
+    // A session alone, as somebody could have taken it, does not start it: the password is asked for.
+    assert_eq!(call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(9)).await.0, StatusCode::UNAUTHORIZED);
+    // An app from before that sends none, and is told what to do about it.
+    let (status, body) = call(&app, "POST", "/v1/totp/setup", Some(&token), json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "the current password is needed for this: update this app");
+    assert_eq!(
+        call(&app, "POST", "/v1/totp/enable", Some(&token), json!({ "code": "000000" })).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let (status, setup) = call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(1)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(setup["uri"].as_str().unwrap().starts_with("otpauth://totp/mysync:ada?secret="));
     let secret = secret_of(&setup);
@@ -414,16 +472,68 @@ async fn two_step_sign_in_asks_for_a_code_that_works_once() {
     assert!(!store.totp_reset("ada").unwrap());
 }
 
+/// A secret that waits for its first code counts only if it was made after
+/// the password was given, and not long ago.
+#[test]
+fn a_secret_waiting_for_its_code_must_be_recent_and_made_with_the_password() {
+    use mysync_server::store::StoreError;
+    use mysync_server::totp::code;
+    let dir = std::env::temp_dir().join(format!("mysync-pending-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mysync.sqlite");
+    let store = Store::open(&path, Registration::Open).unwrap();
+    store.register(&serde_json::from_value(registration("ada", &[1; 32])).unwrap()).unwrap();
+    let token = store.login(&serde_json::from_value(credentials("ada", 1)).unwrap()).unwrap().token;
+    let user = store.authenticate(&token).unwrap();
+    let auth_key = crypto::encode(&[1; 32]);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let plant = |pending: Vec<u8>| db.execute("UPDATE users SET totp_pending = ?1", [pending]).unwrap();
+    let stored = || db.query_row("SELECT totp_pending FROM users", [], |r| r.get::<_, Option<Vec<u8>>>(0)).unwrap();
+    let started_again = Err(StoreError::Invalid("setting up two-step sign-in took too long: start again"));
+
+    // What a server from before stored: the bare secret, which a session
+    // alone could put there. Its code turns nothing on, and it is cleared.
+    let theirs = [7u8; 20];
+    plant(theirs.to_vec());
+    assert_eq!(store.totp_enable(user, &code(&theirs, step_now())), started_again);
+    assert_eq!(stored(), None);
+    assert!(!store.account(user).unwrap().1);
+
+    // Made with the password, but more than ten minutes ago.
+    store.totp_setup(user, &auth_key).unwrap();
+    let mut old = stored().unwrap();
+    let secret = old[9..].to_vec();
+    let made = i64::from_be_bytes(old[1..9].try_into().unwrap());
+    old[1..9].copy_from_slice(&(made - 11 * 60 * 1000).to_be_bytes());
+    plant(old.clone());
+    assert_eq!(store.totp_enable(user, &code(&secret, step_now())), started_again);
+    // One that claims to be from the future is no better.
+    old[1..9].copy_from_slice(&(made + 60 * 60 * 1000).to_be_bytes());
+    plant(old);
+    assert_eq!(store.totp_enable(user, &code(&secret, step_now())), started_again);
+
+    // In time, it works; a wrong code meanwhile leaves it waiting.
+    let (text, _) = store.totp_setup(user, &auth_key).unwrap();
+    let secret = stored().unwrap()[9..].to_vec();
+    assert_eq!(text.len(), 32);
+    assert_eq!(store.totp_enable(user, "000000"), Err(StoreError::WrongCode));
+    assert_eq!(store.totp_enable(user, &code(&secret, step_now())), Ok(()));
+    assert!(store.account(user).unwrap().1);
+    assert_eq!(stored(), None);
+    drop((db, store));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn two_step_sign_in_can_be_turned_off_with_a_code() {
     use mysync_server::totp::code;
     let app = app(Registration::Open);
     let token = signed_in(&app, "ada", 1).await;
-    let (_, setup) = call(&app, "POST", "/v1/totp/setup", Some(&token), json!({})).await;
+    let (_, setup) = call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(1)).await;
     let secret = secret_of(&setup);
     let step = step_now();
     call(&app, "POST", "/v1/totp/enable", Some(&token), json!({ "code": code(&secret, step) })).await;
-    assert_eq!(call(&app, "POST", "/v1/totp/setup", Some(&token), json!({})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(1)).await.0, StatusCode::BAD_REQUEST);
     let off = |code: String| json!({ "code": code });
     assert_eq!(
         call(&app, "POST", "/v1/totp/disable", Some(&token), off(code(&secret, step))).await.0,
@@ -556,6 +666,85 @@ async fn one_network_of_ipv6_addresses_counts_as_one_address() {
 }
 
 #[tokio::test]
+async fn an_account_cannot_sign_in_without_end() {
+    use mysync_server::limiter::LOGIN_PER_ACCOUNT;
+
+    let app = app(Registration::Open);
+    for name in ["ada", "grace"] {
+        call(&app, "POST", "/v1/register", None, registration(name, &[1; 32])).await;
+    }
+    // A wrong password does not count against the sign-ins that succeed.
+    assert_eq!(call(&app, "POST", "/v1/login", None, credentials("ada", 9)).await.0, StatusCode::UNAUTHORIZED);
+    let mut latest = String::new();
+    for _ in 0..LOGIN_PER_ACCOUNT.failures {
+        let (status, login) = call(&app, "POST", "/v1/login", None, credentials("ADA", 1)).await;
+        assert_eq!(status, StatusCode::OK);
+        latest = login["token"].as_str().unwrap().to_string();
+    }
+    let (status, body) = call(&app, "POST", "/v1/login", None, credentials(" ada ", 1)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "this account has signed in too often just now; try again in a minute");
+    // Those signed in stay so, and nobody else is kept waiting.
+    assert_eq!(call(&app, "GET", "/v1/account", Some(&latest), Value::Null).await.0, StatusCode::OK);
+    assert_eq!(call(&app, "POST", "/v1/login", None, credentials("grace", 1)).await.0, StatusCode::OK);
+}
+
+#[test]
+fn an_account_keeps_so_many_sign_ins_and_the_longest_unused_go_first() {
+    use mysync_server::store::MAX_SESSIONS_PER_ACCOUNT;
+
+    let dir = std::env::temp_dir().join(format!("mysync-session-cap-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mysync.sqlite");
+    let store = Store::open(&path, Registration::Open).unwrap();
+    for name in ["ada", "grace"] {
+        store.register(&serde_json::from_value(registration(name, &[1; 32])).unwrap()).unwrap();
+    }
+    let login = |store: &Store, name: &str, device: String| {
+        let mut request = credentials(name, 1);
+        request["device"] = json!(device);
+        store.login(&serde_json::from_value(request).unwrap()).unwrap().token
+    };
+    let others = login(&store, "grace", "hers".into());
+    // A sign-in is timed to the millisecond, and which of two in the same one
+    // is the older is not kept: these are apart, as an account's really are.
+    let tokens: Vec<String> = (0..MAX_SESSIONS_PER_ACCOUNT + 5)
+        .map(|i| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            login(&store, "ada", format!("device {i}"))
+        })
+        .collect();
+    let latest = tokens.last().unwrap();
+    let user = store.authenticate(latest).unwrap();
+    let sessions = store.sessions(user, latest, "").unwrap();
+    assert_eq!(sessions.len(), MAX_SESSIONS_PER_ACCOUNT as usize);
+    assert!(sessions[0].current && sessions[0].device == format!("device {}", MAX_SESSIONS_PER_ACCOUNT + 4));
+    // The five that signed in first are the ones that went; nobody else's did.
+    for token in &tokens[..5] {
+        assert_eq!(store.authenticate(token), Err(mysync_server::store::StoreError::Unauthorized));
+    }
+    assert!(store.authenticate(&tokens[5]).is_ok() && store.authenticate(&others).is_ok());
+    drop(store);
+
+    // What an older server let pile up is brought down when the database is opened.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+         INSERT INTO sessions (token_hash, user_id, created_at, id, device, last_used_at)
+         SELECT randomblob(32), (SELECT id FROM users WHERE username = 'ada'), 1, hex(randomblob(12)), 'old', 1 FROM n",
+    )
+    .unwrap();
+    drop(conn);
+    let store = Store::open(&path, Registration::Open).unwrap();
+    let sessions = store.sessions(user, latest, "").unwrap();
+    assert_eq!(sessions.len(), MAX_SESSIONS_PER_ACCOUNT as usize);
+    assert!(sessions.iter().all(|session| session.device != "old"));
+    assert!(store.authenticate(&others).is_ok());
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_deletion_keeps_the_proof_that_a_device_made_it() {
     let app = app(Registration::Open);
     let token = signed_in(&app, "ada", 1).await;
@@ -679,7 +868,7 @@ async fn sign_ins_and_changes_to_the_protection_are_emailed() {
     assert_eq!(subject, "mysync: new sign-in");
     assert!(text.contains("Account: ada"), "{text}");
 
-    let (_, setup) = call(&app, "POST", "/v1/totp/setup", Some(&token), json!({})).await;
+    let (_, setup) = call(&app, "POST", "/v1/totp/setup", Some(&token), password_proof(1)).await;
     let secret = secret_of(&setup);
     let step = step_now();
     call(&app, "POST", "/v1/totp/enable", Some(&token), json!({ "code": code(&secret, step) })).await;

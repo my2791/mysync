@@ -60,7 +60,18 @@ export class Synced extends EventTarget {
 
   /** Every version of an item the server has, as the core's `read` gives them. */
   async versions(id, read) {
-    const answer = await send(this.link.history_request(id))
+    // The server gives them a page at a time, newest first. The core joins
+    // the pages, so that each version can be told from the one before it
+    // across a page's end; a page that failed fails the whole.
+    const answers = []
+    let request = this.link.history_request(id)
+    while (request) {
+      const page = await send(request)
+      answers.push(page)
+      const next = core(() => this.link.next_history_page_request(id, page))
+      request = next === 'null' ? null : next
+    }
+    const answer = core(() => this.link.combine_revision_pages(JSON.stringify(answers)))
     return JSON.parse(core(() => read(answer)))
   }
 

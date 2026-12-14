@@ -165,8 +165,10 @@ try {
   assert.equal(await a.page.locator('.row a').getAttribute('href'), 'https://www.bank.example/login')
   await shot(a.page, '3-login')
   await a.page.getByRole('button', { name: 'Copy password' }).click()
-  await a.page.getByText('Password copied. The clipboard is cleared in 30 seconds.').waitFor()
-  assert.equal(await a.page.evaluate(() => navigator.clipboard.readText()), made)
+  await a.page.getByText('Password copied. It is cleared from the clipboard in 30 seconds while this page stays open.').waitFor()
+  const passwordCopied = Date.now()
+  const clipboard = (page) => page.evaluate(() => navigator.clipboard.readText())
+  assert.equal(await clipboard(a.page), made)
   await saved(a.page)
 
   // The notes app, synced, still has one note and nothing else to show.
@@ -176,9 +178,37 @@ try {
   assert.equal(await notes.page.locator('.notes .title').count(), 1)
   assert.equal(await a.page.evaluate(() => JSON.parse(window.myvault.vault.replica.notes()).length), 1, 'the note is in the vault’s replica too, unseen')
 
+  // Half a minute after it was copied the password is off the clipboard, and not before.
+  while (await clipboard(a.page) !== '') {
+    assert.ok(Date.now() - passwordCopied < 40000, 'a copied password is taken off the clipboard after half a minute')
+    await a.page.waitForTimeout(500)
+  }
+  assert.ok(Date.now() - passwordCopied >= 29000, 'a copied password stays for half a minute')
+  // Something ordinary copied after a password is not taken off in the password's place.
+  await a.page.getByRole('button', { name: 'Copy password' }).click()
+  await a.page.getByText('Password copied.').waitFor()
+  await a.page.getByRole('button', { name: 'Copy username' }).click()
+  await a.page.getByText('Username copied.').waitFor()
+  const username = await clipboard(a.page)
+  assert.ok(username && username !== made)
+  // A browser that does not let a page clear the clipboard: said, not passed over.
+  await a.page.evaluate(() => {
+    window.realWriteText = navigator.clipboard.writeText.bind(navigator.clipboard)
+    navigator.clipboard.writeText = (text) => text === '' ? Promise.reject(new Error('not allowed')) : window.realWriteText(text)
+  })
+  await a.page.getByRole('button', { name: 'Copy password' }).click()
+  await a.page.getByText('Password copied.').waitFor()
+  // Signing out, the vault clears what it can before it lets go; here it cannot.
+  await a.page.evaluate(() => window.myvault.clearClipboard())
+  await a.page.getByText('The clipboard could not be cleared in this browser. Copy something else to replace what was copied.').waitFor()
+  await a.page.evaluate(() => { navigator.clipboard.writeText = window.realWriteText })
+  await a.page.getByRole('button', { name: 'Copy username' }).click()
+  await a.page.getByText('Username copied.').waitFor()
+
   // Opened again, the vault is there with no password asked.
   await a.page.reload()
   await a.page.locator('.notes .title', { hasText: 'Bank' }).waitFor()
+  assert.equal(await clipboard(a.page), username, 'what was copied after a password is left alone, also on leaving')
   await shot(a.page, '4-reopened')
 
   // A second device gets the login and changes its password; the first has the history.
@@ -472,6 +502,7 @@ try {
   await b.page.unroute('**/version.json')
   await b.page.getByRole('button', { name: 'Reload' }).click()
   await b.page.locator('.sidebar').waitFor()
+  assert.equal(await b.page.evaluate(() => navigator.clipboard.readText()), 'ssh -p 2222 ann@example.org', 'leaving the vault does not clear an ordinary copy')
   assert.equal(await b.page.locator('.update').isVisible(), false)
 
   // Signing out leaves nothing of the account's data in the browser.

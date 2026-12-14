@@ -80,7 +80,7 @@ final class FilesModel: SyncedModel {
 
     private func transfer(_ hash: String, body: Data? = nil) async throws -> Data {
         guard hash.count == 64, hash.allSatisfy({ $0.isHexDigit }),
-              let url = URL(string: info.server + "/v1/objects/" + hash),
+              let url = credentialURL(info.server + "/v1/objects/" + hash),
               Keychain.load()?.token == info.token else { throw URLError(.userAuthenticationRequired) }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = body == nil ? "GET" : "POST"
@@ -89,7 +89,7 @@ final class FilesModel: SyncedModel {
         for attempt in 0...3 {
             guard Keychain.load()?.token == info.token else { throw URLError(.userAuthenticationRequired) }
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await credentialData(for: request)
                 guard let http = response as? HTTPURLResponse, Keychain.load()?.token == info.token else {
                     throw URLError(.badServerResponse)
                 }
