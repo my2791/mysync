@@ -22,9 +22,10 @@ use limiter::{Limiter, Rule, LOGIN_PER_ACCOUNT, PER_ACCOUNT, PER_ADDRESS};
 use mysync_core::protocol::{LoginRequest, PasswordRequest, RegisterRequest, SyncRequest};
 use serde::Deserialize;
 use serde_json::json;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use store::{Store, StoreError};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -44,7 +45,15 @@ struct App {
     login_limiter: Arc<Limiter>,
     sync_bodies: Arc<sync_body::SyncBodies>,
     alerts: Option<Arc<Alerts>>,
+    /// Where each account's signed-in devices were last seen, and when that
+    /// was last written down; see `App::seen`.
+    seen: Arc<Mutex<HashMap<(i64, String), Instant>>>,
+    /// When it was last said that an account or the server is full.
+    full: Arc<std::sync::Mutex<Option<Instant>>>,
 }
+
+/// How often the place a signed-in device talks from is written down again.
+const SEEN_STEP: Duration = Duration::from_secs(60 * 60);
 
 /// `origins` lists the web origins allowed to use the API from a browser
 /// (such as `https://notes.example.org`); empty means any. Sessions are sent
@@ -57,7 +66,15 @@ pub fn router(store: Arc<Store>, origins: &[String]) -> Router {
 /// protection sent through `alerts`.
 pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<Arc<Alerts>>) -> Router {
     routes(
-        App { store, limiter: Arc::default(), login_limiter: Arc::default(), sync_bodies: Arc::default(), alerts },
+        App {
+            store,
+            limiter: Arc::default(),
+            login_limiter: Arc::default(),
+            sync_bodies: Arc::default(),
+            alerts,
+            seen: Arc::default(),
+            full: Arc::default(),
+        },
         origins,
     )
 }
@@ -126,6 +143,7 @@ impl IntoResponse for StoreError {
                 (StatusCode::FORBIDDEN, "this server does not accept new accounts".into())
             }
             StoreError::UsernameTaken => (StatusCode::CONFLICT, "this username is taken".into()),
+            StoreError::StorageFull(message) => (StatusCode::INSUFFICIENT_STORAGE, message.into()),
             StoreError::Internal(detail) => {
                 eprintln!("internal error: {detail}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "server error".into())
@@ -161,6 +179,34 @@ fn client_address(headers: &HeaderMap, extensions: &Extensions) -> String {
     peer.ip().to_string()
 }
 
+/// The network an address belongs to, the unit wrong answers are counted
+/// by and an account's own places are remembered by: an IPv4 address itself,
+/// and the /64 of an IPv6 one, which is what one household or one machine
+/// has. `None` for what is not an address.
+fn network(address: &str) -> Option<String> {
+    match address.parse::<IpAddr>().ok()? {
+        IpAddr::V4(v4) => Some(v4.to_string()),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => Some(v4.to_string()),
+            None => {
+                let s = v6.segments();
+                Some(format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3]))
+            }
+        },
+    }
+}
+
+/// Which check `App::guarded` runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Door {
+    /// Signing in: anybody can knock, so anybody can add to the count.
+    SignIn,
+    /// A password or a code asked of a device that is signed in already.
+    /// Counted apart, so that strangers failing to sign in cannot keep the
+    /// owner from changing the password.
+    SignedIn,
+}
+
 impl App {
     /// Counts a sign-in that is about to succeed, or says how long the
     /// account has to wait: it has signed in too often just now.
@@ -171,17 +217,37 @@ impl App {
 
     /// Runs a check of a password or a code. Wrong answers are counted, per
     /// address and per account, and too many of them close the door for a while.
+    ///
+    /// Too many on one account, from wherever, close the door to that
+    /// account whatever the answer: letting a right answer through would
+    /// tell the wrong ones apart, and the count would limit nothing. So that
+    /// somebody else's guessing does not lock the owner out with it, the
+    /// door stays open to the places the account is at home in, where one of
+    /// its devices signed in or is signed in (`Store::known_address`). Those
+    /// keep their own count, per address.
     fn guarded<T>(
         &self,
         address: &str,
         username: &str,
+        door: Door,
         check: impl FnOnce() -> Result<T, StoreError>,
     ) -> Result<T, Response> {
-        let keys: [(String, Rule); 2] = [
-            (format!("address:{address}"), PER_ADDRESS),
-            (format!("account:{}", username.trim().to_lowercase()), PER_ACCOUNT),
-        ];
-        if let Some(wait) = self.limiter.blocked(&keys, Instant::now()) {
+        let network = network(address);
+        let name = username.trim().to_lowercase();
+        let account = match door {
+            Door::SignIn => format!("account:{name}"),
+            Door::SignedIn => format!("signed-in:{name}"),
+        };
+        let keys: [(String, Rule); 2] =
+            [(format!("address:{}", network.as_deref().unwrap_or(address)), PER_ADDRESS), (account, PER_ACCOUNT)];
+        let now = Instant::now();
+        let wait = self.limiter.blocked(&keys[..1], now).or_else(|| {
+            let wait = self.limiter.blocked(&keys[1..], now)?;
+            let at_home = door == Door::SignIn
+                && network.as_deref().is_some_and(|network| self.store.known_address(username, network) == Ok(true));
+            (!at_home).then_some(wait)
+        });
+        if let Some(wait) = wait {
             let minutes = wait.as_secs().div_ceil(60).max(1);
             let unit = if minutes == 1 { "minute" } else { "minutes" };
             let body = json!({ "error": format!("too many failed attempts; try again in {minutes} {unit}") });
@@ -200,6 +266,27 @@ impl App {
         })
     }
 
+    /// Notes where a signed-in device of the account talks from, so that the
+    /// account can still be signed in to from there while guessing elsewhere
+    /// has closed its door. Written down once an hour at most.
+    fn seen(&self, user: i64, address: &str) {
+        let Some(network) = network(address) else { return };
+        let now = Instant::now();
+        let mut seen = self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (user, network);
+        if seen.get(&key).is_some_and(|at| now.duration_since(*at) < SEEN_STEP) {
+            return;
+        }
+        if seen.len() >= 10_000 {
+            seen.retain(|_, at| now.duration_since(*at) < SEEN_STEP);
+        }
+        if let Err(error) = self.store.remember_address(user, &key.1) {
+            eprintln!("address not remembered: {error:?}");
+            return;
+        }
+        seen.insert(key, now);
+    }
+
     /// Says that the door has just closed after too many wrong answers.
     fn alert_burst(&self, address: &str, username: &str, wait: std::time::Duration, now: Instant) {
         let Some(alerts) = self.alerts.as_ref().filter(|alerts| alerts.burst_due(now)) else {
@@ -209,12 +296,47 @@ impl App {
         let text = format!(
             "Too many wrong passwords or codes were given to your mysync server.\n\n\
              Last account tried: {}\nLast address: {}\n\n\
-             Further attempts are refused for {minutes} min. Nothing was let in. \
+             Further attempts are refused for {minutes} min, except from where a device \
+             of the account is signed in or signed in before. Nothing was let in. \
              If this goes on, it is reported again in an hour at the earliest.",
             plain(username),
             plain(address),
         );
         alerts.notify(About::Protection, "mysync: many failed sign-ins".into(), text);
+    }
+
+    /// After the other sign-ins of an account were ended, and the places they
+    /// were at forgotten with them: the one that asked is still at its own.
+    fn only_here(&self, user: i64, address: &str) {
+        self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|(account, _), _| *account != user);
+        self.seen(user, address);
+    }
+
+    /// Passes a result on, and where it is that a storage limit was reached
+    /// says so, in the log and by email: the devices keep what they could
+    /// not send and try again, so once an hour is enough.
+    fn noting_full<T>(&self, user: i64, result: Result<T, StoreError>) -> Result<T, StoreError> {
+        let Err(StoreError::StorageFull(_)) = &result else { return result };
+        let now = Instant::now();
+        let mut last = self.full.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(60 * 60)) {
+            return result;
+        }
+        *last = Some(now);
+        let username = self.store.account(user).map(|(name, _)| name).unwrap_or_default();
+        eprintln!("a storage limit was reached (account {username}): see MYSYNC_ACCOUNT_QUOTA and MYSYNC_SERVER_QUOTA");
+        if let Some(alerts) = &self.alerts {
+            let text = format!(
+                "Your mysync server refused to store more: a storage limit was reached.\n\n\
+                 Account: {}\n\n\
+                 Nothing is lost. The devices keep what they could not send and try again; it is stored \
+                 once the limit (MYSYNC_ACCOUNT_QUOTA, MYSYNC_SERVER_QUOTA) is raised and the server restarted. \
+                 If this goes on, it is reported again in an hour at the earliest.",
+                plain(&username),
+            );
+            alerts.notify(About::Protection, "mysync: storage limit reached".into(), text);
+        }
+        result
     }
 
     /// Emails that something about an account's protection changed.
@@ -269,10 +391,11 @@ async fn login(
     Json(request): Json<LoginRequest>,
 ) -> Response {
     let address = client_address(&headers, &extensions);
-    match app.guarded(&address, &request.username, || {
+    match app.guarded(&address, &request.username, Door::SignIn, || {
         app.store.login_permitted(&request, || app.limit_login(&request.username))
     }) {
-        Ok(login) => {
+        Ok((user, login)) => {
+            app.seen(user, &address);
             let what = match request.device.trim() {
                 "" => "A device signed in to your mysync account.".to_string(),
                 device => format!("A device signed in to your mysync account: {}.", plain(device)),
@@ -291,9 +414,10 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> ApiResult {
 
 /// "Sign out everywhere else": for a device that is lost, or a browser that
 /// was left signed in.
-async fn logout_others(State(app): State<App>, headers: HeaderMap) -> ApiResult {
+async fn logout_others(State(app): State<App>, headers: HeaderMap, extensions: Extensions) -> ApiResult {
     let (user, _) = app.session(&headers)?;
     app.store.logout_others(user, token(&headers)?)?;
+    app.only_here(user, &client_address(&headers, &extensions));
     Ok(Json(json!({})).into_response())
 }
 
@@ -334,8 +458,9 @@ async fn password(
     let (user, username) = app.session(&headers)?;
     let address = client_address(&headers, &extensions);
     let token = token(&headers)?;
-    match app.guarded(&address, &username, || app.store.change_password(user, token, &request)) {
+    match app.guarded(&address, &username, Door::SignedIn, || app.store.change_password(user, token, &request)) {
         Ok(()) => {
+            app.only_here(user, &address);
             app.alert(
                 "password changed",
                 &username,
@@ -364,7 +489,7 @@ async fn totp_setup(
 ) -> ApiResult {
     let (user, username) = app.session(&headers)?;
     let address = client_address(&headers, &extensions);
-    match app.guarded(&address, &username, || app.store.totp_setup(user, &request.auth_key)) {
+    match app.guarded(&address, &username, Door::SignedIn, || app.store.totp_setup(user, &request.auth_key)) {
         Ok((secret, uri)) => Ok(Json(json!({ "secret": secret, "uri": uri })).into_response()),
         Err(response) => Ok(response),
     }
@@ -383,7 +508,7 @@ async fn totp_enable(
 ) -> ApiResult {
     let (user, username) = app.session(&headers)?;
     let address = client_address(&headers, &extensions);
-    match app.guarded(&address, &username, || app.store.totp_enable(user, &request.code)) {
+    match app.guarded(&address, &username, Door::SignedIn, || app.store.totp_enable(user, &request.code)) {
         Ok(()) => {
             app.alert(
                 "two-step sign-in turned on",
@@ -406,7 +531,7 @@ async fn totp_disable(
 ) -> ApiResult {
     let (user, username) = app.session(&headers)?;
     let address = client_address(&headers, &extensions);
-    match app.guarded(&address, &username, || app.store.totp_disable(user, &request.code)) {
+    match app.guarded(&address, &username, Door::SignedIn, || app.store.totp_disable(user, &request.code)) {
         Ok(()) => {
             app.alert(
                 "two-step sign-in turned off",
@@ -429,7 +554,9 @@ impl FromRequestParts<App> for SignedIn {
     type Rejection = StoreError;
 
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, StoreError> {
-        Ok(SignedIn(app.store.authenticate(token(&parts.headers)?)?))
+        let user = app.store.authenticate(token(&parts.headers)?)?;
+        app.seen(user, &client_address(&parts.headers, &parts.extensions));
+        Ok(SignedIn(user))
     }
 }
 
@@ -446,7 +573,7 @@ async fn sync(State(app): State<App>, SignedIn(user): SignedIn, request: Request
         return sync_body::Refused::Invalid.into_response();
     };
     drop(bytes);
-    match app.store.sync(user, &request) {
+    match app.noting_full(user, app.store.sync(user, &request)) {
         Ok(response) => Json(response).into_response(),
         Err(error) => error.into_response(),
     }
@@ -471,4 +598,20 @@ async fn revisions(
         return Ok(Json(page.revisions).into_response());
     }
     Ok(Json(page).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::network;
+
+    #[test]
+    fn an_address_is_counted_by_its_network() {
+        assert_eq!(network("203.0.113.7").as_deref(), Some("203.0.113.7"));
+        assert_eq!(network("::ffff:203.0.113.7").as_deref(), Some("203.0.113.7"));
+        // One household's IPv6 addresses change by the day within its /64.
+        assert_eq!(network("2001:db8:1:2:aaaa:bbbb:cccc:1").as_deref(), Some("2001:db8:1:2::/64"));
+        assert_eq!(network("2001:db8:1:2::9"), network("2001:db8:1:2:ffff::"));
+        assert_ne!(network("2001:db8:1:2::9"), network("2001:db8:1:3::9"));
+        assert_eq!(network("unknown"), None);
+    }
 }

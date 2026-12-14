@@ -72,11 +72,14 @@ in `apple/`.
 
 ```sh
 cargo build --release -p mysync-server
+MYSYNC_DATA=./mysync.sqlite target/release/mysync create-account USERNAME
 MYSYNC_DATA=./mysync.sqlite target/release/mysync
 ```
 
-Settings are environment variables; `mysync --help` lists them. By default
-only the first account can be created; after that, registration is closed.
+`create-account` asks for the password and makes your account in the
+database, here on the server's machine. Nobody can create one over the
+network unless `MYSYNC_REGISTRATION` says so (`first` or `open`). Settings
+are environment variables; `mysync --help` lists them.
 Put the server behind a reverse proxy that provides HTTPS. Set
 `MYSYNC_ORIGINS` to the address the web apps are served from, so that no other site's pages
 can talk to the API from a browser.
@@ -211,7 +214,7 @@ contents (GitLab: `read_repository`). A browser may not talk to a provider
 that way, so the web app shows the same thing as a line for a terminal, with
 no token in it.
 
-**Account page.** `account/` is the place to create an account, change its
+**Account page.** `account/` is the place to create an account (where the server takes new ones), change its
 password, turn two-step sign-in on or off, sign out, and sign out every
 other device, for all the apps alike. Too many wrong passwords or codes are refused for a while.
 

@@ -11,7 +11,23 @@ use std::sync::Arc;
 use tower::ServiceExt;
 
 async fn call(app: &axum::Router, method: &str, path: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+    call_from(app, None, method, path, token, body).await
+}
+
+/// The same, as a request that comes from `address`.
+async fn call_from(
+    app: &axum::Router,
+    address: Option<&str>,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
     let mut request = Request::builder().method(method).uri(path).header("content-type", "application/json");
+    if let Some(address) = address {
+        let peer = std::net::SocketAddr::new(address.parse().unwrap(), 40000);
+        request = request.extension(axum::extract::ConnectInfo(peer));
+    }
     if let Some(token) = token {
         request = request.header("authorization", format!("Bearer {token}"));
     }
@@ -87,12 +103,22 @@ async fn sync_needs_a_session() {
 }
 
 #[tokio::test]
-async fn only_the_first_account_can_be_created_by_default() {
+async fn only_the_first_account_can_be_created_in_first_mode() {
     let app = app(Registration::First);
     assert_eq!(call(&app, "POST", "/v1/register", None, registration("first", &[1; 32])).await.0, StatusCode::OK);
     let (status, _) = call(&app, "POST", "/v1/register", None, registration("second", &[1; 32])).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(call(&app, "GET", "/v1/info", None, Value::Null).await.1["registration_open"], false);
+}
+
+#[tokio::test]
+async fn closed_registration_refuses_an_empty_server() {
+    let app = app(Registration::Closed);
+    assert_eq!(call(&app, "GET", "/v1/info", None, Value::Null).await.1["registration_open"], false);
+    assert_eq!(
+        call(&app, "POST", "/v1/register", None, registration("first", &[1; 32])).await.0,
+        StatusCode::FORBIDDEN
+    );
 }
 
 #[tokio::test]
@@ -547,6 +573,108 @@ async fn too_many_wrong_passwords_close_the_door_for_a_while() {
     assert_eq!(call(&app, "POST", "/v1/sync", Some(&token), sync).await.0, StatusCode::OK);
 }
 
+/// Fifty wrong passwords for `name`, ten from each of five addresses of the
+/// network `net`: what one account takes in an hour from wherever.
+async fn guess_from_many_places(app: &axum::Router, name: &str, net: &str) {
+    for place in 1..=5 {
+        let address = format!("{net}.{place}");
+        for _ in 0..10 {
+            let (status, _) = call_from(app, Some(&address), "POST", "/v1/login", None, credentials(name, 9)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+}
+
+#[tokio::test]
+async fn guessing_from_many_places_closes_the_account_except_where_it_is_at_home() {
+    let app = app(Registration::Open);
+    call(&app, "POST", "/v1/register", None, registration("ada", &[1; 32])).await;
+    let login = |address: &'static str, key: u8| {
+        let app = app.clone();
+        async move { call_from(&app, Some(address), "POST", "/v1/login", None, credentials("ada", key)).await }
+    };
+    let (home, away, stranger) = ("203.0.113.7", "192.0.2.50", "198.51.100.200");
+    let (status, session) = login(home, 1).await;
+    assert_eq!(status, StatusCode::OK);
+    let token = session["token"].as_str().unwrap();
+
+    guess_from_many_places(&app, "ada", "198.51.100").await;
+
+    // The account is closed to everybody else, whatever the answer: a right
+    // one let through would tell the wrong ones apart, and nothing would be limited.
+    let (status, body) = login(stranger, 1).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "too many failed attempts; try again in 60 minutes");
+    assert_eq!(login(stranger, 9).await.0, StatusCode::TOO_MANY_REQUESTS);
+    // A name that does not exist is closed the same way.
+    guess_from_many_places(&app, "nobody", "192.0.2").await;
+    let nobody = call_from(&app, Some(stranger), "POST", "/v1/login", None, credentials("nobody", 1)).await;
+    assert_eq!(nobody.0, StatusCode::TOO_MANY_REQUESTS);
+
+    // Where a device of the account signed in before, the owner still gets
+    // in, and a wrong answer is a wrong answer, counted for that address.
+    assert_eq!(login(home, 1).await.0, StatusCode::OK);
+    assert_eq!(login(home, 9).await.0, StatusCode::UNAUTHORIZED);
+
+    // Somewhere new, not yet; but a device that is signed in goes on there,
+    // and where it is the account is at home too.
+    assert_eq!(login(away, 1).await.0, StatusCode::TOO_MANY_REQUESTS);
+    let sync = json!({ "since": 0, "changes": [] });
+    assert_eq!(call_from(&app, Some(away), "POST", "/v1/sync", Some(token), sync).await.0, StatusCode::OK);
+    assert_eq!(login(away, 1).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn guessing_at_the_sign_in_does_not_keep_the_owner_from_changing_the_password() {
+    let app = app(Registration::Open);
+    call(&app, "POST", "/v1/register", None, registration("ada", &[1; 32])).await;
+    let (home, other) = ("203.0.113.7", "203.0.113.99");
+    let (_, session) = call_from(&app, Some(home), "POST", "/v1/login", None, credentials("ada", 1)).await;
+    let token = session["token"].as_str().unwrap();
+    let (_, lost) = call_from(&app, Some(other), "POST", "/v1/login", None, credentials("ada", 1)).await;
+    let lost = lost["token"].as_str().unwrap();
+    guess_from_many_places(&app, "ada", "198.51.100").await;
+
+    let change = |current: u8| {
+        json!({
+            "auth_key": crypto::encode(&[current; 32]),
+            "kdf": KdfParams::with_salt(b"fedcba9876543210"),
+            "new_auth_key": crypto::encode(&[2; 32]),
+            "wrapped_master_key": "wrapped again",
+        })
+    };
+    // Wrong answers of a signed-in device are counted too, on their own.
+    let wrong = call_from(&app, Some(home), "POST", "/v1/password", Some(token), change(9)).await;
+    assert_eq!(wrong.0, StatusCode::UNAUTHORIZED);
+    let right = call_from(&app, Some(home), "POST", "/v1/password", Some(token), change(1)).await;
+    assert_eq!(right.0, StatusCode::OK);
+
+    // The other sign-in is over, and where it was is no longer a place the
+    // account is at home in; where the password was changed still is.
+    let sync = json!({ "since": 0, "changes": [] });
+    assert_eq!(call_from(&app, Some(other), "POST", "/v1/sync", Some(lost), sync).await.0, StatusCode::UNAUTHORIZED);
+    let elsewhere = call_from(&app, Some(other), "POST", "/v1/login", None, credentials("ada", 2)).await;
+    assert_eq!(elsewhere.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(call_from(&app, Some(home), "POST", "/v1/login", None, credentials("ada", 2)).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn one_network_of_ipv6_addresses_counts_as_one_address() {
+    let app = app(Registration::Open);
+    call(&app, "POST", "/v1/register", None, registration("ada", &[1; 32])).await;
+    for host in 1..=10 {
+        let address = format!("2001:db8:1:2::{host:x}");
+        let (status, _) = call_from(&app, Some(&address), "POST", "/v1/login", None, credentials("ada", 9)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let login = |address: &'static str| {
+        let app = app.clone();
+        async move { call_from(&app, Some(address), "POST", "/v1/login", None, credentials("ada", 1)).await.0 }
+    };
+    assert_eq!(login("2001:db8:1:2:aaaa::1").await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(login("2001:db8:1:3::1").await, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn an_account_cannot_sign_in_without_end() {
     use mysync_server::limiter::LOGIN_PER_ACCOUNT;
@@ -680,6 +808,52 @@ fn a_backup_replaces_the_one_before_and_is_a_database_of_its_own() {
     newer.pragma_update(None, "user_version", 99).unwrap();
     drop(newer);
     assert!(Store::open(&data, Registration::Open).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The database holds what signs an account in, and a backup all of it:
+/// whatever the machine's habits (its umask), nobody else on it reads them.
+#[cfg(unix)]
+#[test]
+fn the_database_and_its_backups_are_the_servers_alone_to_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("mysync-private-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let open_to_all = |path: &std::path::Path| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    };
+    let (data, copy, link) = (dir.join("data.sqlite"), dir.join("copy.sqlite"), dir.join("link.sqlite"));
+
+    // A new database, what SQLite keeps beside it, and a copy.
+    let store = Store::open(&data, Registration::Open).unwrap();
+    store.register(&serde_json::from_value(registration("ann", &[1; 32])).unwrap()).unwrap();
+    assert_eq!(mode(&data), 0o600);
+    let beside = [dir.join("data.sqlite-wal"), dir.join("data.sqlite-shm")];
+    assert!(beside.iter().all(|file| mode(file) == 0o600));
+    store.backup(&copy).unwrap();
+    assert_eq!(mode(&copy), 0o600);
+
+    // Those an earlier mysync made are put right when they are next used;
+    // a copy is, like before, replaced as a whole.
+    drop(store);
+    open_to_all(&data);
+    open_to_all(&copy);
+    for file in &beside {
+        std::fs::write(file, b"").unwrap();
+        open_to_all(file);
+    }
+    // The database may be reached through a link, as one kept on another disk is.
+    std::os::unix::fs::symlink(&data, &link).unwrap();
+    let store = Store::open(&link, Registration::Closed).unwrap();
+    assert_eq!(mode(&data), 0o600);
+    assert!(beside.iter().all(|file| !file.exists() || mode(file) == 0o600));
+    assert!(store.login(&serde_json::from_value(credentials("ann", 1)).unwrap()).is_ok(), "the account is still there");
+    store.backup(&copy).unwrap();
+    assert_eq!(mode(&copy), 0o600);
+    let restored = Store::open(&copy, Registration::Closed).unwrap();
+    assert!(restored.login(&serde_json::from_value(credentials("ann", 1)).unwrap()).is_ok());
+    drop((store, restored));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

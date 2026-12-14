@@ -12,6 +12,7 @@ use mysync_core::protocol::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,6 +34,8 @@ pub enum StoreError {
     RegistrationClosed,
     /// The username is taken (409).
     UsernameTaken,
+    /// A limit on what is stored would be passed (507); see `StorageLimits`.
+    StorageFull(&'static str),
     /// Something is wrong on the server (500).
     Internal(String),
 }
@@ -50,7 +53,7 @@ type Result<T> = std::result::Result<T, StoreError>;
 pub enum Registration {
     /// Anyone who can reach the server.
     Open,
-    /// Only while no account exists yet: the first person in owns the server.
+    /// Only while no account exists yet; the server must enable this explicitly.
     First,
     Closed,
 }
@@ -62,7 +65,39 @@ pub struct Store {
     epoch: String,
     /// The most stored data one sync or revision answer carries; see `Page`.
     page: Page,
+    limits: StorageLimits,
+    /// What each account stores, in bytes; kept only where there is a limit.
+    usage: Mutex<HashMap<i64, u64>>,
 }
+
+/// How much may be stored, in bytes: by one account, and by all together.
+/// `None` is no limit, which is how a server starts unless it is told
+/// otherwise: nothing is ever removed, so an account that reached a limit
+/// nobody chose for it would stop syncing until somebody raised it.
+///
+/// What counts is what the server keeps for good: every version of every
+/// item, the current ones a second time, the files' chunks, and `ROW_BYTES`
+/// for each of them, so that empty ones are not free.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageLimits {
+    pub account: Option<u64>,
+    pub server: Option<u64>,
+}
+
+impl StorageLimits {
+    fn any(&self) -> bool {
+        self.account.is_some() || self.server.is_some()
+    }
+}
+
+/// What a row is counted as beside its contents: its ids, its numbers and
+/// its place in the index.
+const ROW_BYTES: u64 = 128;
+
+const ACCOUNT_FULL: &str = "the server has no more room for this account; nothing is lost on this device, \
+     and it is sent once whoever runs the server allows more";
+const SERVER_FULL: &str = "the server has no more room; nothing is lost on this device, \
+     and it is sent once whoever runs the server allows more";
 
 /// How much stored data one answer carries: so many items, or so many bytes
 /// of them, whichever comes first, and always at least one. The device asks
@@ -108,6 +143,9 @@ const PENDING_PROVED: u8 = 1;
 /// The most characters of a device's name that are kept.
 const DEVICE_CHARS: usize = 60;
 
+/// How many of the places an account's devices were last seen at are kept.
+const KNOWN_ADDRESSES: i64 = 16;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS users (
@@ -125,6 +163,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions (user_id);
+CREATE TABLE IF NOT EXISTS known_addresses (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    address BLOB NOT NULL,
+    last_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, address)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS file_objects (
     user_id INTEGER NOT NULL REFERENCES users(id),
     digest TEXT NOT NULL,
@@ -160,12 +204,106 @@ impl Store {
         )?)
     }
 
-    pub(crate) fn record_object(&self, user: i64, hash: &str, size: usize) -> Result<()> {
-        self.conn().execute("INSERT OR IGNORE INTO file_objects VALUES (?1,?2,?3)", params![user, hash, size])?;
+    /// Notes that the account has the chunk `hash`. `charged` is what
+    /// `charge_object` took for it; it is given back if the chunk was there
+    /// already, as when two uploads of it ran at once.
+    pub(crate) fn record_object(&self, user: i64, hash: &str, size: usize, charged: u64) -> Result<()> {
+        let added =
+            self.conn().execute("INSERT OR IGNORE INTO file_objects VALUES (?1,?2,?3)", params![user, hash, size]);
+        if !matches!(added, Ok(1)) {
+            self.refund(user, charged);
+        }
+        added?;
         Ok(())
     }
 
+    /// Takes the room for a chunk of `size` bytes out of what the account
+    /// and the server may store, before the chunk is written anywhere, so
+    /// that uploads under way at the same time cannot all fit in the room
+    /// left for one. Returns what was taken: `record_object` keeps it, and
+    /// `refund` gives it back when the chunk was not stored after all.
+    pub(crate) fn charge_object(&self, user: i64, size: usize) -> Result<u64> {
+        if !self.limits.any() {
+            return Ok(0);
+        }
+        let bytes = (size as u64).saturating_add(ROW_BYTES);
+        let mut usage = self.usage();
+        self.room(&usage, user, bytes as i128)?;
+        let used = usage.entry(user).or_default();
+        *used = used.saturating_add(bytes);
+        Ok(bytes)
+    }
+
+    pub(crate) fn refund(&self, user: i64, bytes: u64) {
+        if bytes > 0 {
+            let mut usage = self.usage();
+            let used = usage.entry(user).or_default();
+            *used = used.saturating_sub(bytes);
+        }
+    }
+
+    fn usage(&self) -> std::sync::MutexGuard<'_, HashMap<i64, u64>> {
+        self.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether `more` bytes for `user` still fit. What makes an account
+    /// smaller always does, also for one that is over a limit set later.
+    fn room(&self, usage: &HashMap<i64, u64>, user: i64, more: i128) -> Result<()> {
+        if more <= 0 {
+            return Ok(());
+        }
+        let fits = |used: u64, limit: Option<u64>| limit.is_none_or(|limit| used as i128 + more <= limit as i128);
+        if !fits(usage.get(&user).copied().unwrap_or(0), self.limits.account) {
+            return Err(StoreError::StorageFull(ACCOUNT_FULL));
+        }
+        if !fits(usage.values().fold(0u64, |sum, used| sum.saturating_add(*used)), self.limits.server) {
+            return Err(StoreError::StorageFull(SERVER_FULL));
+        }
+        Ok(())
+    }
+
+    /// Sets how much may be stored. Where there is a limit, what each
+    /// account stores is added up once, here, and kept up from then on:
+    /// counting it again at every sync would read the whole database each time.
+    pub fn with_storage_limits(mut self, limits: StorageLimits) -> Result<Self> {
+        let mut usage = HashMap::new();
+        if limits.any() {
+            let conn = self.conn();
+            let mut statement = conn.prepare(
+                "SELECT user_id, SUM(bytes) FROM (
+                     SELECT user_id, COALESCE(SUM(length(blob)), 0) + COUNT(*) * ?1 AS bytes FROM items GROUP BY user_id
+                     UNION ALL
+                     SELECT user_id, COALESCE(SUM(length(blob)), 0) + COUNT(*) * ?1 FROM revisions GROUP BY user_id
+                     UNION ALL
+                     SELECT user_id, COALESCE(SUM(bytes), 0) + COUNT(*) * ?1 FROM file_objects GROUP BY user_id
+                 ) GROUP BY user_id",
+            )?;
+            let rows = statement.query_map(params![ROW_BYTES], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            usage = rows.collect::<rusqlite::Result<_>>()?;
+        }
+        self.limits = limits;
+        self.usage = Mutex::new(usage);
+        Ok(self)
+    }
+
+    /// What the account stores, as it counts toward a limit; `None` where
+    /// there is no limit and so no count.
+    pub fn stored_bytes(&self, user: i64) -> Option<u64> {
+        self.limits.any().then(|| self.usage().get(&user).copied().unwrap_or(0))
+    }
+
+    /// Opens the database at `path`, making it if there is none. It holds
+    /// what signs an account in, so it is the server's alone to read: made
+    /// that way, and one from before made so (`private`).
     pub fn open(path: &Path, registration: Registration) -> Result<Self> {
+        private(path, true).map_err(|e| StoreError::Internal(format!("{}: {e}", path.display())))?;
+        // What SQLite keeps beside the database it makes with the database's
+        // own permissions; what is there already may be older than that.
+        for beside in ["-wal", "-shm", "-journal"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(beside);
+            let _ = private(Path::new(&name), false);
+        }
         Self::init(Connection::open(path)?, registration)
     }
 
@@ -186,7 +324,14 @@ impl Store {
         conn.execute("INSERT OR IGNORE INTO settings (name, value) VALUES ('secret', ?1)", params![secret.to_vec()])?;
         conn.execute("INSERT OR IGNORE INTO settings (name, value) VALUES ('epoch', ?1)", params![new_epoch()?])?;
         let epoch: Vec<u8> = conn.query_row("SELECT value FROM settings WHERE name = 'epoch'", [], |r| r.get(0))?;
-        Ok(Self { conn: Mutex::new(conn), registration, epoch: crypto::encode(&epoch), page: Page::default() })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            registration,
+            epoch: crypto::encode(&epoch),
+            page: Page::default(),
+            limits: StorageLimits::default(),
+            usage: Mutex::default(),
+        })
     }
 
     /// Another page size than the usual one; the tests use small ones.
@@ -213,6 +358,9 @@ impl Store {
         if part.exists() {
             std::fs::remove_file(part).map_err(io)?;
         }
+        // The copy holds all the database does. SQLite fills a file that is
+        // there and empty, and would make one anybody may read.
+        private(part, true).map_err(io)?;
         self.conn().execute("VACUUM INTO ?1", params![part.to_str().ok_or(StoreError::Invalid("bad path"))?])?;
         let copy = Connection::open(part)?;
         copy.pragma_update(None, "synchronous", "FULL")?;
@@ -277,18 +425,19 @@ impl Store {
     }
 
     pub fn login(&self, request: &LoginRequest) -> Result<LoginResponse> {
-        self.login_permitted(request, || None)
+        self.login_permitted(request, || None).map(|(_, login)| login)
     }
 
-    /// Signs in, unless `limited` says to wait. It is asked only once the
-    /// password and the code were right, so wrong guesses do not use up what
-    /// the account may sign in, and before anything is written, so a code
-    /// that was refused this way can be given again.
+    /// Signs in, unless `limited` says to wait, and says which account it
+    /// was. `limited` is asked only once the password and the code were
+    /// right, so wrong guesses do not use up what the account may sign in,
+    /// and before anything is written, so a code that was refused this way
+    /// can be given again.
     pub fn login_permitted(
         &self,
         request: &LoginRequest,
         limited: impl FnOnce() -> Option<std::time::Duration>,
-    ) -> Result<LoginResponse> {
+    ) -> Result<(i64, LoginResponse)> {
         let username = normalize_username(&request.username).map_err(|_| StoreError::Unauthorized)?;
         let auth_key = crypto::decode_key(&request.auth_key).map_err(|_| StoreError::Unauthorized)?;
         let mut conn = self.conn();
@@ -331,7 +480,40 @@ impl Store {
             params![hash(&token).to_vec(), user_id, timestamp, id, device_name(&request.device)],
         )?;
         tx.commit()?;
-        Ok(LoginResponse { token: crypto::encode(&token), wrapped_master_key })
+        Ok((user_id, LoginResponse { token: crypto::encode(&token), wrapped_master_key }))
+    }
+
+    /// Notes that a device of the account signed in from `network`, or is
+    /// signed in and talks from there. Only the newest few are kept, and
+    /// not the address itself: what is stored is of use to this server only.
+    pub fn remember_address(&self, user_id: i64, network: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO known_addresses (user_id, address, last_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (user_id, address) DO UPDATE SET last_at = ?3",
+            params![user_id, place(&conn, network)?, now()],
+        )?;
+        conn.execute(
+            "DELETE FROM known_addresses WHERE user_id = ?1 AND address NOT IN
+             (SELECT address FROM known_addresses WHERE user_id = ?1 ORDER BY last_at DESC LIMIT ?2)",
+            params![user_id, KNOWN_ADDRESSES],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a device of the account was signed in at `network` since the
+    /// password was last set: see `remember_address`.
+    pub fn known_address(&self, username: &str, network: &str) -> Result<bool> {
+        let Ok(username) = normalize_username(username) else {
+            return Ok(false);
+        };
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM known_addresses a JOIN users u ON u.id = a.user_id
+             WHERE u.username = ?1 AND a.address = ?2)",
+            params![username, place(&conn, network)?],
+            |r| r.get(0),
+        )?)
     }
 
     /// The account a session token belongs to.
@@ -550,6 +732,11 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut seq: u64 = tx.query_row("SELECT seq FROM users WHERE id = ?1", params![user_id], |r| r.get(0))?;
         let mut response = SyncResponse::default();
+        // Held until the changes are in, where there is a limit: what an
+        // upload takes meanwhile must not fit in the same room.
+        let mut usage = self.limits.any().then(|| self.usage());
+        // By how much the changes accepted so far make the account larger.
+        let mut more: i128 = 0;
         // `items` and `conflicts` both carry stored blobs. Account for them
         // together so stale changes cannot multiply a small request into an
         // answer containing every current blob they name.
@@ -598,6 +785,15 @@ impl Store {
             let current_rev = current.as_ref().map_or(0, |c| c.0);
 
             if current_rev == change.base_rev {
+                if let Some(usage) = &usage {
+                    // The version is kept for good, and is the current one
+                    // in place of the one before.
+                    let (new, old) = (blob.len() as i128, current.as_ref().map(|c| c.2.len() as i128));
+                    let rows = if old.is_some() { 1 } else { 2 };
+                    more += 2 * new - old.unwrap_or(0) + rows * ROW_BYTES as i128;
+                    // All or nothing: the device keeps what it sent, and sends it again.
+                    self.room(usage, user_id, more)?;
+                }
                 seq += 1;
                 tx.execute(
                     "INSERT INTO items (user_id, id, rev, deleted, blob) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -647,6 +843,10 @@ impl Store {
         response.items.retain(|item| !response.accepted.iter().any(|a| a.id == item.id));
         tx.execute("UPDATE users SET seq = ?1 WHERE id = ?2", params![seq, user_id])?;
         tx.commit()?;
+        if let Some(usage) = &mut usage {
+            let used = usage.entry(user_id).or_default();
+            *used = (*used as i128 + more).clamp(0, u64::MAX as i128) as u64;
+        }
         response.cursor = page_end.unwrap_or(seq);
         response.epoch = self.epoch.clone();
         Ok(response)
@@ -685,6 +885,43 @@ impl Store {
         }
         Ok(page)
     }
+}
+
+/// Makes the file at `path` the server's alone to read and write (0600):
+/// an empty one if there is none and `create` says so, and one that is
+/// there if others may read it, as those made before this was looked after.
+///
+/// Where that cannot be done, because the file is somebody else's, the
+/// server says so and goes on as before rather than not start.
+#[cfg(unix)]
+fn private(path: &Path, create: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if create {
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // A link to the file is followed: the file is what is opened.
+    let metadata = match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(()),
+        other => other?,
+    };
+    if metadata.is_file() && metadata.permissions().mode() & 0o077 != 0 {
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            eprintln!(
+                "{} can be read by other users of this machine, and that could not be changed: {e}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn private(_path: &Path, _create: bool) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServerItem> {
@@ -793,13 +1030,28 @@ fn check_keys(auth_key: &str, kdf: &KdfParams, wrapped_master_key: &str) -> Resu
     Ok((auth_key, kdf))
 }
 
-/// Ends every session of the account but the one whose token is given.
+/// Ends every session of the account but the one whose token is given. The
+/// places the others were at are forgotten with them; the one that stays is
+/// noted again as it goes on.
 fn end_others(conn: &Connection, user_id: i64, token: &[u8]) -> Result<()> {
     conn.execute(
         "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
         params![user_id, hash(token).to_vec()],
     )?;
+    conn.execute("DELETE FROM known_addresses WHERE user_id = ?1", params![user_id])?;
     Ok(())
+}
+
+/// A network as `known_addresses` holds it: mixed with this server's secret,
+/// so that a copy of the table does not list where the account's devices are.
+fn place(conn: &Connection, network: &str) -> Result<Vec<u8>> {
+    let secret: Vec<u8> = conn.query_row("SELECT value FROM settings WHERE name = 'secret'", [], |r| r.get(0))?;
+    Ok(Sha256::new()
+        .chain_update(&secret)
+        .chain_update(b"address\0")
+        .chain_update(network.as_bytes())
+        .finalize()
+        .to_vec())
 }
 
 /// A device's name as it is kept: one short line.

@@ -22,7 +22,9 @@ As root on myos:
 ```sh
 A=/data/alpine
 R=https://raw.githubusercontent.com/my2791/mysync/main/server/deploy
+umask 077
 mkdir -p $A/opt/mysync $A/var/lib/mysync
+chmod 755 $A/opt/mysync && chmod 700 $A/var/lib/mysync
 cd $A/opt/mysync
 curl -fLO https://github.com/my2791/mysync/releases/latest/download/mysync-linux-x86_64
 mv mysync-linux-x86_64 mysync && chmod +x mysync
@@ -31,20 +33,48 @@ cat > $A/var/lib/mysync/env <<'EOF'
 MYSYNC_LISTEN=127.0.0.1:3100
 MYSYNC_ORIGINS=https://myapp.matasci.xyz
 EOF
+chmod 600 $A/var/lib/mysync/env
 ```
+
+The database holds what signs your account in, and the settings may hold
+an API key: they are the server's alone to read. The server makes its
+database and its copies that way (mode 600) whatever the machine's umask,
+and `run.sh` and `update.sh` do the same for the settings, the log and the
+directory. Files an earlier version left readable by the machine's other
+users are closed the next time they are used. On a Linux with other users,
+run `run.sh` and `update.sh` as a user of their own rather than as root.
 
 `MYSYNC_ORIGINS` is the address the web app is served from (without a path);
 only pages from there may talk to the server from a browser.
 
-## 2. Try it
+## 2. Create your account
+
+Accounts are made here, on the server's machine, not over the network: a
+server that is reachable before it has its account would belong to whoever
+gets there first. Replace `USERNAME` with the name you want:
 
 ```sh
 linux --root /data/alpine /opt/mysync/mysync --version
-linux --root /data/alpine sh /opt/mysync/run.sh &
-sleep 2; curl -s http://127.0.0.1:3100/v1/info     # {"registration_open":true,...}
+linux --root /data/alpine sh -c 'MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/mysync/mysync create-account USERNAME'
 ```
 
-## 3. HTTPS
+It asks for the password twice, without showing it. Where it asks nothing
+it is not at a terminal and takes the first line it is given: type the
+password and Enter, or pass it in, `printf '%s\n' "$PASSWORD" | linux ...`.
+
+The same command adds a further account later, also while the server runs.
+To let people create accounts from the apps instead, set
+`MYSYNC_REGISTRATION=open` (anyone who can reach the server) or `first`
+(only while there is no account yet) in `/var/lib/mysync/env`.
+
+## 3. Try it
+
+```sh
+linux --root /data/alpine sh /opt/mysync/run.sh &
+sleep 2; curl -s http://127.0.0.1:3100/v1/info     # {"registration_open":false,...}
+```
+
+## 4. HTTPS
 
 DNS: an A record `mysync` pointing at the machine. Then add a block to
 `/data/alpine/etc/caddy/Caddyfile` and reload Caddy:
@@ -60,18 +90,17 @@ linux --root /data/alpine caddy reload --config /etc/caddy/Caddyfile
 curl -s https://mysync.matasci.xyz/v1/health        # ok
 ```
 
-## 4. Start at boot
+Open the web app (https://myapp.matasci.xyz), enter
+`https://mysync.matasci.xyz` as the server, and sign in with the account
+from step 2.
+
+## 5. Start at boot
 
 Append to `/data/etc/rc.local`, next to the other services:
 
 ```sh
 linux --root /data/alpine sh /opt/mysync/run.sh > /dev/null 2>&1 &
 ```
-
-## 5. Create your account
-
-Open the web app (https://myapp.matasci.xyz), enter `https://mysync.matasci.xyz` as the server, and
-choose "Create an account". The first account closes registration.
 
 ## Updating
 
@@ -121,7 +150,8 @@ server runs:
 linux --root /data/alpine sh -c 'MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/mysync/mysync backup /var/lib/mysync/copy.sqlite'
 ```
 
-The command replaces the copy that was there, so it can run on a schedule.
+The command replaces the copy that was there, so it can run on a schedule. The copy
+is, like the database, readable by the server's user only.
 Copy that file off the machine regularly. It holds only encrypted data, but
 without it and without a device that still has the notes, they are gone.
 
@@ -143,11 +173,48 @@ visitor's address from the `X-Forwarded-For` header, and only when the
 connection comes from the machine itself, which is how Caddy's `reverse_proxy`
 reaches it. Nothing has to be set up.
 
+Somebody who knows your username can use up the 50 from many addresses. The
+account is then closed for the hour to every address but those it is at home
+in: where one of your devices signed in, or is signed in and syncs (the
+newest 16, kept in the database in a form only this server can match, and
+forgotten when the password changes). So you can still sign in from home
+while it lasts; from a network none of your devices has used you have to
+wait, or restart the server, which forgets the counts. Devices that are
+signed in are never affected, and can change the password meanwhile. An
+IPv6 address counts as its /64 network.
+
 If the authenticator app for two-step sign-in is lost, turn it off here:
 
 ```sh
 linux --root /data/alpine sh -c 'MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/mysync/mysync two-step-off USERNAME'
 ```
+
+## Storage limits
+
+The server never removes anything: every version of every note stays, and
+every chunk of every file. Out of the box it also takes as much as it is
+sent. That is right for a server that is yours alone. Where other people
+have accounts, or to keep a device gone wrong from filling the disk, set a
+limit in `/var/lib/mysync/env` and restart:
+
+```sh
+MYSYNC_ACCOUNT_QUOTA=50G     # the most one account may store
+MYSYNC_SERVER_QUOTA=200G     # the most all accounts together may store
+```
+
+A number of bytes, or one with `K`, `M`, `G` or `T`. What counts is what
+the server keeps: file chunks, every version of every item and the current
+ones once more, with 128 bytes for each of them. With a limit set, the
+server adds this up once when it starts (it reads the whole database, which
+takes a moment on a large one).
+
+An account that reaches its limit is not cut down, and nothing is lost: the
+server refuses what does not fit, the apps say that the server has no more
+room, keep the changes on the device and send them again later. They go
+through once you raise the limit, the only way to make room. Choose it with
+that in mind, well above what the account holds today, and below what the
+disk has left after backups. The log says when a limit was reached, and so
+does an email if alerts are on.
 
 ## Email alerts
 
@@ -159,6 +226,7 @@ know about:
 - two-step sign-in is turned on or off;
 - sign-ins are refused after too many wrong passwords or codes (once an
   hour at most);
+- a storage limit is reached (once an hour at most);
 - a backup fails (`mysync backup`, which `update.sh` also runs).
 
 The emails say only what the server knows: the account's name, the
@@ -215,14 +283,18 @@ Install, as root on myos:
 
 ```sh
 R=https://raw.githubusercontent.com/my2791/mysync/main/server/deploy
+umask 077
 mkdir -p /data/mysync/data && cd /data/mysync
+chmod 700 /data/mysync/data
 curl -fLO https://github.com/my2791/mysync/releases/latest/download/mysync-myos-x86_64
 mv mysync-myos-x86_64 mysync && chmod +x mysync
 curl -fLO $R/run.sh && curl -fLO $R/update.sh
 printf 'MYSYNC_LISTEN=127.0.0.1:3100\nMYSYNC_ORIGINS=https://myapp.matasci.xyz\n' > data/env
+chmod 600 data/env
 ./mysync --version
+MYSYNC_DATA=/data/mysync/data/mysync.sqlite ./mysync create-account USERNAME
 sh run.sh &
-sleep 2; curl -s http://127.0.0.1:3100/v1/info
+sleep 2; curl -s http://127.0.0.1:3100/v1/info     # {"registration_open":false,...}
 ```
 
 To start it at boot, in `/data/etc/rc.local`:
@@ -253,25 +325,30 @@ database, and every device would send everything again.
 2. Keep a copy to go back to, then copy the database and the settings,
    and check the copy before anything is started:
    ```sh
+   umask 077
    A=/data/alpine/var/lib/mysync
    cp $A/mysync.sqlite /data/mysync-before-native.sqlite
    mkdir -p /data/mysync/data
+   chmod 700 /data/mysync/data
    ls /data/mysync/data/                 # no mysync.sqlite* may be here yet
    cp $A/mysync.sqlite* $A/env /data/mysync/data/
+   chmod 600 /data/mysync-before-native.sqlite /data/mysync/data/*
    cmp $A/mysync.sqlite /data/mysync/data/mysync.sqlite && echo same
    ```
    Only after `same`, put the old files out of the way, so the old server
    cannot start on them again: `mkdir $A/moved && mv $A/mysync.sqlite* $A/moved/`.
-3. Install and start as above, without writing `data/env` again, and put
-   the new line in `/data/etc/rc.local`.
-4. Check that it is the database with your account, not a new one:
+3. Install and start as above, without writing `data/env` again and
+   without `create-account`: the database you copied has your account.
+   Put the new line in `/data/etc/rc.local`.
+4. Check that it is the database with your account, not a new one: a
+   device that is signed in goes on syncing, and signing in works.
    ```sh
-   curl -s http://127.0.0.1:3100/v1/info    # "registration_open":false
+   curl -s http://127.0.0.1:3100/v1/health    # ok
    ```
-   `true` means the server made itself an empty database, and signing in
-   says "wrong username or password". Stop it, replace
-   `/data/mysync/data/mysync.sqlite*` with the copy from step 2 and start
-   it again.
+   "Wrong username or password", or a signed-in device that asks to sign
+   in again, means the server made itself an empty database. Stop it,
+   replace `/data/mysync/data/mysync.sqlite*` with the copy from step 2
+   and start it again.
 
 To go back, stop the native server the same way, move the files back and
 start the old one.

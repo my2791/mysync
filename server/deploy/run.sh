@@ -6,6 +6,8 @@
 # Natively on myos (no Linux layer) everything is under /data/mysync instead:
 # the settings and the log in /data/mysync/data.
 set -u
+# The database, the settings and the log are the server's alone to read.
+umask 077
 if [ "$(uname -s)" = myos ]; then
   APP=/data/mysync DATA=/data/mysync/data
 else
@@ -23,6 +25,17 @@ if [ "${1:-}" = restart ]; then
 fi
 
 mkdir -p "$DATA" && cd "$DATA" || exit 1
+# What an earlier run.sh left open to the machine's other users is closed.
+# The server starts all the same where that cannot be done.
+private() {
+  mode=$1; shift
+  for path do
+    [ -e "$path" ] || continue
+    chmod "$mode" "$path" 2>/dev/null || echo "$(date) $path can be read by other users, and that could not be changed" >> "$DATA/mysync.log"
+  done
+}
+private 700 "$DATA" "$DATA/backups"
+private 600 "$DATA/env" "$DATA"/mysync.sqlite* "$DATA/mysync.log" "$PIDFILE" "$DATA"/backups/*
 while :; do
   (
     set -a

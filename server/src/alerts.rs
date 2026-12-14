@@ -1,6 +1,6 @@
 //! Emails about what happens to the server and its accounts: a sign-in, a
 //! new password, two-step sign-in turned on or off, a run of wrong
-//! passwords, a backup that failed.
+//! passwords, a storage limit that was reached, a backup that failed.
 //!
 //! They go out through Resend (resend.com) and say only what the server
 //! knows: names, addresses, times. It cannot read what it stores. Without

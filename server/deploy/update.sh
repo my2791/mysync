@@ -9,6 +9,8 @@
 # to answer. If it doesn't within 30s, the old binary is put back.
 # run.sh must be running: it starts the new binary after the restart.
 set -eu
+# The database, its backups and the settings are the server's alone to read.
+umask 077
 REPO="${MYSYNC_REPO:-my2791/mysync}"
 # Natively on myos (no Linux layer) everything is under /data/mysync, and the
 # binary is the one built for myos.
@@ -34,6 +36,18 @@ fetch() {
     curl -fsSL -o "$1" "$2"
   fi
 }
+
+# What an earlier version left open to the machine's other users is closed:
+# the backups are whole copies of the database.
+private() {
+  mode=$1; shift
+  for path do
+    [ -e "$path" ] || continue
+    chmod "$mode" "$path" 2>/dev/null || say "$path can be read by other users, and that could not be changed"
+  done
+}
+private 700 "$DATA" "$BACKUPS"
+private 600 "$DATA/env" "$DATA"/mysync.sqlite* "$DATA/mysync.log" "$PIDFILE" "$BACKUPS"/*
 
 [ -f "$DATA/env" ] && { set -a; . "$DATA/env"; set +a; }
 export MYSYNC_DATA="${MYSYNC_DATA:-$DATA/mysync.sqlite}"
