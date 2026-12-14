@@ -523,6 +523,12 @@ impl From<Response> for client::Response {
     }
 }
 
+impl From<client::Response> for Response {
+    fn from(response: client::Response) -> Response {
+        Response { status: response.status, body: response.body }
+    }
+}
+
 /// A device that is signed in. Apps keep this between runs, in the keychain.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SessionInfo {
@@ -2179,7 +2185,20 @@ impl Session {
         self.0.history_request(&id).into()
     }
 
-    /// Every version of a note the server has, newest first.
+    /// The request for the next page of an item's versions, after the page
+    /// in `response`; none after the last. `sendHistory` in the Swift
+    /// package follows them.
+    pub fn next_history_request(&self, id: String, response: Response) -> Result<Option<Request>> {
+        Ok(self.0.next_history_request(&id, &response.into())?.map(Request::from))
+    }
+
+    /// Joins fetched pages before a history reader compares adjacent versions.
+    pub fn combine_history_pages(&self, responses: Vec<Response>) -> Result<Response> {
+        let responses: Vec<_> = responses.into_iter().map(client::Response::from).collect();
+        Ok(self.0.combine_revision_pages(&responses)?.into())
+    }
+
+    /// One fetched page, or combined pages, of a note's versions, newest first.
     pub fn history(&self, replica: &Replica, id: String, response: Response) -> Result<Vec<NoteVersion>> {
         let versions = self.0.history(&lock(&replica.0), &id, &response.into())?;
         Ok(versions

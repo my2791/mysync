@@ -393,7 +393,23 @@ async fn sync(State(app): State<App>, SignedIn(user): SignedIn, Json(request): J
     Ok(Json(app.store.sync(user, &request)?).into_response())
 }
 
-async fn revisions(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+#[derive(Default, Deserialize)]
+struct RevisionQuery {
+    before: Option<u64>,
+}
+
+async fn revisions(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<RevisionQuery>,
+) -> ApiResult {
     let user = app.store.authenticate(token(&headers)?)?;
-    Ok(Json(app.store.revisions(user, &id)?).into_response())
+    let page = app.store.revisions(user, &id, query.before)?;
+    // Old clients asked without a cursor and expect an array. Their answer is
+    // now bounded too; current clients opt into pages by always sending one.
+    if query.before.is_none() {
+        return Ok(Json(page.revisions).into_response());
+    }
+    Ok(Json(page).into_response())
 }

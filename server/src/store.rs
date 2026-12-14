@@ -7,8 +7,8 @@
 use crate::totp;
 use mysync_core::crypto::{self, KdfParams};
 use mysync_core::protocol::{
-    Accepted, LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, ServerItem, SessionEntry,
-    SyncRequest, SyncResponse,
+    Accepted, LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, RevisionPage, ServerItem,
+    SessionEntry, SyncRequest, SyncResponse,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -58,13 +58,13 @@ pub struct Store {
     registration: Registration,
     /// Names this database; see `SyncResponse::epoch`.
     epoch: String,
-    /// The most one answer to a sync carries; see `Page`.
+    /// The most stored data one sync or revision answer carries; see `Page`.
     page: Page,
 }
 
-/// How much of what is new one answer to a sync carries: so many items, or
-/// so many bytes of them, whichever comes first, and always at least one.
-/// The device asks again for the rest.
+/// How much stored data one answer carries: so many items, or so many bytes
+/// of them, whichever comes first, and always at least one. The device asks
+/// again for the rest.
 #[derive(Debug, Clone, Copy)]
 pub struct Page {
     pub items: usize,
@@ -74,6 +74,12 @@ pub struct Page {
 impl Default for Page {
     fn default() -> Self {
         Page { items: 500, bytes: 4 * 1024 * 1024 }
+    }
+}
+
+impl Page {
+    fn full(&self, items: usize, bytes: usize, next_bytes: usize) -> bool {
+        items >= self.items.max(1) || bytes.saturating_add(next_bytes) > self.bytes
     }
 }
 
@@ -469,7 +475,8 @@ impl Store {
         Ok(())
     }
 
-    /// One round of sync, all or nothing.
+    /// One round of sync. Its processed prefix is committed atomically; if
+    /// conflict responses fill the page, the client retries the unsent rest.
     ///
     /// A change is applied only if the item is still at the revision the
     /// client based it on. Otherwise it is refused and the current version is
@@ -482,6 +489,11 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut seq: u64 = tx.query_row("SELECT seq FROM users WHERE id = ?1", params![user_id], |r| r.get(0))?;
         let mut response = SyncResponse::default();
+        // `items` and `conflicts` both carry stored blobs. Account for them
+        // together so stale changes cannot multiply a small request into an
+        // answer containing every current blob they name.
+        let mut response_items = 0usize;
+        let mut response_bytes = 0usize;
 
         {
             let mut newer = tx.prepare(
@@ -489,15 +501,15 @@ impl Store {
             )?;
             let limit = i64::try_from(self.page.items.max(1)).unwrap_or(i64::MAX).saturating_add(1);
             let rows = newer.query_map(params![user_id, request.since, limit], row_to_item)?;
-            let mut bytes = 0usize;
             for item in rows {
                 let item = item?;
-                bytes = bytes.saturating_add(item.blob.len());
-                let full = response.items.len() >= self.page.items.max(1) || bytes > self.page.bytes;
-                if full && !response.items.is_empty() {
+                let item_bytes = item.id.len().saturating_add(item.blob.len());
+                if self.page.full(response_items, response_bytes, item_bytes) && response_items > 0 {
                     response.more = true;
                     break;
                 }
+                response_items += 1;
+                response_bytes = response_bytes.saturating_add(item_bytes);
                 response.items.push(item);
             }
         }
@@ -545,15 +557,28 @@ impl Store {
                 }
                 Some((rev, deleted, stored)) => {
                     let blob = crypto::encode(&stored);
-                    response.conflicts.push(ServerItem { id: change.id.clone(), rev, deleted, blob });
+                    let conflict = ServerItem { id: change.id.clone(), rev, deleted, blob };
+                    let item_bytes = conflict.id.len().saturating_add(conflict.blob.len());
+                    if self.page.full(response_items, response_bytes, item_bytes) && response_items > 0 {
+                        response.more = true;
+                        break;
+                    }
+                    response_items += 1;
+                    response_bytes = response_bytes.saturating_add(item_bytes);
+                    response.conflicts.push(conflict);
                 }
                 // The client believes we have this item and we do not.
-                None => response.conflicts.push(ServerItem {
-                    id: change.id.clone(),
-                    rev: 0,
-                    deleted: true,
-                    blob: String::new(),
-                }),
+                None => {
+                    let conflict = ServerItem { id: change.id.clone(), rev: 0, deleted: true, blob: String::new() };
+                    let item_bytes = conflict.id.len();
+                    if self.page.full(response_items, response_bytes, item_bytes) && response_items > 0 {
+                        response.more = true;
+                        break;
+                    }
+                    response_items += 1;
+                    response_bytes = response_bytes.saturating_add(item_bytes);
+                    response.conflicts.push(conflict);
+                }
             }
         }
 
@@ -566,13 +591,18 @@ impl Store {
         Ok(response)
     }
 
-    /// Every version of an item the server has ever accepted, newest first.
-    pub fn revisions(&self, user_id: i64, item_id: &str) -> Result<Vec<Revision>> {
+    /// One page of versions the server accepted, newest first. `before` is
+    /// the oldest revision returned by the preceding page.
+    pub fn revisions(&self, user_id: i64, item_id: &str, before: Option<u64>) -> Result<RevisionPage> {
         let conn = self.conn();
         let mut statement = conn.prepare(
-            "SELECT rev, deleted, blob, created_at FROM revisions WHERE user_id = ?1 AND id = ?2 ORDER BY rev DESC",
+            "SELECT rev, deleted, blob, created_at FROM revisions
+             WHERE user_id = ?1 AND id = ?2 AND (?3 IS NULL OR rev < ?3) ORDER BY rev DESC LIMIT ?4",
         )?;
-        let rows = statement.query_map(params![user_id, item_id], |r| {
+        // A cursor above SQLite's integer range is the first page sentinel.
+        let before = before.and_then(|before| i64::try_from(before).ok());
+        let limit = i64::try_from(self.page.items.max(1)).unwrap_or(i64::MAX).saturating_add(1);
+        let rows = statement.query_map(params![user_id, item_id, before, limit], |r| {
             Ok(Revision {
                 rev: r.get(0)?,
                 deleted: r.get(1)?,
@@ -580,7 +610,19 @@ impl Store {
                 created_at: r.get(3)?,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut page = RevisionPage::default();
+        let mut bytes = 0usize;
+        for revision in rows {
+            let revision = revision?;
+            if self.page.full(page.revisions.len(), bytes, revision.blob.len()) && !page.revisions.is_empty() {
+                page.more = true;
+                page.before = page.revisions.last().map_or(0, |revision| revision.rev);
+                break;
+            }
+            bytes = bytes.saturating_add(revision.blob.len());
+            page.revisions.push(revision);
+        }
+        Ok(page)
     }
 }
 
