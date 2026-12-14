@@ -110,6 +110,19 @@ async function device(name) {
 try {
   // Device A creates the account and a note.
   const a = await device('A')
+  // Nothing is sent to an address that is not encrypted: signing in there says why, at once.
+  await a.page.getByLabel('Server').fill('http://192.168.1.5:3000')
+  await a.page.getByLabel('Username').fill('ada')
+  await a.page.getByLabel('Password', { exact: true }).fill('not sent anywhere')
+  const sent = []
+  const watch = (request) => sent.push(request.url())
+  a.page.on('request', watch)
+  await a.page.getByRole('button', { name: 'Sign in' }).click()
+  await a.page.getByText('This server’s address is not encrypted (http://), so nothing is sent to it.').waitFor()
+  a.page.off('request', watch)
+  assert.deepEqual(sent.filter((url) => url.includes('192.168.1.5')), [])
+  await a.page.getByLabel('Username').fill('')
+  await a.page.getByLabel('Password', { exact: true }).fill('')
   await a.page.getByLabel('Server').fill(api)
   await a.page.getByLabel('Server').blur()
   await a.page.getByRole('button', { name: 'Create an account' }).click()
@@ -536,6 +549,8 @@ try {
     return String((digest.readUInt32BE(offset) & 0x7fffffff) % 1000000).padStart(6, '0')
   }
   await account.getByRole('button', { name: 'Turn on…' }).click()
+  await account.getByLabel('Current password').fill(newPassword)
+  await account.getByRole('button', { name: 'Continue' }).click()
   const key = (await account.locator('.secret').innerText()).replace(/\s/g, '')
   const bits = [...key].map((c) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0')).join('')
   const secret = Buffer.from(bits.match(/.{8}/g).map((byte) => parseInt(byte, 2)))
