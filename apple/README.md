@@ -10,10 +10,12 @@ the same team and Keychain group as the other targets. See the
 
 Use the menu to upload a document, import a folder from iCloud Drive,
 create folders or open the recycle bin.
-Tap a file to export a decrypted copy through the system picker. Long press
-for rename, favorite and recycle actions. Tapping a binned item restores it
-at the root. History, previews, attachment linking and offline selection are currently
-web features. Verify imports, exports, sign-out and background sync on iOS
+Tap a file to preview it with Quick Look. The app downloads and decrypts a
+temporary copy, then removes it when the preview closes. Long press and
+choose Export to save a copy, including for formats Quick Look cannot open.
+Long press also offers rename, favorite and recycle actions. Tapping a binned
+item restores it at the root. History, attachment linking and offline selection
+are currently web features. Verify imports, previews, exports, sign-out and background sync on iOS
 before shipping.
 
 ### Apple Files on iPhone and iPad

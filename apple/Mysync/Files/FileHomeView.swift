@@ -1,4 +1,5 @@
 import MysyncCore
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -11,6 +12,8 @@ struct FileHomeView: View {
     @State private var importing = false
     @State private var importingFolder = false
     @State private var download: LibraryItem?
+    @State private var opening: LibraryItem?
+    @State private var preview: FilePreview?
     @State private var naming = false
     @State private var editing: LibraryItem?
     @State private var name = ""
@@ -32,13 +35,31 @@ struct FileHomeView: View {
                 if let progress = files.folderProgress {
                     importReport(progress)
                 }
-                if files.busy { ProgressView(value: files.progress) }
+                if files.busy && opening == nil { ProgressView(value: files.progress) }
                 if bin || !parent.isEmpty {
                     Button("All files") { parent = ""; bin = false; query = "" }
                 }
                 ForEach(rows) { item in row(item) }
                 if rows.isEmpty { Text("No files here").foregroundStyle(.secondary) }
             }
+            .safeAreaInset(edge: .bottom) {
+                if let opening {
+                    HStack {
+                        ProgressView("Opening " + opening.fields.name, value: files.progress)
+                            .lineLimit(1)
+                        Button("Cancel", role: .cancel) { self.opening = nil }
+                    }
+                    .padding()
+                    .background(.regularMaterial)
+                }
+            }
+            .task(id: opening?.id) {
+                if let opening { await openPreview(opening) }
+            }
+            .quickLookPreview(Binding(
+                get: { preview?.url },
+                set: { if $0 == nil { preview = nil } }
+            ))
             .searchable(text: $query)
             .navigationTitle(bin ? "Recycle bin" : files.items.first(where: { $0.id == parent })?.fields.name ?? "myfiles")
             .toolbar {
@@ -98,6 +119,24 @@ struct FileHomeView: View {
         }
     }
 
+    @MainActor
+    private func openPreview(_ item: LibraryItem) async {
+        defer { if !Task.isCancelled { opening = nil } }
+        do {
+            let copy = try FilePreview()
+            let url = try await files.download(item, to: copy.folder, forPreview: true)
+            guard !Task.isCancelled, opening?.id == item.id else { return }
+            guard QLPreviewController.canPreview(url as NSURL) else {
+                files.failure = "No preview available. Touch and hold the file and choose Export to open it in another app."
+                return
+            }
+            copy.url = url
+            preview = copy
+        } catch {
+            if !Task.isCancelled { files.failure = words(error) }
+        }
+    }
+
     private func importReport(_ progress: FolderImport.Progress) -> some View {
         Section("Folder import") {
             Text("\(progress.files) files copied, \(progress.folders) folders created")
@@ -130,10 +169,7 @@ struct FileHomeView: View {
         return Button {
             if bin { files.save(item.id, ["trashed": NSNull(), "parent": ""]) }
             else if f.folder { parent = item.id; query = "" }
-            else {
-                download = item
-                importing = true
-            }
+            else { opening = item }
         } label: {
             Label(f.name, systemImage: bin ? "arrow.uturn.backward" : f.folder ? "folder" : "doc")
             if let data = f.data { Text(ByteCountFormatter.string(fromByteCount: Int64(data.size), countStyle: .file)).font(.caption) }
@@ -142,6 +178,9 @@ struct FileHomeView: View {
         .disabled(files.busy)
         .contextMenu {
             if !bin && !files.busy {
+                if !f.folder {
+                    Button("Export…") { download = item; importing = true }
+                }
                 Button("Rename") { editing = item; name = f.name; naming = true }
                 Button(f.favorite == true ? "Remove favorite" : "Add favorite") {
                     files.save(item.id, ["favorite": f.favorite != true])
@@ -151,5 +190,21 @@ struct FileHomeView: View {
                 }
             }
         }
+    }
+}
+
+/// Own the directory through download and presentation. Each window can
+/// independently preview a file with the same name.
+final class FilePreview {
+    static let root = FileManager.default.temporaryDirectory.appendingPathComponent("myfiles-previews", isDirectory: true)
+    let folder = FilePreview.root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    var url: URL?
+
+    init() throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: folder)
     }
 }
