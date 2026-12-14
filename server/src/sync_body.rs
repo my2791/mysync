@@ -264,6 +264,7 @@ mod tests {
             login_limiter: Arc::default(),
             sync_bodies: bodies.clone(),
             alerts: None,
+            seen: Arc::default(),
         };
         (crate::routes(app, &[]), bodies, token)
     }

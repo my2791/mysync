@@ -108,6 +108,9 @@ const PENDING_PROVED: u8 = 1;
 /// The most characters of a device's name that are kept.
 const DEVICE_CHARS: usize = 60;
 
+/// How many of the places an account's devices were last seen at are kept.
+const KNOWN_ADDRESSES: i64 = 16;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS users (
@@ -125,6 +128,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions (user_id);
+CREATE TABLE IF NOT EXISTS known_addresses (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    address BLOB NOT NULL,
+    last_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, address)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS file_objects (
     user_id INTEGER NOT NULL REFERENCES users(id),
     digest TEXT NOT NULL,
@@ -291,18 +300,19 @@ impl Store {
     }
 
     pub fn login(&self, request: &LoginRequest) -> Result<LoginResponse> {
-        self.login_permitted(request, || None)
+        self.login_permitted(request, || None).map(|(_, login)| login)
     }
 
-    /// Signs in, unless `limited` says to wait. It is asked only once the
-    /// password and the code were right, so wrong guesses do not use up what
-    /// the account may sign in, and before anything is written, so a code
-    /// that was refused this way can be given again.
+    /// Signs in, unless `limited` says to wait, and says which account it
+    /// was. `limited` is asked only once the password and the code were
+    /// right, so wrong guesses do not use up what the account may sign in,
+    /// and before anything is written, so a code that was refused this way
+    /// can be given again.
     pub fn login_permitted(
         &self,
         request: &LoginRequest,
         limited: impl FnOnce() -> Option<std::time::Duration>,
-    ) -> Result<LoginResponse> {
+    ) -> Result<(i64, LoginResponse)> {
         let username = normalize_username(&request.username).map_err(|_| StoreError::Unauthorized)?;
         let auth_key = crypto::decode_key(&request.auth_key).map_err(|_| StoreError::Unauthorized)?;
         let mut conn = self.conn();
@@ -345,7 +355,40 @@ impl Store {
             params![hash(&token).to_vec(), user_id, timestamp, id, device_name(&request.device)],
         )?;
         tx.commit()?;
-        Ok(LoginResponse { token: crypto::encode(&token), wrapped_master_key })
+        Ok((user_id, LoginResponse { token: crypto::encode(&token), wrapped_master_key }))
+    }
+
+    /// Notes that a device of the account signed in from `network`, or is
+    /// signed in and talks from there. Only the newest few are kept, and
+    /// not the address itself: what is stored is of use to this server only.
+    pub fn remember_address(&self, user_id: i64, network: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO known_addresses (user_id, address, last_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (user_id, address) DO UPDATE SET last_at = ?3",
+            params![user_id, place(&conn, network)?, now()],
+        )?;
+        conn.execute(
+            "DELETE FROM known_addresses WHERE user_id = ?1 AND address NOT IN
+             (SELECT address FROM known_addresses WHERE user_id = ?1 ORDER BY last_at DESC LIMIT ?2)",
+            params![user_id, KNOWN_ADDRESSES],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a device of the account was signed in at `network` since the
+    /// password was last set: see `remember_address`.
+    pub fn known_address(&self, username: &str, network: &str) -> Result<bool> {
+        let Ok(username) = normalize_username(username) else {
+            return Ok(false);
+        };
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM known_addresses a JOIN users u ON u.id = a.user_id
+             WHERE u.username = ?1 AND a.address = ?2)",
+            params![username, place(&conn, network)?],
+            |r| r.get(0),
+        )?)
     }
 
     /// The account a session token belongs to.
@@ -844,13 +887,28 @@ fn check_keys(auth_key: &str, kdf: &KdfParams, wrapped_master_key: &str) -> Resu
     Ok((auth_key, kdf))
 }
 
-/// Ends every session of the account but the one whose token is given.
+/// Ends every session of the account but the one whose token is given. The
+/// places the others were at are forgotten with them; the one that stays is
+/// noted again as it goes on.
 fn end_others(conn: &Connection, user_id: i64, token: &[u8]) -> Result<()> {
     conn.execute(
         "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
         params![user_id, hash(token).to_vec()],
     )?;
+    conn.execute("DELETE FROM known_addresses WHERE user_id = ?1", params![user_id])?;
     Ok(())
+}
+
+/// A network as `known_addresses` holds it: mixed with this server's secret,
+/// so that a copy of the table does not list where the account's devices are.
+fn place(conn: &Connection, network: &str) -> Result<Vec<u8>> {
+    let secret: Vec<u8> = conn.query_row("SELECT value FROM settings WHERE name = 'secret'", [], |r| r.get(0))?;
+    Ok(Sha256::new()
+        .chain_update(&secret)
+        .chain_update(b"address\0")
+        .chain_update(network.as_bytes())
+        .finalize()
+        .to_vec())
 }
 
 /// A device's name as it is kept: one short line.
