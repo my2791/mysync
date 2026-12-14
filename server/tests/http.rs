@@ -588,8 +588,14 @@ fn an_account_keeps_so_many_sign_ins_and_the_longest_unused_go_first() {
         store.login(&serde_json::from_value(request).unwrap()).unwrap().token
     };
     let others = login(&store, "grace", "hers".into());
-    let tokens: Vec<String> =
-        (0..MAX_SESSIONS_PER_ACCOUNT + 5).map(|i| login(&store, "ada", format!("device {i}"))).collect();
+    // A sign-in is timed to the millisecond, and which of two in the same one
+    // is the older is not kept: these are apart, as an account's really are.
+    let tokens: Vec<String> = (0..MAX_SESSIONS_PER_ACCOUNT + 5)
+        .map(|i| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            login(&store, "ada", format!("device {i}"))
+        })
+        .collect();
     let latest = tokens.last().unwrap();
     let user = store.authenticate(latest).unwrap();
     let sessions = store.sessions(user, latest, "").unwrap();
