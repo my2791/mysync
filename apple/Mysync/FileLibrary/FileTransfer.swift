@@ -15,14 +15,14 @@ struct FileTransfer {
         try Task.checkCancellation()
         let info = try authorize()
         guard hash.utf8.count == 64, hash.allSatisfy({ $0.isHexDigit }),
-              let url = URL(string: info.server + "/v1/objects/" + hash) else {
+              let url = credentialURL(info.server + "/v1/objects/" + hash) else {
             throw URLError(.cannotDecodeContentData)
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = body == nil ? "GET" : "POST"
         request.httpBody = body
         request.setValue("Bearer " + info.token, forHTTPHeaderField: "Authorization")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await credentialData(for: request)
         try Task.checkCancellation()
         _ = try authorize()
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0

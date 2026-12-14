@@ -39,6 +39,18 @@ pub fn server_url(text: &str) -> String {
     client::server_url(text)
 }
 
+/// The answer to give in place of sending a request, if it would travel
+/// unencrypted; empty if it may be sent. Asked before every request (api.js).
+#[wasm_bindgen]
+pub fn request_refused(url: &str) -> JsResult<String> {
+    if client::encrypted_address(url) {
+        return Ok(String::new());
+    }
+    let request = client::Request { method: "GET", url: url.into(), token: None, body: None };
+    let refused = request.refused().unwrap_or_default();
+    to_json(&json!({ "status": refused.status, "body": refused.body }))
+}
+
 #[wasm_bindgen]
 pub fn registration_request(server: &str) -> JsResult<String> {
     to_json(&client::registration_request(server))

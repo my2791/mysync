@@ -1,4 +1,5 @@
 import { FileUpload, FileDownload } from '../core/mysync_core.js'
+import { encrypted } from '../api.js'
 
 export const bufferLimit = 32 * 1024 * 1024
 const chunk = 4 * 1024 * 1024
@@ -46,6 +47,7 @@ export class Files {
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted()
       if (this.stopped) throw Error('Session ended')
+      if (!encrypted(this.session.server)) throw Error('The server’s address is not encrypted (http://), so nothing is sent to it.')
       try {
         const response = await fetch(this.session.server + '/v1/objects/' + hash, {
           method: body ? 'POST' : 'GET', body, signal, cache: 'no-store', redirect: 'error',
