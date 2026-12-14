@@ -716,9 +716,10 @@ impl Session {
         Ok(response.read::<Value>()?.get("items").and_then(Value::as_u64))
     }
 
-    /// Starts turning two-step sign-in on.
-    pub fn two_step_setup_request(&self) -> Result<Request> {
-        self.post("/v1/totp/setup", &json!({}))
+    /// Starts turning two-step sign-in on after proving the current password.
+    pub fn two_step_setup_request(&self, current: &str, params: &Response) -> Result<Request> {
+        let proof = crypto::derive_password_keys(current, &params.read()?)?;
+        self.post("/v1/totp/setup", &json!({ "auth_key": crypto::encode(&proof.auth_key) }))
     }
 
     /// The setup key comes from the server, and is shown and linked on the
@@ -975,5 +976,19 @@ mod tests {
         assert!(setup("ABCDEFGHIJKLMNOP", "javascript:alert(1)").is_err());
         assert!(setup("ABCDEFGHIJKLMNOP", "otpauth://totp/a b").is_err());
         assert!(setup("abc", "otpauth://totp/x").is_err());
+    }
+
+    #[test]
+    fn two_step_setup_proves_the_current_password() {
+        let session = session();
+        let kdf = KdfParams::with_salt(b"0123456789abcdef");
+        let params = answer(200, &serde_json::to_string(&kdf).unwrap());
+        let request = session.two_step_setup_request("current password", &params).unwrap();
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let proof = crypto::derive_password_keys("current password", &kdf).unwrap();
+
+        assert_eq!(request.url, "https://s.example/v1/totp/setup");
+        assert_eq!(request.token.as_deref(), Some("t"));
+        assert_eq!(body, json!({ "auth_key": crypto::encode(&proof.auth_key) }));
     }
 }

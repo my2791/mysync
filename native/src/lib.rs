@@ -2286,8 +2286,9 @@ impl Session {
         Ok(self.0.stored_items(&response.into())?)
     }
 
-    pub fn two_step_setup_request(&self) -> Result<Request> {
-        Ok(self.0.two_step_setup_request()?.into())
+    /// Takes a few seconds: not for the main thread.
+    pub fn two_step_setup_request(&self, current: String, params: Response) -> Result<Request> {
+        Ok(self.0.two_step_setup_request(&current, &params.into())?.into())
     }
 
     pub fn two_step_setup(&self, response: Response) -> Result<TwoStepSetup> {

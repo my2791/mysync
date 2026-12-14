@@ -549,6 +549,8 @@ try {
     return String((digest.readUInt32BE(offset) & 0x7fffffff) % 1000000).padStart(6, '0')
   }
   await account.getByRole('button', { name: 'Turn on…' }).click()
+  await account.getByLabel('Current password').fill(newPassword)
+  await account.getByRole('button', { name: 'Continue' }).click()
   const key = (await account.locator('.secret').innerText()).replace(/\s/g, '')
   const bits = [...key].map((c) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0')).join('')
   const secret = Buffer.from(bits.match(/.{8}/g).map((byte) => parseInt(byte, 2)))

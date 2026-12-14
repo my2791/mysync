@@ -277,6 +277,11 @@ try {
 
   // Two-step sign-in, on: the next sign-in asks for a code.
   await account.getByRole('button', { name: 'Turn on…' }).click()
+  await account.getByLabel('Current password').fill('not the password')
+  await account.getByRole('button', { name: 'Continue' }).click()
+  await account.getByText('The current password is not right.').waitFor()
+  await account.getByLabel('Current password').fill(second)
+  await account.getByRole('button', { name: 'Continue' }).click()
   const key = (await account.locator('.secret').innerText()).replace(/\s/g, '')
   const bits = [...key].map((c) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0')).join('')
   const secret = Buffer.from(bits.match(/.{8}/g).map((byte) => parseInt(byte, 2)))

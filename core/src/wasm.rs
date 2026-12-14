@@ -269,8 +269,8 @@ impl Session {
         Ok(self.0.stored_items(&answer(response)?).map_err(fail)?.map(|items| items as f64))
     }
 
-    pub fn two_step_setup_request(&self) -> JsResult<String> {
-        sent(self.0.two_step_setup_request())
+    pub fn two_step_setup_request(&self, current: &str, params: &str) -> JsResult<String> {
+        sent(self.0.two_step_setup_request(current, &answer(params)?))
     }
 
     pub fn two_step_setup(&self, response: &str) -> JsResult<String> {

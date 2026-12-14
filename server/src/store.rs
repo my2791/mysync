@@ -97,6 +97,14 @@ const LAST_USED_STEP: i64 = 5 * 60 * 1000;
 /// has: every app on every device is one, and so is every browser.
 pub const MAX_SESSIONS_PER_ACCOUNT: i64 = 100;
 
+/// How long the code for a new authenticator app may take to come, after the
+/// password that started setting it up.
+const TOTP_SETUP_LIFETIME: i64 = 10 * 60 * 1000;
+
+/// What marks a secret that waits for its first code as made after the
+/// password was given; see `pending_secret`.
+const PENDING_PROVED: u8 = 1;
+
 /// The most characters of a device's name that are kept.
 const DEVICE_CHARS: usize = 60;
 
@@ -449,15 +457,33 @@ impl Store {
     }
 
     /// Starts turning two-step sign-in on: makes a secret for the
-    /// authenticator app. It counts only once `totp_enable` saw a code made
-    /// with it. Returns the secret as text, and as the address a QR code holds.
-    pub fn totp_setup(&self, user_id: i64) -> Result<(String, String)> {
-        let (username, enabled) = self.account(user_id)?;
+    /// authenticator app. The session alone is not enough for that: the
+    /// current password is asked for, as it is for a new password, so that
+    /// whoever got hold of a session cannot put their own authenticator in
+    /// front of the account. The secret counts only once `totp_enable` saw
+    /// a code made with it, soon after. Returns the secret as text, and as
+    /// the address a QR code holds.
+    pub fn totp_setup(&self, user_id: i64, auth_key: &str) -> Result<(String, String)> {
+        if auth_key.is_empty() {
+            // An app from before the password was asked for.
+            return Err(StoreError::Invalid("the current password is needed for this: update this app"));
+        }
+        let auth_key = crypto::decode_key(auth_key).map_err(|_| StoreError::Unauthorized)?;
+        let conn = self.conn();
+        let (username, auth_hash, enabled): (String, Vec<u8>, bool) = conn.query_row(
+            "SELECT username, auth_hash, totp_secret IS NOT NULL FROM users WHERE id = ?1",
+            params![user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if !bool::from(hash(&auth_key).ct_eq(auth_hash.as_slice())) {
+            return Err(StoreError::Unauthorized);
+        }
         if enabled {
             return Err(StoreError::Invalid("two-step sign-in is already on"));
         }
         let secret = crypto::random_bytes::<{ totp::SECRET_LEN }>().map_err(|e| StoreError::Internal(e.to_string()))?;
-        self.conn().execute("UPDATE users SET totp_pending = ?1 WHERE id = ?2", params![secret.to_vec(), user_id])?;
+        let pending = [&[PENDING_PROVED][..], &now().to_be_bytes(), &secret].concat();
+        conn.execute("UPDATE users SET totp_pending = ?1 WHERE id = ?2", params![pending, user_id])?;
         Ok((totp::base32(&secret), totp::uri(&username, &secret)))
     }
 
@@ -465,8 +491,12 @@ impl Store {
         let conn = self.conn();
         let pending: Option<Vec<u8>> =
             conn.query_row("SELECT totp_pending FROM users WHERE id = ?1", params![user_id], |r| r.get(0))?;
-        let secret = pending.ok_or(StoreError::Invalid("two-step sign-in was not being set up"))?;
-        let step = totp::verify(&secret, code, now_step(), 0).ok_or(StoreError::WrongCode)?;
+        let pending = pending.ok_or(StoreError::Invalid("two-step sign-in was not being set up"))?;
+        let Some(secret) = pending_secret(&pending, now()) else {
+            conn.execute("UPDATE users SET totp_pending = NULL WHERE id = ?1", params![user_id])?;
+            return Err(StoreError::Invalid("setting up two-step sign-in took too long: start again"));
+        };
+        let step = totp::verify(secret, code, now_step(), 0).ok_or(StoreError::WrongCode)?;
         conn.execute(
             "UPDATE users SET totp_secret = ?1, totp_pending = NULL, totp_last_step = ?2 WHERE id = ?3",
             params![secret, step, user_id],
@@ -734,6 +764,19 @@ fn maintain_user_sessions(conn: &Connection, user_id: i64) -> Result<()> {
         params![user_id, MAX_SESSIONS_PER_ACCOUNT - 1],
     )?;
     Ok(())
+}
+
+/// The secret that waits for its first code, out of what is stored for it:
+/// a mark, when it was made (milliseconds, eight bytes) and the secret. No
+/// secret comes out of one that is too old, nor out of a bare secret, which
+/// is what a server from before the password was asked for stored: whoever
+/// had only a session could have put that there.
+fn pending_secret(stored: &[u8], now: i64) -> Option<&[u8]> {
+    let (mark, rest) = stored.split_first()?;
+    let (made, secret) = rest.split_first_chunk::<8>()?;
+    let age = now.checked_sub(i64::from_be_bytes(*made))?;
+    (*mark == PENDING_PROVED && secret.len() == totp::SECRET_LEN && (0..=TOTP_SETUP_LIFETIME).contains(&age))
+        .then_some(secret)
 }
 
 /// Checks what a client sends for a password: returns the auth key and the
