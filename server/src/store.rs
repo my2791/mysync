@@ -1067,7 +1067,7 @@ fn now_step() -> u64 {
     totp::step_at((now() / 1000) as u64)
 }
 
-fn normalize_username(username: &str) -> Result<String> {
+pub(crate) fn normalize_username(username: &str) -> Result<String> {
     let name = username.trim().to_lowercase();
     let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-@+".contains(c);
     if name.is_empty() || name.len() > 64 || !name.chars().all(allowed) {

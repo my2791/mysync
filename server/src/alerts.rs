@@ -195,6 +195,13 @@ fn quoted(value: &str) -> String {
     out + "\""
 }
 
+/// The account a failed sign-in named, for a message. Anybody can send any
+/// name, so only what could be an account's name is repeated: other text
+/// would be the sender's words in the server's own message.
+pub(crate) fn account_named(username: &str) -> String {
+    crate::store::normalize_username(username).unwrap_or_else(|_| "(not an account's name)".into())
+}
+
 /// Something a visitor sent (a name, a browser's description), made safe to
 /// quote in an email: one line, not long.
 pub(crate) fn plain(value: &str) -> String {
@@ -221,6 +228,9 @@ mod tests {
         assert_eq!(plain("ada\r\nBcc: x"), "adaBcc: x");
         assert_eq!(plain(&"x".repeat(500)).len(), 120);
         assert_eq!(plain(""), "unknown");
+        assert_eq!(account_named(" Ada "), "ada");
+        assert_eq!(account_named("URGENT: verify at https://evil.example"), "(not an account's name)");
+        assert_eq!(account_named(""), "(not an account's name)");
     }
 
     #[test]

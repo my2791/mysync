@@ -11,7 +11,7 @@ pub mod store;
 mod sync_body;
 pub mod totp;
 
-use alerts::{plain, About, Alerts};
+use alerts::{account_named, plain, About, Alerts};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
@@ -299,7 +299,7 @@ impl App {
              Further attempts are refused for {minutes} min, except from where a device \
              of the account is signed in or signed in before. Nothing was let in. \
              If this goes on, it is reported again in an hour at the earliest.",
-            plain(username),
+            account_named(username),
             plain(address),
         );
         alerts.notify(About::Protection, "mysync: many failed sign-ins".into(), text);

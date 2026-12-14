@@ -947,7 +947,8 @@ async fn sign_ins_and_changes_to_the_protection_are_emailed() {
     }
     let (subject, text) = next_email(&emails);
     assert_eq!(subject, "mysync: many failed sign-ins");
-    assert!(text.contains("Last account tried: adamallory\n"), "{text}");
+    // What no account could be called is not repeated in the server's own words.
+    assert!(text.contains("Last account tried: (not an account's name)\n"), "{text}");
     assert!(emails.recv_timeout(std::time::Duration::from_millis(500)).is_err());
 }
 
