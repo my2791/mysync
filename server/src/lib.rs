@@ -8,10 +8,11 @@ pub mod alerts;
 pub mod limiter;
 mod objects;
 pub mod store;
+mod sync_body;
 pub mod totp;
 
 use alerts::{plain, Alerts};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -38,6 +39,7 @@ const MAX_SMALL_BODY: usize = 64 * 1024;
 struct App {
     store: Arc<Store>,
     limiter: Arc<Limiter>,
+    sync_bodies: Arc<sync_body::SyncBodies>,
     alerts: Option<Arc<Alerts>>,
 }
 
@@ -51,6 +53,10 @@ pub fn router(store: Arc<Store>, origins: &[String]) -> Router {
 /// The same, with emails about sign-ins and changes to an account's
 /// protection sent through `alerts`.
 pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<Arc<Alerts>>) -> Router {
+    routes(App { store, limiter: Arc::default(), sync_bodies: Arc::default(), alerts }, origins)
+}
+
+fn routes(app: App, origins: &[String]) -> Router {
     let allowed = if origins.is_empty() {
         AllowOrigin::any()
     } else {
@@ -77,7 +83,8 @@ pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<
         .route("/v1/totp/setup", post(totp_setup))
         .route("/v1/totp/enable", post(totp_enable))
         .route("/v1/totp/disable", post(totp_disable))
-        .route("/v1/sync", post(sync).layer(DefaultBodyLimit::max(MAX_BODY)))
+        // A sync reads its own body, counted as it comes: see `sync_body`.
+        .route("/v1/sync", post(sync))
         .route("/v1/items/{id}/revisions", get(revisions))
         .route(
             "/v1/objects/{hash}",
@@ -85,7 +92,7 @@ pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<
         )
         .layer(DefaultBodyLimit::max(MAX_SMALL_BODY))
         .layer(cors)
-        .with_state(App { store, limiter: Arc::default(), alerts })
+        .with_state(app)
 }
 
 impl IntoResponse for StoreError {
@@ -389,8 +396,23 @@ impl FromRequestParts<App> for SignedIn {
     }
 }
 
-async fn sync(State(app): State<App>, SignedIn(user): SignedIn, Json(request): Json<SyncRequest>) -> ApiResult {
-    Ok(Json(app.store.sync(user, &request)?).into_response())
+/// The sign-in is checked first, then the body is read, counted against
+/// what sync bodies may hold at once; it stays counted until the answer is
+/// made, so those that wait for the store are bounded too.
+async fn sync(State(app): State<App>, SignedIn(user): SignedIn, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let (bytes, _held) = match app.sync_bodies.read(user, &parts.headers, body).await {
+        Ok(read) => read,
+        Err(refused) => return refused.into_response(),
+    };
+    let Ok(request) = serde_json::from_slice::<SyncRequest>(&bytes) else {
+        return sync_body::Refused::Invalid.into_response();
+    };
+    drop(bytes);
+    match app.store.sync(user, &request) {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 #[derive(Default, Deserialize)]
