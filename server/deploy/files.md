@@ -113,8 +113,9 @@ all newer files have been reconciled.
   An existing file of the same name must be moved or renamed first.
 - Keep the app open during transfers. Transient chunk failures retry up to
   three times. After interruption restart the transfer from the beginning.
-  There is no automatic cleanup, quota or paid-storage cap. Limit
-  registration to trusted users and configure billing alerts.
+  There is no automatic cleanup and, unless you set one, no limit on what
+  an account stores: see "Storage limits" in the [server guide](README.md).
+  Limit registration to trusted users and configure billing alerts.
 - Version history covers synced revisions. Binning retains all versions.
   Move children out of folders before binning. No automatic permanent deletion.
 - Offline caches hold the selected version's encrypted bytes. Browser eviction,

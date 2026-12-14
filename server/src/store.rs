@@ -12,6 +12,7 @@ use mysync_core::protocol::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,6 +34,8 @@ pub enum StoreError {
     RegistrationClosed,
     /// The username is taken (409).
     UsernameTaken,
+    /// A limit on what is stored would be passed (507); see `StorageLimits`.
+    StorageFull(&'static str),
     /// Something is wrong on the server (500).
     Internal(String),
 }
@@ -62,7 +65,39 @@ pub struct Store {
     epoch: String,
     /// The most stored data one sync or revision answer carries; see `Page`.
     page: Page,
+    limits: StorageLimits,
+    /// What each account stores, in bytes; kept only where there is a limit.
+    usage: Mutex<HashMap<i64, u64>>,
 }
+
+/// How much may be stored, in bytes: by one account, and by all together.
+/// `None` is no limit, which is how a server starts unless it is told
+/// otherwise: nothing is ever removed, so an account that reached a limit
+/// nobody chose for it would stop syncing until somebody raised it.
+///
+/// What counts is what the server keeps for good: every version of every
+/// item, the current ones a second time, the files' chunks, and `ROW_BYTES`
+/// for each of them, so that empty ones are not free.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageLimits {
+    pub account: Option<u64>,
+    pub server: Option<u64>,
+}
+
+impl StorageLimits {
+    fn any(&self) -> bool {
+        self.account.is_some() || self.server.is_some()
+    }
+}
+
+/// What a row is counted as beside its contents: its ids, its numbers and
+/// its place in the index.
+const ROW_BYTES: u64 = 128;
+
+const ACCOUNT_FULL: &str = "the server has no more room for this account; nothing is lost on this device, \
+     and it is sent once whoever runs the server allows more";
+const SERVER_FULL: &str = "the server has no more room; nothing is lost on this device, \
+     and it is sent once whoever runs the server allows more";
 
 /// How much stored data one answer carries: so many items, or so many bytes
 /// of them, whichever comes first, and always at least one. The device asks
@@ -169,9 +204,92 @@ impl Store {
         )?)
     }
 
-    pub(crate) fn record_object(&self, user: i64, hash: &str, size: usize) -> Result<()> {
-        self.conn().execute("INSERT OR IGNORE INTO file_objects VALUES (?1,?2,?3)", params![user, hash, size])?;
+    /// Notes that the account has the chunk `hash`. `charged` is what
+    /// `charge_object` took for it; it is given back if the chunk was there
+    /// already, as when two uploads of it ran at once.
+    pub(crate) fn record_object(&self, user: i64, hash: &str, size: usize, charged: u64) -> Result<()> {
+        let added =
+            self.conn().execute("INSERT OR IGNORE INTO file_objects VALUES (?1,?2,?3)", params![user, hash, size]);
+        if !matches!(added, Ok(1)) {
+            self.refund(user, charged);
+        }
+        added?;
         Ok(())
+    }
+
+    /// Takes the room for a chunk of `size` bytes out of what the account
+    /// and the server may store, before the chunk is written anywhere, so
+    /// that uploads under way at the same time cannot all fit in the room
+    /// left for one. Returns what was taken: `record_object` keeps it, and
+    /// `refund` gives it back when the chunk was not stored after all.
+    pub(crate) fn charge_object(&self, user: i64, size: usize) -> Result<u64> {
+        if !self.limits.any() {
+            return Ok(0);
+        }
+        let bytes = (size as u64).saturating_add(ROW_BYTES);
+        let mut usage = self.usage();
+        self.room(&usage, user, bytes as i128)?;
+        let used = usage.entry(user).or_default();
+        *used = used.saturating_add(bytes);
+        Ok(bytes)
+    }
+
+    pub(crate) fn refund(&self, user: i64, bytes: u64) {
+        if bytes > 0 {
+            let mut usage = self.usage();
+            let used = usage.entry(user).or_default();
+            *used = used.saturating_sub(bytes);
+        }
+    }
+
+    fn usage(&self) -> std::sync::MutexGuard<'_, HashMap<i64, u64>> {
+        self.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether `more` bytes for `user` still fit. What makes an account
+    /// smaller always does, also for one that is over a limit set later.
+    fn room(&self, usage: &HashMap<i64, u64>, user: i64, more: i128) -> Result<()> {
+        if more <= 0 {
+            return Ok(());
+        }
+        let fits = |used: u64, limit: Option<u64>| limit.is_none_or(|limit| used as i128 + more <= limit as i128);
+        if !fits(usage.get(&user).copied().unwrap_or(0), self.limits.account) {
+            return Err(StoreError::StorageFull(ACCOUNT_FULL));
+        }
+        if !fits(usage.values().fold(0u64, |sum, used| sum.saturating_add(*used)), self.limits.server) {
+            return Err(StoreError::StorageFull(SERVER_FULL));
+        }
+        Ok(())
+    }
+
+    /// Sets how much may be stored. Where there is a limit, what each
+    /// account stores is added up once, here, and kept up from then on:
+    /// counting it again at every sync would read the whole database each time.
+    pub fn with_storage_limits(mut self, limits: StorageLimits) -> Result<Self> {
+        let mut usage = HashMap::new();
+        if limits.any() {
+            let conn = self.conn();
+            let mut statement = conn.prepare(
+                "SELECT user_id, SUM(bytes) FROM (
+                     SELECT user_id, COALESCE(SUM(length(blob)), 0) + COUNT(*) * ?1 AS bytes FROM items GROUP BY user_id
+                     UNION ALL
+                     SELECT user_id, COALESCE(SUM(length(blob)), 0) + COUNT(*) * ?1 FROM revisions GROUP BY user_id
+                     UNION ALL
+                     SELECT user_id, COALESCE(SUM(bytes), 0) + COUNT(*) * ?1 FROM file_objects GROUP BY user_id
+                 ) GROUP BY user_id",
+            )?;
+            let rows = statement.query_map(params![ROW_BYTES], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            usage = rows.collect::<rusqlite::Result<_>>()?;
+        }
+        self.limits = limits;
+        self.usage = Mutex::new(usage);
+        Ok(self)
+    }
+
+    /// What the account stores, as it counts toward a limit; `None` where
+    /// there is no limit and so no count.
+    pub fn stored_bytes(&self, user: i64) -> Option<u64> {
+        self.limits.any().then(|| self.usage().get(&user).copied().unwrap_or(0))
     }
 
     /// Opens the database at `path`, making it if there is none. It holds
@@ -206,7 +324,14 @@ impl Store {
         conn.execute("INSERT OR IGNORE INTO settings (name, value) VALUES ('secret', ?1)", params![secret.to_vec()])?;
         conn.execute("INSERT OR IGNORE INTO settings (name, value) VALUES ('epoch', ?1)", params![new_epoch()?])?;
         let epoch: Vec<u8> = conn.query_row("SELECT value FROM settings WHERE name = 'epoch'", [], |r| r.get(0))?;
-        Ok(Self { conn: Mutex::new(conn), registration, epoch: crypto::encode(&epoch), page: Page::default() })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            registration,
+            epoch: crypto::encode(&epoch),
+            page: Page::default(),
+            limits: StorageLimits::default(),
+            usage: Mutex::default(),
+        })
     }
 
     /// Another page size than the usual one; the tests use small ones.
@@ -607,6 +732,11 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut seq: u64 = tx.query_row("SELECT seq FROM users WHERE id = ?1", params![user_id], |r| r.get(0))?;
         let mut response = SyncResponse::default();
+        // Held until the changes are in, where there is a limit: what an
+        // upload takes meanwhile must not fit in the same room.
+        let mut usage = self.limits.any().then(|| self.usage());
+        // By how much the changes accepted so far make the account larger.
+        let mut more: i128 = 0;
         // `items` and `conflicts` both carry stored blobs. Account for them
         // together so stale changes cannot multiply a small request into an
         // answer containing every current blob they name.
@@ -655,6 +785,15 @@ impl Store {
             let current_rev = current.as_ref().map_or(0, |c| c.0);
 
             if current_rev == change.base_rev {
+                if let Some(usage) = &usage {
+                    // The version is kept for good, and is the current one
+                    // in place of the one before.
+                    let (new, old) = (blob.len() as i128, current.as_ref().map(|c| c.2.len() as i128));
+                    let rows = if old.is_some() { 1 } else { 2 };
+                    more += 2 * new - old.unwrap_or(0) + rows * ROW_BYTES as i128;
+                    // All or nothing: the device keeps what it sent, and sends it again.
+                    self.room(usage, user_id, more)?;
+                }
                 seq += 1;
                 tx.execute(
                     "INSERT INTO items (user_id, id, rev, deleted, blob) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -704,6 +843,10 @@ impl Store {
         response.items.retain(|item| !response.accepted.iter().any(|a| a.id == item.id));
         tx.execute("UPDATE users SET seq = ?1 WHERE id = ?2", params![seq, user_id])?;
         tx.commit()?;
+        if let Some(usage) = &mut usage {
+            let used = usage.entry(user_id).or_default();
+            *used = (*used as i128 + more).clamp(0, u64::MAX as i128) as u64;
+        }
         response.cursor = page_end.unwrap_or(seq);
         response.epoch = self.epoch.clone();
         Ok(response)

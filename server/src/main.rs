@@ -1,5 +1,5 @@
 use mysync_core::{client, protocol::RegisterRequest};
-use mysync_server::store::{Store, StoreError};
+use mysync_server::store::{StorageLimits, Store, StoreError};
 use mysync_server::{alerts::Alerts, router_with_alerts, Registration};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -28,6 +28,11 @@ Settings (environment variables):
   MYSYNC_DATA          path of the database file       (default ./mysync.sqlite)
   MYSYNC_OBJECTS       private file directory, or instead configure
   MYSYNC_OBJECTS_REMOTE  rclone remote such as hetzner:bucket/objects
+  MYSYNC_ACCOUNT_QUOTA the most one account may store, such as 50G
+  MYSYNC_SERVER_QUOTA  the most all accounts together may store
+                       (bytes, or with K, M, G or T; default: no limit.
+                       Nothing is ever removed: an account that is full
+                       stops syncing until its limit is raised)
   MYSYNC_REGISTRATION  who may create an account:
                          first   only while there is no account yet
                          open    anyone who can reach the server
@@ -38,7 +43,8 @@ Settings (environment variables):
   MYSYNC_RESEND_TOKEN  an API key of resend.com. With it and the two below,
                        the server emails about sign-ins, a changed password,
                        two-step sign-in turned on or off, many failed
-                       sign-ins, and a backup that failed
+                       sign-ins, a storage limit that was reached, and a
+                       backup that failed
   MYSYNC_ALERT_FROM    the sender, such as mysync@example.org
   MYSYNC_ALERT_TO      where the emails go
 
@@ -133,7 +139,18 @@ async fn main() {
         .filter(|o| !o.is_empty())
         .collect();
 
+    let limits = StorageLimits {
+        account: quota("MYSYNC_ACCOUNT_QUOTA", std::env::var("MYSYNC_ACCOUNT_QUOTA").ok()).unwrap_or_else(|e| exit(&e)),
+        server: quota("MYSYNC_SERVER_QUOTA", std::env::var("MYSYNC_SERVER_QUOTA").ok()).unwrap_or_else(|e| exit(&e)),
+    };
+    if registration == Registration::Open && limits == StorageLimits::default() {
+        println!(
+            "anyone who can reach this server can create an account and store without limit: \
+             set MYSYNC_ACCOUNT_QUOTA and MYSYNC_SERVER_QUOTA"
+        );
+    }
     let store = Store::open(&data, registration)
+        .and_then(|store| store.with_storage_limits(limits))
         .unwrap_or_else(|e| exit(&format!("cannot open the database {}: {e:?}", data.display())));
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -225,6 +242,27 @@ fn account_request(username: &str, password: &str, repeat: &str) -> Result<Regis
     serde_json::from_str(&body).map_err(|e| format!("cannot prepare the account: {e}"))
 }
 
+/// A limit as the settings give it: a number of bytes, or one with K, M, G
+/// or T after it, in steps of 1024. Not set, or empty, is no limit.
+fn quota(name: &str, value: Option<String>) -> Result<Option<u64>, String> {
+    let Some(text) = value.as_deref().map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let step = match text[digits.len()..].to_ascii_uppercase().as_str() {
+        "" => Some(0),
+        "K" => Some(1),
+        "M" => Some(2),
+        "G" => Some(3),
+        "T" => Some(4),
+        _ => None,
+    };
+    step.and_then(|step| digits.parse::<u64>().ok()?.checked_mul(1024u64.pow(step)))
+        .filter(|bytes| *bytes > 0)
+        .map(Some)
+        .ok_or_else(|| format!("{name} must be a size such as 50G or 500M, not {text:?}; leave it out for no limit"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +302,21 @@ mod tests {
         };
         assert!(store.login(&login).is_ok());
         assert_eq!(store.register(&request), Err(mysync_server::store::StoreError::RegistrationClosed));
+    }
+
+    #[test]
+    fn a_quota_is_a_number_of_bytes_or_one_with_a_unit() {
+        let read = |text: &str| quota("MYSYNC_ACCOUNT_QUOTA", Some(text.into()));
+        assert_eq!(quota("MYSYNC_ACCOUNT_QUOTA", None), Ok(None));
+        assert_eq!(read("  "), Ok(None));
+        assert_eq!(read("1500"), Ok(Some(1500)));
+        assert_eq!(read("500M"), Ok(Some(500 << 20)));
+        assert_eq!(read(" 50g "), Ok(Some(50 << 30)));
+        assert_eq!(read("2T"), Ok(Some(2 << 40)));
+        // Never a guess: a server that starts with another limit than the
+        // one meant either fills the disk or stops every device.
+        for wrong in ["0", "10GB", "ten", "-5", "1.5G", "99999999999T"] {
+            assert!(read(wrong).unwrap_err().contains("MYSYNC_ACCOUNT_QUOTA"), "{wrong}");
+        }
     }
 }

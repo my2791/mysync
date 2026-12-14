@@ -48,6 +48,8 @@ struct App {
     /// Where each account's signed-in devices were last seen, and when that
     /// was last written down; see `App::seen`.
     seen: Arc<Mutex<HashMap<(i64, String), Instant>>>,
+    /// When it was last said that an account or the server is full.
+    full: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 /// How often the place a signed-in device talks from is written down again.
@@ -71,6 +73,7 @@ pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<
             sync_bodies: Arc::default(),
             alerts,
             seen: Arc::default(),
+            full: Arc::default(),
         },
         origins,
     )
@@ -140,6 +143,7 @@ impl IntoResponse for StoreError {
                 (StatusCode::FORBIDDEN, "this server does not accept new accounts".into())
             }
             StoreError::UsernameTaken => (StatusCode::CONFLICT, "this username is taken".into()),
+            StoreError::StorageFull(message) => (StatusCode::INSUFFICIENT_STORAGE, message.into()),
             StoreError::Internal(detail) => {
                 eprintln!("internal error: {detail}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "server error".into())
@@ -306,6 +310,33 @@ impl App {
     fn only_here(&self, user: i64, address: &str) {
         self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|(account, _), _| *account != user);
         self.seen(user, address);
+    }
+
+    /// Passes a result on, and where it is that a storage limit was reached
+    /// says so, in the log and by email: the devices keep what they could
+    /// not send and try again, so once an hour is enough.
+    fn noting_full<T>(&self, user: i64, result: Result<T, StoreError>) -> Result<T, StoreError> {
+        let Err(StoreError::StorageFull(_)) = &result else { return result };
+        let now = Instant::now();
+        let mut last = self.full.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(60 * 60)) {
+            return result;
+        }
+        *last = Some(now);
+        let username = self.store.account(user).map(|(name, _)| name).unwrap_or_default();
+        eprintln!("a storage limit was reached (account {username}): see MYSYNC_ACCOUNT_QUOTA and MYSYNC_SERVER_QUOTA");
+        if let Some(alerts) = &self.alerts {
+            let text = format!(
+                "Your mysync server refused to store more: a storage limit was reached.\n\n\
+                 Account: {}\n\n\
+                 Nothing is lost. The devices keep what they could not send and try again; it is stored \
+                 once the limit (MYSYNC_ACCOUNT_QUOTA, MYSYNC_SERVER_QUOTA) is raised and the server restarted. \
+                 If this goes on, it is reported again in an hour at the earliest.",
+                plain(&username),
+            );
+            alerts.notify(About::Protection, "mysync: storage limit reached".into(), text);
+        }
+        result
     }
 
     /// Emails that something about an account's protection changed.
@@ -542,7 +573,7 @@ async fn sync(State(app): State<App>, SignedIn(user): SignedIn, request: Request
         return sync_body::Refused::Invalid.into_response();
     };
     drop(bytes);
-    match app.store.sync(user, &request) {
+    match app.noting_full(user, app.store.sync(user, &request)) {
         Ok(response) => Json(response).into_response(),
         Err(error) => error.into_response(),
     }

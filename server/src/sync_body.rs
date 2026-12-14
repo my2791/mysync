@@ -265,6 +265,7 @@ mod tests {
             sync_bodies: bodies.clone(),
             alerts: None,
             seen: Arc::default(),
+            full: Arc::default(),
         };
         (crate::routes(app, &[]), bodies, token)
     }

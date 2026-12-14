@@ -956,10 +956,13 @@ mod tests {
         let session = session();
         let mut replica = Replica::new([7; 32]);
         replica.create("note", Default::default(), 1).unwrap();
-        for bad in [answer(0, ""), answer(500, "{}"), answer(200, "not json")] {
+        // The last is a server that is full: it says so, and the status line repeats it.
+        let full = answer(507, r#"{"error":"the server has no more room for this account"}"#);
+        for bad in [answer(0, ""), answer(500, "{}"), answer(200, "not json"), full] {
             let request = session.sync_request(&mut replica).unwrap();
             assert_eq!((request.method, request.token.as_deref()), ("POST", Some("t")));
-            assert!(session.finish_sync(&mut replica, &bad).is_err());
+            let error = session.finish_sync(&mut replica, &bad).unwrap_err();
+            assert!(bad.status != 507 || error.to_string().contains("The server has no more room for this account."));
             assert_eq!(replica.unsent(), 1);
         }
         // And the next one can start.
