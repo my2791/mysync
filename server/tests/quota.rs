@@ -172,6 +172,7 @@ async fn a_device_is_told_that_the_server_is_full_and_that_nothing_is_lost() {
     let (status, body) = call(&app, "/v1/sync", &token, sync(500)).await;
     assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
     assert!(body["error"].as_str().unwrap().contains("no more room for this account"));
+    assert!(!body["error"].as_str().unwrap().contains("  "), "one sentence, without a gap in it");
     assert_eq!(call(&app, "/v1/sync", &token, sync(50)).await.0, StatusCode::OK);
     std::fs::remove_dir_all(&objects).unwrap();
 }

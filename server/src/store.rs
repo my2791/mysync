@@ -94,8 +94,10 @@ impl StorageLimits {
 /// its place in the index.
 const ROW_BYTES: u64 = 128;
 
-const ACCOUNT_FULL: &str = "the server has no more room for this account; nothing is lost on this device,                             and it is sent once whoever runs the server allows more";
-const SERVER_FULL: &str = "the server has no more room; nothing is lost on this device,                            and it is sent once whoever runs the server allows more";
+const ACCOUNT_FULL: &str = "the server has no more room for this account; nothing is lost on this device, \
+     and it is sent once whoever runs the server allows more";
+const SERVER_FULL: &str = "the server has no more room; nothing is lost on this device, \
+     and it is sent once whoever runs the server allows more";
 
 /// How much stored data one answer carries: so many items, or so many bytes
 /// of them, whichever comes first, and always at least one. The device asks
