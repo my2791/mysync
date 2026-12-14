@@ -47,15 +47,34 @@ run `run.sh` and `update.sh` as a user of their own rather than as root.
 `MYSYNC_ORIGINS` is the address the web app is served from (without a path);
 only pages from there may talk to the server from a browser.
 
-## 2. Try it
+## 2. Create your account
+
+Accounts are made here, on the server's machine, not over the network: a
+server that is reachable before it has its account would belong to whoever
+gets there first. Replace `USERNAME` with the name you want:
 
 ```sh
 linux --root /data/alpine /opt/mysync/mysync --version
-linux --root /data/alpine sh /opt/mysync/run.sh &
-sleep 2; curl -s http://127.0.0.1:3100/v1/info     # {"registration_open":true,...}
+linux --root /data/alpine sh -c 'MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/mysync/mysync create-account USERNAME'
 ```
 
-## 3. HTTPS
+It asks for the password twice, without showing it. Where it asks nothing
+it is not at a terminal and takes the first line it is given: type the
+password and Enter, or pass it in, `printf '%s\n' "$PASSWORD" | linux ...`.
+
+The same command adds a further account later, also while the server runs.
+To let people create accounts from the apps instead, set
+`MYSYNC_REGISTRATION=open` (anyone who can reach the server) or `first`
+(only while there is no account yet) in `/var/lib/mysync/env`.
+
+## 3. Try it
+
+```sh
+linux --root /data/alpine sh /opt/mysync/run.sh &
+sleep 2; curl -s http://127.0.0.1:3100/v1/info     # {"registration_open":false,...}
+```
+
+## 4. HTTPS
 
 DNS: an A record `mysync` pointing at the machine. Then add a block to
 `/data/alpine/etc/caddy/Caddyfile` and reload Caddy:
@@ -71,18 +90,17 @@ linux --root /data/alpine caddy reload --config /etc/caddy/Caddyfile
 curl -s https://mysync.matasci.xyz/v1/health        # ok
 ```
 
-## 4. Start at boot
+Open the web app (https://myapp.matasci.xyz), enter
+`https://mysync.matasci.xyz` as the server, and sign in with the account
+from step 2.
+
+## 5. Start at boot
 
 Append to `/data/etc/rc.local`, next to the other services:
 
 ```sh
 linux --root /data/alpine sh /opt/mysync/run.sh > /dev/null 2>&1 &
 ```
-
-## 5. Create your account
-
-Open the web app (https://myapp.matasci.xyz), enter `https://mysync.matasci.xyz` as the server, and
-choose "Create an account". The first account closes registration.
 
 ## Updating
 
@@ -236,8 +254,9 @@ curl -fLO $R/run.sh && curl -fLO $R/update.sh
 printf 'MYSYNC_LISTEN=127.0.0.1:3100\nMYSYNC_ORIGINS=https://myapp.matasci.xyz\n' > data/env
 chmod 600 data/env
 ./mysync --version
+MYSYNC_DATA=/data/mysync/data/mysync.sqlite ./mysync create-account USERNAME
 sh run.sh &
-sleep 2; curl -s http://127.0.0.1:3100/v1/info
+sleep 2; curl -s http://127.0.0.1:3100/v1/info     # {"registration_open":false,...}
 ```
 
 To start it at boot, in `/data/etc/rc.local`:
@@ -280,16 +299,18 @@ database, and every device would send everything again.
    ```
    Only after `same`, put the old files out of the way, so the old server
    cannot start on them again: `mkdir $A/moved && mv $A/mysync.sqlite* $A/moved/`.
-3. Install and start as above, without writing `data/env` again, and put
-   the new line in `/data/etc/rc.local`.
-4. Check that it is the database with your account, not a new one:
+3. Install and start as above, without writing `data/env` again and
+   without `create-account`: the database you copied has your account.
+   Put the new line in `/data/etc/rc.local`.
+4. Check that it is the database with your account, not a new one: a
+   device that is signed in goes on syncing, and signing in works.
    ```sh
-   curl -s http://127.0.0.1:3100/v1/info    # "registration_open":false
+   curl -s http://127.0.0.1:3100/v1/health    # ok
    ```
-   `true` means the server made itself an empty database, and signing in
-   says "wrong username or password". Stop it, replace
-   `/data/mysync/data/mysync.sqlite*` with the copy from step 2 and start
-   it again.
+   "Wrong username or password", or a signed-in device that asks to sign
+   in again, means the server made itself an empty database. Stop it,
+   replace `/data/mysync/data/mysync.sqlite*` with the copy from step 2
+   and start it again.
 
 To go back, stop the native server the same way, move the files back and
 start the old one.
