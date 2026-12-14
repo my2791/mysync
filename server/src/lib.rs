@@ -8,16 +8,17 @@ pub mod alerts;
 pub mod limiter;
 mod objects;
 pub mod store;
+mod sync_body;
 pub mod totp;
 
-use alerts::{plain, Alerts};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use alerts::{plain, About, Alerts};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use limiter::{Limiter, Rule, PER_ACCOUNT, PER_ADDRESS};
+use limiter::{Limiter, Rule, LOGIN_PER_ACCOUNT, PER_ACCOUNT, PER_ADDRESS};
 use mysync_core::protocol::{LoginRequest, PasswordRequest, RegisterRequest, SyncRequest};
 use serde::Deserialize;
 use serde_json::json;
@@ -33,11 +34,15 @@ pub use store::Registration;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// The largest of every other request: none of them carries more than a few keys.
 const MAX_SMALL_BODY: usize = 64 * 1024;
+/// The subject of the email about a sign-in.
+const SIGN_IN: &str = "new sign-in";
 
 #[derive(Clone)]
 struct App {
     store: Arc<Store>,
     limiter: Arc<Limiter>,
+    login_limiter: Arc<Limiter>,
+    sync_bodies: Arc<sync_body::SyncBodies>,
     alerts: Option<Arc<Alerts>>,
     /// When it was last said that an account or the server is full.
     full: Arc<std::sync::Mutex<Option<Instant>>>,
@@ -53,6 +58,20 @@ pub fn router(store: Arc<Store>, origins: &[String]) -> Router {
 /// The same, with emails about sign-ins and changes to an account's
 /// protection sent through `alerts`.
 pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<Arc<Alerts>>) -> Router {
+    routes(
+        App {
+            store,
+            limiter: Arc::default(),
+            login_limiter: Arc::default(),
+            sync_bodies: Arc::default(),
+            alerts,
+            full: Arc::default(),
+        },
+        origins,
+    )
+}
+
+fn routes(app: App, origins: &[String]) -> Router {
     let allowed = if origins.is_empty() {
         AllowOrigin::any()
     } else {
@@ -79,7 +98,8 @@ pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<
         .route("/v1/totp/setup", post(totp_setup))
         .route("/v1/totp/enable", post(totp_enable))
         .route("/v1/totp/disable", post(totp_disable))
-        .route("/v1/sync", post(sync).layer(DefaultBodyLimit::max(MAX_BODY)))
+        // A sync reads its own body, counted as it comes: see `sync_body`.
+        .route("/v1/sync", post(sync))
         .route("/v1/items/{id}/revisions", get(revisions))
         .route(
             "/v1/objects/{hash}",
@@ -87,7 +107,7 @@ pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<
         )
         .layer(DefaultBodyLimit::max(MAX_SMALL_BODY))
         .layer(cors)
-        .with_state(App { store, limiter: Arc::default(), alerts, full: Arc::default() })
+        .with_state(app)
 }
 
 impl IntoResponse for StoreError {
@@ -104,6 +124,12 @@ impl IntoResponse for StoreError {
             StoreError::WrongCode => {
                 let body = json!({ "error": "that code is not right, or was used already", "wrong_code": true });
                 return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
+            }
+            StoreError::LoginLimited(wait) => {
+                let seconds = wait.as_secs().max(1);
+                let body = json!({ "error": "this account has signed in too often just now; try again in a minute" });
+                let retry = [(header::RETRY_AFTER, seconds.to_string())];
+                return (StatusCode::TOO_MANY_REQUESTS, retry, Json(body)).into_response();
             }
             StoreError::RegistrationClosed => {
                 (StatusCode::FORBIDDEN, "this server does not accept new accounts".into())
@@ -146,6 +172,13 @@ fn client_address(headers: &HeaderMap, extensions: &Extensions) -> String {
 }
 
 impl App {
+    /// Counts a sign-in that is about to succeed, or says how long the
+    /// account has to wait: it has signed in too often just now.
+    fn limit_login(&self, username: &str) -> Option<std::time::Duration> {
+        let keys = [(format!("login:{}", username.trim().to_lowercase()), LOGIN_PER_ACCOUNT)];
+        self.login_limiter.admit(&keys, Instant::now()).err()
+    }
+
     /// Runs a check of a password or a code. Wrong answers are counted, per
     /// address and per account, and too many of them close the door for a while.
     fn guarded<T>(
@@ -191,7 +224,7 @@ impl App {
             plain(username),
             plain(address),
         );
-        alerts.notify("mysync: many failed sign-ins".into(), text);
+        alerts.notify(About::Protection, "mysync: many failed sign-ins".into(), text);
     }
 
     /// Passes a result on, and where it is that a storage limit was reached
@@ -216,7 +249,7 @@ impl App {
                  If this goes on, it is reported again in an hour at the earliest.",
                 plain(&username),
             );
-            alerts.notify("mysync: storage limit reached".into(), text);
+            alerts.notify(About::Protection, "mysync: storage limit reached".into(), text);
         }
         result
     }
@@ -232,7 +265,8 @@ impl App {
             plain(address),
             plain(browser),
         );
-        alerts.notify(format!("mysync: {subject}"), text);
+        let about = if subject == SIGN_IN { About::SignIn } else { About::Protection };
+        alerts.notify(about, format!("mysync: {subject}"), text);
     }
 
     /// The signed-in account: its id and name.
@@ -272,13 +306,15 @@ async fn login(
     Json(request): Json<LoginRequest>,
 ) -> Response {
     let address = client_address(&headers, &extensions);
-    match app.guarded(&address, &request.username, || app.store.login(&request)) {
+    match app.guarded(&address, &request.username, || {
+        app.store.login_permitted(&request, || app.limit_login(&request.username))
+    }) {
         Ok(login) => {
             let what = match request.device.trim() {
                 "" => "A device signed in to your mysync account.".to_string(),
                 device => format!("A device signed in to your mysync account: {}.", plain(device)),
             };
-            app.alert("new sign-in", &request.username, &what, &address, &headers);
+            app.alert(SIGN_IN, &request.username, &what, &address, &headers);
             Json(login).into_response()
         }
         Err(response) => response,
@@ -350,10 +386,25 @@ async fn password(
     }
 }
 
-async fn totp_setup(State(app): State<App>, headers: HeaderMap) -> ApiResult {
-    let (user, _) = app.session(&headers)?;
-    let (secret, uri) = app.store.totp_setup(user)?;
-    Ok(Json(json!({ "secret": secret, "uri": uri })).into_response())
+#[derive(Deserialize)]
+struct PasswordProofRequest {
+    /// Left out by an app from before it was asked for; that app is told so.
+    #[serde(default)]
+    auth_key: String,
+}
+
+async fn totp_setup(
+    State(app): State<App>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Json(request): Json<PasswordProofRequest>,
+) -> ApiResult {
+    let (user, username) = app.session(&headers)?;
+    let address = client_address(&headers, &extensions);
+    match app.guarded(&address, &username, || app.store.totp_setup(user, &request.auth_key)) {
+        Ok((secret, uri)) => Ok(Json(json!({ "secret": secret, "uri": uri })).into_response()),
+        Err(response) => Ok(response),
+    }
 }
 
 #[derive(Deserialize)]
@@ -419,11 +470,42 @@ impl FromRequestParts<App> for SignedIn {
     }
 }
 
-async fn sync(State(app): State<App>, SignedIn(user): SignedIn, Json(request): Json<SyncRequest>) -> ApiResult {
-    Ok(Json(app.noting_full(user, app.store.sync(user, &request))?).into_response())
+/// The sign-in is checked first, then the body is read, counted against
+/// what sync bodies may hold at once; it stays counted until the answer is
+/// made, so those that wait for the store are bounded too.
+async fn sync(State(app): State<App>, SignedIn(user): SignedIn, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let (bytes, _held) = match app.sync_bodies.read(user, &parts.headers, body).await {
+        Ok(read) => read,
+        Err(refused) => return refused.into_response(),
+    };
+    let Ok(request) = serde_json::from_slice::<SyncRequest>(&bytes) else {
+        return sync_body::Refused::Invalid.into_response();
+    };
+    drop(bytes);
+    match app.noting_full(user, app.store.sync(user, &request)) {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
-async fn revisions(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+#[derive(Default, Deserialize)]
+struct RevisionQuery {
+    before: Option<u64>,
+}
+
+async fn revisions(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<RevisionQuery>,
+) -> ApiResult {
     let user = app.store.authenticate(token(&headers)?)?;
-    Ok(Json(app.store.revisions(user, &id)?).into_response())
+    let page = app.store.revisions(user, &id, query.before)?;
+    // Old clients asked without a cursor and expect an array. Their answer is
+    // now bounded too; current clients opt into pages by always sending one.
+    if query.before.is_none() {
+        return Ok(Json(page.revisions).into_response());
+    }
+    Ok(Json(page).into_response())
 }

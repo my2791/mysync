@@ -195,6 +195,12 @@ fn host(typed: &str, provider: &str) -> Result<String> {
     if !plain || (scheme != "https" && scheme != "http") {
         return Err(Error::Refused(format!("“{typed}” is not an address; one is written like gitlab.example.org")));
     }
+    if !crate::client::encrypted_address(&format!("{scheme}://{name}")) {
+        return Err(Error::Refused(format!(
+            "“{typed}” is not encrypted (http://), and the token would be sent to it for anyone on the network to read; \
+             write the address with https://"
+        )));
+    }
     // The API of github.com is on a name of its own; whatever way its
     // address was typed, it is the one site.
     let name = if provider == GITHUB && (name == "www.github.com" || name == "api.github.com") {
@@ -203,6 +209,20 @@ fn host(typed: &str, provider: &str) -> Result<String> {
         name
     };
     Ok(format!("{scheme}://{name}"))
+}
+
+/// An account's address as it may be used: also one that was saved before
+/// plain `http://` was refused, which is refused now where it is used.
+pub(crate) fn checked_host(value: &str) -> Result<&str> {
+    if crate::client::encrypted_address(value) {
+        Ok(value)
+    } else {
+        Err(Error::Refused(
+            "this account’s address is not encrypted (http://), so its token is not sent to it; \
+             change the address to https://"
+                .into(),
+        ))
+    }
 }
 
 impl RepoAccount {
@@ -220,11 +240,12 @@ impl RepoAccount {
     }
 
     /// Where its questions are sent.
-    fn endpoint(&self) -> String {
+    fn endpoint(&self) -> Result<String> {
+        checked_host(&self.host)?;
         if self.provider == GITHUB && self.host == own_site(GITHUB) {
-            "https://api.github.com/graphql".into()
+            Ok("https://api.github.com/graphql".into())
         } else {
-            format!("{}/api/graphql", self.host)
+            Ok(format!("{}/api/graphql", self.host))
         }
     }
 }
@@ -548,7 +569,7 @@ impl Replica {
         let body = json!({ "query": query, "variables": { "first": first, "after": after } });
         Ok(Request {
             method: "POST",
-            url: account.endpoint(),
+            url: account.endpoint()?,
             token: Some(text(&item, "token")),
             body: Some(body.to_string()),
         })
@@ -646,6 +667,10 @@ mod tests {
         assert!(replica.save_repo_account(None, &typed("gitlab", "", "", ""), 1).is_err());
         assert!(replica.save_repo_account(None, &typed("gitlab", "not an address", "", "t"), 1).is_err());
         assert!(replica.save_repo_account(None, &typed("gitlab", "ftp://git.example.org", "", "t"), 1).is_err());
+        assert!(replica.save_repo_account(None, &typed("gitlab", "http://git.example.org", "", "t"), 1).is_err());
+        assert!(replica.save_repo_account(None, &typed("gitlab", "http://192.168.1.5", "", "t"), 1).is_err());
+        assert!(checked_host("http://git.example.org").is_err());
+        assert_eq!(checked_host("https://git.example.org").unwrap(), "https://git.example.org");
 
         let own =
             replica.save_repo_account(None, &typed("gitlab", "https://Git.Example.org/ada/", "", "t"), 1).unwrap();
@@ -654,12 +679,16 @@ mod tests {
         assert!(replica.save_repo_account(None, &typed("gitlab", "", "", "t"), 1).is_err());
         let second = replica.save_repo_account(None, &typed("gitlab", "", "Backup", "t"), 1).unwrap();
         assert_eq!(replica.repos_request(&second, None).unwrap().url, "https://gitlab.com/api/graphql");
+        // This device itself is no network to cross: a provider tried out here needs no certificate.
         let work = replica.save_repo_account(None, &typed("github", "http://127.0.0.1:8080", "Work", "t"), 1).unwrap();
         assert_eq!(replica.repos_request(&work, None).unwrap().url, "http://127.0.0.1:8080/api/graphql");
+        let secure =
+            replica.save_repo_account(None, &typed("github", "https://127.0.0.1:8443", "Secure", "t"), 1).unwrap();
+        assert_eq!(replica.repos_request(&secure, None).unwrap().url, "https://127.0.0.1:8443/api/graphql");
         let site = replica.save_repo_account(None, &typed("github", "api.github.com", "Site", "t"), 1).unwrap();
         assert_eq!(replica.repos_request(&site, None).unwrap().url, "https://api.github.com/graphql");
         let names: Vec<String> = replica.repo_accounts().into_iter().map(|account| account.name).collect();
-        assert_eq!(names, ["Backup", "GitLab", "Site", "Work"]);
+        assert_eq!(names, ["Backup", "GitLab", "Secure", "Site", "Work"]);
     }
 
     #[test]

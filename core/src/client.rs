@@ -9,7 +9,7 @@ use crate::contacts::{self, Contact};
 use crate::crypto::{self, KdfParams};
 use crate::notes::Note;
 use crate::protocol::{
-    LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, SessionEntry, SyncResponse,
+    LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, RevisionPage, SessionEntry, SyncResponse,
 };
 use crate::vault::{self, Login};
 use crate::{Replica, SyncOutcome};
@@ -32,6 +32,11 @@ impl Request {
     }
 
     fn post(server: &str, path: &str, body: &impl Serialize) -> Result<Request> {
+        // Nothing that carries a password's key or a session is even written
+        // for an address it would reach unencrypted.
+        if !encrypted_address(server) {
+            return Err(not_encrypted());
+        }
         let body = serde_json::to_string(body).map_err(|error| crate::Error::Invalid(error.to_string()))?;
         Ok(Request { method: "POST", url: format!("{server}{path}"), token: None, body: Some(body) })
     }
@@ -39,6 +44,14 @@ impl Request {
     fn with(mut self, session: &Session) -> Request {
         self.token = Some(session.token.clone());
         self
+    }
+
+    /// What to answer in place of sending this request, if it would travel
+    /// unencrypted. Whatever carries requests asks this first, and sends
+    /// only if there is no such answer; the core reads the answer as it
+    /// reads any other, and says why nothing was sent.
+    pub fn refused(&self) -> Option<Response> {
+        (!encrypted_address(&self.url)).then(|| Response { status: 0, body: REFUSED.into() })
     }
 }
 
@@ -85,6 +98,9 @@ impl Response {
         if (200..300).contains(&self.status) {
             return Ok(&self.body);
         }
+        if self.status == 0 && self.body == REFUSED {
+            return Err(not_encrypted());
+        }
         let mut failure = Failure {
             status: self.status,
             message: format!("The server answered with an error ({}).", self.status),
@@ -110,10 +126,65 @@ impl Response {
     fn read<T: for<'a> Deserialize<'a>>(&self) -> Result<T> {
         serde_json::from_str(self.ok()?).map_err(|_| unexpected())
     }
+
+    /// Reads a page of an item's versions. An older server's complete array
+    /// is one page, the last.
+    pub fn revision_page(&self) -> Result<RevisionPage> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Answer {
+            Page(RevisionPage),
+            Old(Vec<Revision>),
+        }
+        match self.read()? {
+            Answer::Page(page) => Ok(page),
+            Answer::Old(revisions) => Ok(RevisionPage { revisions, ..Default::default() }),
+        }
+    }
 }
 
 fn unexpected() -> Failure {
     crate::Error::Invalid("the server's answer cannot be read".into()).into()
+}
+
+/// What a refused request is answered with; see [`Request::refused`].
+const REFUSED: &str = "refused: the address is not encrypted";
+
+/// Whether anything may be sent to this address. Not over plain `http://`:
+/// what signs a device in, and the token of a repository account, would
+/// cross the network for anybody on it to read. This device itself
+/// (`localhost`) is no network to cross, so a server tried out there needs
+/// no certificate. The one rule for the server's address and for a
+/// repository provider's, in every app.
+pub fn encrypted_address(url: &str) -> bool {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once(':') else { return true };
+    if !scheme.eq_ignore_ascii_case("http") {
+        // `https`, or no address at all but a path on the page's own site.
+        return true;
+    }
+    // Whatever a browser would still read as the start of a host.
+    let rest = rest.trim_start_matches(['/', '\\']);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let name = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
+}
+
+fn not_encrypted() -> Failure {
+    Failure {
+        status: 0,
+        message: "This server’s address is not encrypted (http://), so nothing is sent to it. \
+                  What is on this device stays here. Give the server HTTPS, then sign in with its https:// address."
+            .into(),
+        unreachable: false,
+        code_required: false,
+        wrong_code: false,
+    }
 }
 
 /// Tidies what was typed as the server's address: `sync.example.org` works.
@@ -234,6 +305,9 @@ pub fn new_password_problem(password: &str, repeat: &str) -> Option<String> {
 /// Creates an account; signing in comes after, as on any other device.
 /// Stretching the password takes a second or two.
 pub fn register_request(server: &str, username: &str, password: &str) -> Result<Request> {
+    if !encrypted_address(&server_url(server)) {
+        return Err(not_encrypted());
+    }
     let kdf = KdfParams::generate()?;
     let keys = crypto::derive_password_keys(password, &kdf)?;
     let request = RegisterRequest {
@@ -503,14 +577,41 @@ impl Session {
         Request { method: "POST", ..self.get(&format!("/v1/sessions/{}/end", percent_encode(id))) }
     }
 
-    /// Every version of a note the server has; read with [`Session::history`].
+    /// The newest page of a note's versions; read with [`Session::history`].
     pub fn history_request(&self, id: &str) -> Request {
-        self.get(&format!("/v1/items/{}/revisions", percent_encode(id)))
+        self.history_page_request(id, u64::MAX)
     }
 
-    /// Newest first, as the server gives them.
+    /// The page older than `before`; pages say whether another is available.
+    pub fn history_page_request(&self, id: &str, before: u64) -> Request {
+        self.get(&format!("/v1/items/{}/revisions?before={before}", percent_encode(id)))
+    }
+
+    /// The request for the page after the one in `response`, if the server
+    /// says there is one. A page that is empty, or that does not move on,
+    /// ends the history: it would only be asked for again and again.
+    pub fn next_history_request(&self, id: &str, response: &Response) -> Result<Option<Request>> {
+        let page = response.revision_page()?;
+        let oldest = page.revisions.last().map(|revision| revision.rev);
+        let moves_on = oldest.is_some_and(|oldest| page.before > 0 && page.before <= oldest);
+        Ok((page.more && moves_on).then(|| self.history_page_request(id, page.before)))
+    }
+
+    /// Joins pages for history readers that compare adjacent revisions. An
+    /// answer among them that is an error is the error of the whole.
+    pub fn combine_revision_pages(&self, responses: &[Response]) -> Result<Response> {
+        let mut revisions = Vec::new();
+        for response in responses {
+            revisions.extend(response.revision_page()?.revisions);
+        }
+        let body =
+            serde_json::to_string(&RevisionPage { revisions, ..Default::default() }).map_err(|_| unexpected())?;
+        Ok(Response { status: 200, body })
+    }
+
+    /// One page, newest first, as the server gives it.
     pub fn history(&self, replica: &Replica, id: &str, response: &Response) -> Result<Vec<Version>> {
-        let revisions: Vec<Revision> = response.read()?;
+        let revisions = response.revision_page()?.revisions;
         let mut versions: Vec<Version> = revisions
             .into_iter()
             .map(|revision| Version {
@@ -531,10 +632,10 @@ impl Session {
         Ok(versions)
     }
 
-    /// Every version of a login the server has, newest first; the request is
-    /// the one for a note's history.
+    /// One page of a login's versions, newest first; the request is the one
+    /// for a note's history.
     pub fn login_history(&self, replica: &Replica, id: &str, response: &Response) -> Result<Vec<LoginVersion>> {
-        let revisions: Vec<Revision> = response.read()?;
+        let revisions = response.revision_page()?.revisions;
         let mut versions: Vec<LoginVersion> = revisions
             .into_iter()
             .map(|revision| LoginVersion {
@@ -555,10 +656,10 @@ impl Session {
         Ok(versions)
     }
 
-    /// Every version of a contact the server has, newest first; the request
-    /// is the one for a note's history.
+    /// One page of a contact's versions, newest first; the request is the one
+    /// for a note's history.
     pub fn contact_history(&self, replica: &Replica, id: &str, response: &Response) -> Result<Vec<ContactVersion>> {
-        let revisions: Vec<Revision> = response.read()?;
+        let revisions = response.revision_page()?.revisions;
         let mut versions: Vec<ContactVersion> = revisions
             .into_iter()
             .map(|revision| ContactVersion {
@@ -615,9 +716,10 @@ impl Session {
         Ok(response.read::<Value>()?.get("items").and_then(Value::as_u64))
     }
 
-    /// Starts turning two-step sign-in on.
-    pub fn two_step_setup_request(&self) -> Result<Request> {
-        self.post("/v1/totp/setup", &json!({}))
+    /// Starts turning two-step sign-in on after proving the current password.
+    pub fn two_step_setup_request(&self, current: &str, params: &Response) -> Result<Request> {
+        let proof = crypto::derive_password_keys(current, &params.read()?)?;
+        self.post("/v1/totp/setup", &json!({ "auth_key": crypto::encode(&proof.auth_key) }))
     }
 
     /// The setup key comes from the server, and is shown and linked on the
@@ -666,6 +768,61 @@ mod tests {
         assert_eq!(server_url(" sync.example.org// "), "https://sync.example.org");
         assert_eq!(server_url("HTTP://localhost:3100"), "HTTP://localhost:3100");
         assert_eq!(server_url(" "), "");
+    }
+
+    #[test]
+    fn nothing_is_sent_to_an_address_that_is_not_encrypted() {
+        for fine in [
+            "",
+            "/v1/sync",
+            "https://sync.example.org/v1/sync",
+            "HTTPS://192.168.1.5",
+            "http://localhost:3100/v1/info",
+            "HTTP://127.0.0.1:8080",
+            "http://[::1]:3100/",
+            "http://127.9.9.9",
+        ] {
+            assert!(encrypted_address(fine), "{fine}");
+        }
+        for open in [
+            "http://192.168.1.5:3000/v1/sync",
+            " HTTP://sync.local/",
+            "http://sync.example.org",
+            "http://localhost.example.org",
+            "http://[fe80::1]:3000",
+            "http://ann@127.0.0.1.example.org",
+            "http://127.0.0.1@sync.example.org",
+            "http:/sync.example.org",
+            "http:\\\\sync.example.org",
+            "http://",
+        ] {
+            assert!(!encrypted_address(open), "{open}");
+        }
+
+        // Signing in: no request with the password's key is written at all,
+        // and the first one, which carries nothing, is answered without being sent.
+        let sign_in = SignIn::new("http://192.168.1.5:3000", "Ada", "iPhone");
+        let refused = sign_in.params_request().refused().expect("not to be sent");
+        let failure = refused.ok().unwrap_err();
+        assert!(failure.message.contains("not encrypted") && !failure.unreachable, "{failure:?}");
+        assert!(register_request("http://sync.local", "ada", "correct horse battery").is_err());
+        assert!(!registration_open(&registration_request("http://sync.local").refused().unwrap()));
+
+        // A device that signed in to such an address before: nothing goes
+        // out, the reason is said, and what was not sent yet stays so.
+        let mut session = session();
+        session.server = "http://192.168.1.5:3000".into();
+        let mut replica = Replica::new([7; 32]);
+        replica.create("note", serde_json::Map::new(), 1).unwrap();
+        let failure = session.sync_request(&mut replica).unwrap_err();
+        assert!(failure.message.contains("stays here"), "{failure:?}");
+        assert_eq!(replica.unsent(), 1);
+        assert!(session.history_request("a").refused().is_some());
+        assert!(session.history(&replica, "a", &session.history_request("a").refused().unwrap()).is_err());
+
+        // This device itself and https go out as ever.
+        session.server = "http://127.0.0.1:3100".into();
+        assert!(session.sync_request(&mut replica).unwrap().refused().is_none());
         let request = SignIn::new("s.example/", " Dà vide ", "").params_request();
         assert_eq!(request.url, "https://s.example/v1/auth/params?username=d%C3%A0%20vide");
         assert_eq!((request.method, request.token, request.body), ("GET", None, None));
@@ -725,6 +882,36 @@ mod tests {
         // A server from before the list.
         assert_eq!(session.devices(&answer(404, "")).unwrap(), None);
         assert!(session.devices(&answer(401, "{}")).is_err());
+    }
+
+    #[test]
+    fn revision_pages_keep_old_servers_compatible() {
+        let session = session();
+        assert!(session.history_request("a/b").url.contains("/a%2Fb/revisions?before="));
+        let revision = |rev: u64| format!(r#"{{"rev":{rev},"deleted":false,"blob":"a","created_at":1}}"#);
+        let page = answer(200, &format!(r#"{{"revisions":[{}],"before":7,"more":true}}"#, revision(7)));
+        let read = page.revision_page().unwrap();
+        assert_eq!((read.revisions.len(), read.before, read.more), (1, 7, true));
+        let next = session.next_history_request("a/b", &page).unwrap().unwrap();
+        assert!(next.url.ends_with("/a%2Fb/revisions?before=7"));
+        // An older server answers with everything at once: one page, the last.
+        let old = answer(200, "[]").revision_page().unwrap();
+        assert!(old.revisions.is_empty() && !old.more);
+        assert!(session.next_history_request("a", &answer(200, &format!("[{}]", revision(1)))).unwrap().is_none());
+        // A page that would be asked for again and again ends the history.
+        let empty = answer(200, r#"{"revisions":[],"before":7,"more":true}"#);
+        assert!(session.next_history_request("a", &empty).unwrap().is_none());
+        let stalled = answer(200, &format!(r#"{{"revisions":[{}],"before":9,"more":true}}"#, revision(7)));
+        assert!(session.next_history_request("a", &stalled).unwrap().is_none());
+        // Numbers too large for JavaScript survive being joined.
+        let first = answer(200, &format!(r#"{{"revisions":[{}]}}"#, revision(9007199254740993)));
+        let second = answer(200, &format!("[{}]", revision(1)));
+        let combined = session.combine_revision_pages(&[first.clone(), second]).unwrap();
+        let revisions = combined.revision_page().unwrap().revisions;
+        assert_eq!(revisions.iter().map(|revision| revision.rev).collect::<Vec<_>>(), [9007199254740993, 1]);
+        // A page that failed is the failure of the whole history, not a shorter one.
+        assert!(session.combine_revision_pages(&[first, answer(401, "{}")]).is_err());
+        assert!(session.next_history_request("a", &answer(0, "")).is_err());
     }
 
     #[test]
@@ -792,5 +979,19 @@ mod tests {
         assert!(setup("ABCDEFGHIJKLMNOP", "javascript:alert(1)").is_err());
         assert!(setup("ABCDEFGHIJKLMNOP", "otpauth://totp/a b").is_err());
         assert!(setup("abc", "otpauth://totp/x").is_err());
+    }
+
+    #[test]
+    fn two_step_setup_proves_the_current_password() {
+        let session = session();
+        let kdf = KdfParams::with_salt(b"0123456789abcdef");
+        let params = answer(200, &serde_json::to_string(&kdf).unwrap());
+        let request = session.two_step_setup_request("current password", &params).unwrap();
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let proof = crypto::derive_password_keys("current password", &kdf).unwrap();
+
+        assert_eq!(request.url, "https://s.example/v1/totp/setup");
+        assert_eq!(request.token.as_deref(), Some("t"));
+        assert_eq!(body, json!({ "auth_key": crypto::encode(&proof.auth_key) }));
     }
 }

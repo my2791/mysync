@@ -7,8 +7,8 @@
 use crate::totp;
 use mysync_core::crypto::{self, KdfParams};
 use mysync_core::protocol::{
-    Accepted, LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, ServerItem, SessionEntry,
-    SyncRequest, SyncResponse,
+    Accepted, LoginRequest, LoginResponse, PasswordRequest, RegisterRequest, Revision, RevisionPage, ServerItem,
+    SessionEntry, SyncRequest, SyncResponse,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,8 @@ pub enum StoreError {
     CodeRequired,
     /// The code from the authenticator app is wrong, or was used before (401).
     WrongCode,
+    /// The password was right, but the account has signed in too often just now (429).
+    LoginLimited(std::time::Duration),
     /// Registration is closed (403).
     RegistrationClosed,
     /// The username is taken (409).
@@ -61,7 +63,7 @@ pub struct Store {
     registration: Registration,
     /// Names this database; see `SyncResponse::epoch`.
     epoch: String,
-    /// The most one answer to a sync carries; see `Page`.
+    /// The most stored data one sync or revision answer carries; see `Page`.
     page: Page,
     limits: StorageLimits,
     /// What each account stores, in bytes; kept only where there is a limit.
@@ -95,9 +97,9 @@ const ROW_BYTES: u64 = 128;
 const ACCOUNT_FULL: &str = "the server has no more room for this account; nothing is lost on this device,                             and it is sent once whoever runs the server allows more";
 const SERVER_FULL: &str = "the server has no more room; nothing is lost on this device,                            and it is sent once whoever runs the server allows more";
 
-/// How much of what is new one answer to a sync carries: so many items, or
-/// so many bytes of them, whichever comes first, and always at least one.
-/// The device asks again for the rest.
+/// How much stored data one answer carries: so many items, or so many bytes
+/// of them, whichever comes first, and always at least one. The device asks
+/// again for the rest.
 #[derive(Debug, Clone, Copy)]
 pub struct Page {
     pub items: usize,
@@ -110,12 +112,31 @@ impl Default for Page {
     }
 }
 
+impl Page {
+    fn full(&self, items: usize, bytes: usize, next_bytes: usize) -> bool {
+        items >= self.items.max(1) || bytes.saturating_add(next_bytes) > self.bytes
+    }
+}
+
 /// The newest layout of the tables this program knows; see `migrate`.
 const SCHEMA_VERSION: i64 = 2;
 
 /// How stale a session's "last used" may get before it is written again:
 /// a write on every request would cost each sync a second trip to the disk.
 const LAST_USED_STEP: i64 = 5 * 60 * 1000;
+
+/// The most sign-ins one account keeps. One more ends the one that was used
+/// longest ago, so the table cannot grow without end. Far more than anybody
+/// has: every app on every device is one, and so is every browser.
+pub const MAX_SESSIONS_PER_ACCOUNT: i64 = 100;
+
+/// How long the code for a new authenticator app may take to come, after the
+/// password that started setting it up.
+const TOTP_SETUP_LIFETIME: i64 = 10 * 60 * 1000;
+
+/// What marks a secret that waits for its first code as made after the
+/// password was given; see `pending_secret`.
+const PENDING_PROVED: u8 = 1;
 
 /// The most characters of a device's name that are kept.
 const DEVICE_CHARS: usize = 60;
@@ -136,6 +157,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_id INTEGER NOT NULL REFERENCES users(id),
     created_at INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions (user_id);
 CREATE TABLE IF NOT EXISTS file_objects (
     user_id INTEGER NOT NULL REFERENCES users(id),
     digest TEXT NOT NULL,
@@ -275,6 +297,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
+        maintain_all_sessions(&conn)?;
         let secret = crypto::generate_key().map_err(|e| StoreError::Internal(e.to_string()))?;
         conn.execute("INSERT OR IGNORE INTO settings (name, value) VALUES ('secret', ?1)", params![secret.to_vec()])?;
         conn.execute("INSERT OR IGNORE INTO settings (name, value) VALUES ('epoch', ?1)", params![new_epoch()?])?;
@@ -377,11 +400,24 @@ impl Store {
     }
 
     pub fn login(&self, request: &LoginRequest) -> Result<LoginResponse> {
+        self.login_permitted(request, || None)
+    }
+
+    /// Signs in, unless `limited` says to wait. It is asked only once the
+    /// password and the code were right, so wrong guesses do not use up what
+    /// the account may sign in, and before anything is written, so a code
+    /// that was refused this way can be given again.
+    pub fn login_permitted(
+        &self,
+        request: &LoginRequest,
+        limited: impl FnOnce() -> Option<std::time::Duration>,
+    ) -> Result<LoginResponse> {
         let username = normalize_username(&request.username).map_err(|_| StoreError::Unauthorized)?;
         let auth_key = crypto::decode_key(&request.auth_key).map_err(|_| StoreError::Unauthorized)?;
-        let conn = self.conn();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         type Row = (i64, Vec<u8>, String, Option<Vec<u8>>, u64);
-        let user: Option<Row> = conn
+        let user: Option<Row> = tx
             .query_row(
                 "SELECT id, auth_hash, wrapped_master_key, totp_secret, totp_last_step FROM users WHERE username = ?1",
                 params![username],
@@ -394,21 +430,30 @@ impl Store {
         if !bool::from(hash(&auth_key).ct_eq(auth_hash.as_slice())) {
             return Err(StoreError::Unauthorized);
         }
-        if let Some(secret) = totp_secret {
+        let totp_step = if let Some(secret) = totp_secret {
             let code =
                 request.totp.as_deref().filter(|code| !code.trim().is_empty()).ok_or(StoreError::CodeRequired)?;
-            let step = totp::verify(&secret, code, now_step(), last_step).ok_or(StoreError::WrongCode)?;
-            conn.execute("UPDATE users SET totp_last_step = ?1 WHERE id = ?2", params![step, user_id])?;
+            Some(totp::verify(&secret, code, now_step(), last_step).ok_or(StoreError::WrongCode)?)
+        } else {
+            None
+        };
+        if let Some(wait) = limited() {
+            return Err(StoreError::LoginLimited(wait));
+        }
+        if let Some(step) = totp_step {
+            tx.execute("UPDATE users SET totp_last_step = ?1 WHERE id = ?2", params![step, user_id])?;
         }
         let token = crypto::generate_key().map_err(|e| StoreError::Internal(e.to_string()))?;
         let id = crypto::random_bytes::<12>().map_err(|e| StoreError::Internal(e.to_string()))?;
         let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
-        let now = now();
-        conn.execute(
+        let timestamp = now();
+        maintain_user_sessions(&tx, user_id)?;
+        tx.execute(
             "INSERT INTO sessions (token_hash, user_id, created_at, id, device, last_used_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?3)",
-            params![hash(&token).to_vec(), user_id, now, id, device_name(&request.device)],
+            params![hash(&token).to_vec(), user_id, timestamp, id, device_name(&request.device)],
         )?;
+        tx.commit()?;
         Ok(LoginResponse { token: crypto::encode(&token), wrapped_master_key })
     }
 
@@ -445,9 +490,9 @@ impl Store {
         }
         let mut statement = conn.prepare(
             "SELECT id, device, created_at, last_used_at, token_hash = ?2 AS current FROM sessions
-             WHERE user_id = ?1 ORDER BY current DESC, last_used_at DESC, created_at DESC",
+             WHERE user_id = ?1 ORDER BY current DESC, last_used_at DESC, created_at DESC LIMIT ?3",
         )?;
-        let rows = statement.query_map(params![user_id, token], |r| {
+        let rows = statement.query_map(params![user_id, token, MAX_SESSIONS_PER_ACCOUNT], |r| {
             Ok(SessionEntry {
                 id: r.get(0)?,
                 device: r.get(1)?,
@@ -535,15 +580,33 @@ impl Store {
     }
 
     /// Starts turning two-step sign-in on: makes a secret for the
-    /// authenticator app. It counts only once `totp_enable` saw a code made
-    /// with it. Returns the secret as text, and as the address a QR code holds.
-    pub fn totp_setup(&self, user_id: i64) -> Result<(String, String)> {
-        let (username, enabled) = self.account(user_id)?;
+    /// authenticator app. The session alone is not enough for that: the
+    /// current password is asked for, as it is for a new password, so that
+    /// whoever got hold of a session cannot put their own authenticator in
+    /// front of the account. The secret counts only once `totp_enable` saw
+    /// a code made with it, soon after. Returns the secret as text, and as
+    /// the address a QR code holds.
+    pub fn totp_setup(&self, user_id: i64, auth_key: &str) -> Result<(String, String)> {
+        if auth_key.is_empty() {
+            // An app from before the password was asked for.
+            return Err(StoreError::Invalid("the current password is needed for this: update this app"));
+        }
+        let auth_key = crypto::decode_key(auth_key).map_err(|_| StoreError::Unauthorized)?;
+        let conn = self.conn();
+        let (username, auth_hash, enabled): (String, Vec<u8>, bool) = conn.query_row(
+            "SELECT username, auth_hash, totp_secret IS NOT NULL FROM users WHERE id = ?1",
+            params![user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if !bool::from(hash(&auth_key).ct_eq(auth_hash.as_slice())) {
+            return Err(StoreError::Unauthorized);
+        }
         if enabled {
             return Err(StoreError::Invalid("two-step sign-in is already on"));
         }
         let secret = crypto::random_bytes::<{ totp::SECRET_LEN }>().map_err(|e| StoreError::Internal(e.to_string()))?;
-        self.conn().execute("UPDATE users SET totp_pending = ?1 WHERE id = ?2", params![secret.to_vec(), user_id])?;
+        let pending = [&[PENDING_PROVED][..], &now().to_be_bytes(), &secret].concat();
+        conn.execute("UPDATE users SET totp_pending = ?1 WHERE id = ?2", params![pending, user_id])?;
         Ok((totp::base32(&secret), totp::uri(&username, &secret)))
     }
 
@@ -551,8 +614,12 @@ impl Store {
         let conn = self.conn();
         let pending: Option<Vec<u8>> =
             conn.query_row("SELECT totp_pending FROM users WHERE id = ?1", params![user_id], |r| r.get(0))?;
-        let secret = pending.ok_or(StoreError::Invalid("two-step sign-in was not being set up"))?;
-        let step = totp::verify(&secret, code, now_step(), 0).ok_or(StoreError::WrongCode)?;
+        let pending = pending.ok_or(StoreError::Invalid("two-step sign-in was not being set up"))?;
+        let Some(secret) = pending_secret(&pending, now()) else {
+            conn.execute("UPDATE users SET totp_pending = NULL WHERE id = ?1", params![user_id])?;
+            return Err(StoreError::Invalid("setting up two-step sign-in took too long: start again"));
+        };
+        let step = totp::verify(secret, code, now_step(), 0).ok_or(StoreError::WrongCode)?;
         conn.execute(
             "UPDATE users SET totp_secret = ?1, totp_pending = NULL, totp_last_step = ?2 WHERE id = ?3",
             params![secret, step, user_id],
@@ -592,7 +659,8 @@ impl Store {
         Ok(())
     }
 
-    /// One round of sync, all or nothing.
+    /// One round of sync. Its processed prefix is committed atomically; if
+    /// conflict responses fill the page, the client retries the unsent rest.
     ///
     /// A change is applied only if the item is still at the revision the
     /// client based it on. Otherwise it is refused and the current version is
@@ -610,6 +678,11 @@ impl Store {
         let mut usage = self.limits.any().then(|| self.usage());
         // By how much the changes accepted so far make the account larger.
         let mut more: i128 = 0;
+        // `items` and `conflicts` both carry stored blobs. Account for them
+        // together so stale changes cannot multiply a small request into an
+        // answer containing every current blob they name.
+        let mut response_items = 0usize;
+        let mut response_bytes = 0usize;
 
         {
             let mut newer = tx.prepare(
@@ -617,15 +690,15 @@ impl Store {
             )?;
             let limit = i64::try_from(self.page.items.max(1)).unwrap_or(i64::MAX).saturating_add(1);
             let rows = newer.query_map(params![user_id, request.since, limit], row_to_item)?;
-            let mut bytes = 0usize;
             for item in rows {
                 let item = item?;
-                bytes = bytes.saturating_add(item.blob.len());
-                let full = response.items.len() >= self.page.items.max(1) || bytes > self.page.bytes;
-                if full && !response.items.is_empty() {
+                let item_bytes = item.id.len().saturating_add(item.blob.len());
+                if self.page.full(response_items, response_bytes, item_bytes) && response_items > 0 {
                     response.more = true;
                     break;
                 }
+                response_items += 1;
+                response_bytes = response_bytes.saturating_add(item_bytes);
                 response.items.push(item);
             }
         }
@@ -682,15 +755,28 @@ impl Store {
                 }
                 Some((rev, deleted, stored)) => {
                     let blob = crypto::encode(&stored);
-                    response.conflicts.push(ServerItem { id: change.id.clone(), rev, deleted, blob });
+                    let conflict = ServerItem { id: change.id.clone(), rev, deleted, blob };
+                    let item_bytes = conflict.id.len().saturating_add(conflict.blob.len());
+                    if self.page.full(response_items, response_bytes, item_bytes) && response_items > 0 {
+                        response.more = true;
+                        break;
+                    }
+                    response_items += 1;
+                    response_bytes = response_bytes.saturating_add(item_bytes);
+                    response.conflicts.push(conflict);
                 }
                 // The client believes we have this item and we do not.
-                None => response.conflicts.push(ServerItem {
-                    id: change.id.clone(),
-                    rev: 0,
-                    deleted: true,
-                    blob: String::new(),
-                }),
+                None => {
+                    let conflict = ServerItem { id: change.id.clone(), rev: 0, deleted: true, blob: String::new() };
+                    let item_bytes = conflict.id.len();
+                    if self.page.full(response_items, response_bytes, item_bytes) && response_items > 0 {
+                        response.more = true;
+                        break;
+                    }
+                    response_items += 1;
+                    response_bytes = response_bytes.saturating_add(item_bytes);
+                    response.conflicts.push(conflict);
+                }
             }
         }
 
@@ -707,13 +793,18 @@ impl Store {
         Ok(response)
     }
 
-    /// Every version of an item the server has ever accepted, newest first.
-    pub fn revisions(&self, user_id: i64, item_id: &str) -> Result<Vec<Revision>> {
+    /// One page of versions the server accepted, newest first. `before` is
+    /// the oldest revision returned by the preceding page.
+    pub fn revisions(&self, user_id: i64, item_id: &str, before: Option<u64>) -> Result<RevisionPage> {
         let conn = self.conn();
         let mut statement = conn.prepare(
-            "SELECT rev, deleted, blob, created_at FROM revisions WHERE user_id = ?1 AND id = ?2 ORDER BY rev DESC",
+            "SELECT rev, deleted, blob, created_at FROM revisions
+             WHERE user_id = ?1 AND id = ?2 AND (?3 IS NULL OR rev < ?3) ORDER BY rev DESC LIMIT ?4",
         )?;
-        let rows = statement.query_map(params![user_id, item_id], |r| {
+        // A cursor above SQLite's integer range is the first page sentinel.
+        let before = before.and_then(|before| i64::try_from(before).ok());
+        let limit = i64::try_from(self.page.items.max(1)).unwrap_or(i64::MAX).saturating_add(1);
+        let rows = statement.query_map(params![user_id, item_id, before, limit], |r| {
             Ok(Revision {
                 rev: r.get(0)?,
                 deleted: r.get(1)?,
@@ -721,7 +812,19 @@ impl Store {
                 created_at: r.get(3)?,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut page = RevisionPage::default();
+        let mut bytes = 0usize;
+        for revision in rows {
+            let revision = revision?;
+            if self.page.full(page.revisions.len(), bytes, revision.blob.len()) && !page.revisions.is_empty() {
+                page.more = true;
+                page.before = page.revisions.last().map_or(0, |revision| revision.rev);
+                break;
+            }
+            bytes = bytes.saturating_add(revision.blob.len());
+            page.revisions.push(revision);
+        }
+        Ok(page)
     }
 }
 
@@ -769,6 +872,52 @@ fn migrate(conn: &Connection) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Ends the sign-ins beyond what an account keeps, those used longest ago
+/// first: what an older server let pile up.
+fn maintain_all_sessions(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM sessions WHERE token_hash IN (
+             SELECT token_hash FROM (
+                 SELECT token_hash,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY user_id ORDER BY last_used_at DESC, created_at DESC, token_hash DESC
+                        ) AS position
+                 FROM sessions
+             ) WHERE position > ?1
+         )",
+        params![MAX_SESSIONS_PER_ACCOUNT],
+    )?;
+    Ok(())
+}
+
+/// Makes room for one more sign-in of the account: of those it has, the
+/// ones used most recently stay. Called in the transaction that adds it.
+fn maintain_user_sessions(conn: &Connection, user_id: i64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM sessions WHERE token_hash IN (
+             SELECT token_hash FROM sessions
+             WHERE user_id = ?1
+             ORDER BY last_used_at DESC, created_at DESC, token_hash DESC
+             LIMIT -1 OFFSET ?2
+         )",
+        params![user_id, MAX_SESSIONS_PER_ACCOUNT - 1],
+    )?;
+    Ok(())
+}
+
+/// The secret that waits for its first code, out of what is stored for it:
+/// a mark, when it was made (milliseconds, eight bytes) and the secret. No
+/// secret comes out of one that is too old, nor out of a bare secret, which
+/// is what a server from before the password was asked for stored: whoever
+/// had only a session could have put that there.
+fn pending_secret(stored: &[u8], now: i64) -> Option<&[u8]> {
+    let (mark, rest) = stored.split_first()?;
+    let (made, secret) = rest.split_first_chunk::<8>()?;
+    let age = now.checked_sub(i64::from_be_bytes(*made))?;
+    (*mark == PENDING_PROVED && secret.len() == totp::SECRET_LEN && (0..=TOTP_SETUP_LIFETIME).contains(&age))
+        .then_some(secret)
 }
 
 /// Checks what a client sends for a password: returns the auth key and the

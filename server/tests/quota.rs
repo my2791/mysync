@@ -77,7 +77,11 @@ fn what_does_not_fit_is_refused_whole_and_what_was_there_stays() {
     assert_eq!(send(&store, ann, vec![]), Ok(0));
     assert_eq!(send(&store, ann, vec![change("a", 1, 10)]), Ok(1));
     assert_eq!(store.stored_bytes(ann), Some(100 + 2 * 10 + 3 * ROW));
-    assert_eq!(store.revisions(ann, "a").unwrap().len(), 2, "the longer version is still in the history");
+    assert_eq!(
+        store.revisions(ann, "a", None).unwrap().revisions.len(),
+        2,
+        "the longer version is still in the history"
+    );
 }
 
 #[test]
