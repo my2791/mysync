@@ -481,6 +481,79 @@ async fn too_many_wrong_passwords_close_the_door_for_a_while() {
 }
 
 #[tokio::test]
+async fn an_account_cannot_sign_in_without_end() {
+    use mysync_server::limiter::LOGIN_PER_ACCOUNT;
+
+    let app = app(Registration::Open);
+    for name in ["ada", "grace"] {
+        call(&app, "POST", "/v1/register", None, registration(name, &[1; 32])).await;
+    }
+    // A wrong password does not count against the sign-ins that succeed.
+    assert_eq!(call(&app, "POST", "/v1/login", None, credentials("ada", 9)).await.0, StatusCode::UNAUTHORIZED);
+    let mut latest = String::new();
+    for _ in 0..LOGIN_PER_ACCOUNT.failures {
+        let (status, login) = call(&app, "POST", "/v1/login", None, credentials("ADA", 1)).await;
+        assert_eq!(status, StatusCode::OK);
+        latest = login["token"].as_str().unwrap().to_string();
+    }
+    let (status, body) = call(&app, "POST", "/v1/login", None, credentials(" ada ", 1)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "this account has signed in too often just now; try again in a minute");
+    // Those signed in stay so, and nobody else is kept waiting.
+    assert_eq!(call(&app, "GET", "/v1/account", Some(&latest), Value::Null).await.0, StatusCode::OK);
+    assert_eq!(call(&app, "POST", "/v1/login", None, credentials("grace", 1)).await.0, StatusCode::OK);
+}
+
+#[test]
+fn an_account_keeps_so_many_sign_ins_and_the_longest_unused_go_first() {
+    use mysync_server::store::MAX_SESSIONS_PER_ACCOUNT;
+
+    let dir = std::env::temp_dir().join(format!("mysync-session-cap-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mysync.sqlite");
+    let store = Store::open(&path, Registration::Open).unwrap();
+    for name in ["ada", "grace"] {
+        store.register(&serde_json::from_value(registration(name, &[1; 32])).unwrap()).unwrap();
+    }
+    let login = |store: &Store, name: &str, device: String| {
+        let mut request = credentials(name, 1);
+        request["device"] = json!(device);
+        store.login(&serde_json::from_value(request).unwrap()).unwrap().token
+    };
+    let others = login(&store, "grace", "hers".into());
+    let tokens: Vec<String> =
+        (0..MAX_SESSIONS_PER_ACCOUNT + 5).map(|i| login(&store, "ada", format!("device {i}"))).collect();
+    let latest = tokens.last().unwrap();
+    let user = store.authenticate(latest).unwrap();
+    let sessions = store.sessions(user, latest, "").unwrap();
+    assert_eq!(sessions.len(), MAX_SESSIONS_PER_ACCOUNT as usize);
+    assert!(sessions[0].current && sessions[0].device == format!("device {}", MAX_SESSIONS_PER_ACCOUNT + 4));
+    // The five that signed in first are the ones that went; nobody else's did.
+    for token in &tokens[..5] {
+        assert_eq!(store.authenticate(token), Err(mysync_server::store::StoreError::Unauthorized));
+    }
+    assert!(store.authenticate(&tokens[5]).is_ok() && store.authenticate(&others).is_ok());
+    drop(store);
+
+    // What an older server let pile up is brought down when the database is opened.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+         INSERT INTO sessions (token_hash, user_id, created_at, id, device, last_used_at)
+         SELECT randomblob(32), (SELECT id FROM users WHERE username = 'ada'), 1, hex(randomblob(12)), 'old', 1 FROM n",
+    )
+    .unwrap();
+    drop(conn);
+    let store = Store::open(&path, Registration::Open).unwrap();
+    let sessions = store.sessions(user, latest, "").unwrap();
+    assert_eq!(sessions.len(), MAX_SESSIONS_PER_ACCOUNT as usize);
+    assert!(sessions.iter().all(|session| session.device != "old"));
+    assert!(store.authenticate(&others).is_ok());
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_deletion_keeps_the_proof_that_a_device_made_it() {
     let app = app(Registration::Open);
     let token = signed_in(&app, "ada", 1).await;

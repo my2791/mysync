@@ -258,7 +258,13 @@ mod tests {
         store.register(&register).unwrap();
         let token = store.login(&LoginRequest { username, auth_key, totp: None, device: String::new() }).unwrap().token;
         let bodies = Arc::new(bodies);
-        let app = App { store: Arc::new(store), limiter: Arc::default(), sync_bodies: bodies.clone(), alerts: None };
+        let app = App {
+            store: Arc::new(store),
+            limiter: Arc::default(),
+            login_limiter: Arc::default(),
+            sync_bodies: bodies.clone(),
+            alerts: None,
+        };
         (crate::routes(app, &[]), bodies, token)
     }
 

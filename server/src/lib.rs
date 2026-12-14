@@ -11,14 +11,14 @@ pub mod store;
 mod sync_body;
 pub mod totp;
 
-use alerts::{plain, Alerts};
+use alerts::{plain, About, Alerts};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use limiter::{Limiter, Rule, PER_ACCOUNT, PER_ADDRESS};
+use limiter::{Limiter, Rule, LOGIN_PER_ACCOUNT, PER_ACCOUNT, PER_ADDRESS};
 use mysync_core::protocol::{LoginRequest, PasswordRequest, RegisterRequest, SyncRequest};
 use serde::Deserialize;
 use serde_json::json;
@@ -34,11 +34,14 @@ pub use store::Registration;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// The largest of every other request: none of them carries more than a few keys.
 const MAX_SMALL_BODY: usize = 64 * 1024;
+/// The subject of the email about a sign-in.
+const SIGN_IN: &str = "new sign-in";
 
 #[derive(Clone)]
 struct App {
     store: Arc<Store>,
     limiter: Arc<Limiter>,
+    login_limiter: Arc<Limiter>,
     sync_bodies: Arc<sync_body::SyncBodies>,
     alerts: Option<Arc<Alerts>>,
 }
@@ -53,7 +56,10 @@ pub fn router(store: Arc<Store>, origins: &[String]) -> Router {
 /// The same, with emails about sign-ins and changes to an account's
 /// protection sent through `alerts`.
 pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<Arc<Alerts>>) -> Router {
-    routes(App { store, limiter: Arc::default(), sync_bodies: Arc::default(), alerts }, origins)
+    routes(
+        App { store, limiter: Arc::default(), login_limiter: Arc::default(), sync_bodies: Arc::default(), alerts },
+        origins,
+    )
 }
 
 fn routes(app: App, origins: &[String]) -> Router {
@@ -110,6 +116,12 @@ impl IntoResponse for StoreError {
                 let body = json!({ "error": "that code is not right, or was used already", "wrong_code": true });
                 return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
             }
+            StoreError::LoginLimited(wait) => {
+                let seconds = wait.as_secs().max(1);
+                let body = json!({ "error": "this account has signed in too often just now; try again in a minute" });
+                let retry = [(header::RETRY_AFTER, seconds.to_string())];
+                return (StatusCode::TOO_MANY_REQUESTS, retry, Json(body)).into_response();
+            }
             StoreError::RegistrationClosed => {
                 (StatusCode::FORBIDDEN, "this server does not accept new accounts".into())
             }
@@ -150,6 +162,13 @@ fn client_address(headers: &HeaderMap, extensions: &Extensions) -> String {
 }
 
 impl App {
+    /// Counts a sign-in that is about to succeed, or says how long the
+    /// account has to wait: it has signed in too often just now.
+    fn limit_login(&self, username: &str) -> Option<std::time::Duration> {
+        let keys = [(format!("login:{}", username.trim().to_lowercase()), LOGIN_PER_ACCOUNT)];
+        self.login_limiter.admit(&keys, Instant::now()).err()
+    }
+
     /// Runs a check of a password or a code. Wrong answers are counted, per
     /// address and per account, and too many of them close the door for a while.
     fn guarded<T>(
@@ -195,7 +214,7 @@ impl App {
             plain(username),
             plain(address),
         );
-        alerts.notify("mysync: many failed sign-ins".into(), text);
+        alerts.notify(About::Protection, "mysync: many failed sign-ins".into(), text);
     }
 
     /// Emails that something about an account's protection changed.
@@ -209,7 +228,8 @@ impl App {
             plain(address),
             plain(browser),
         );
-        alerts.notify(format!("mysync: {subject}"), text);
+        let about = if subject == SIGN_IN { About::SignIn } else { About::Protection };
+        alerts.notify(about, format!("mysync: {subject}"), text);
     }
 
     /// The signed-in account: its id and name.
@@ -249,13 +269,15 @@ async fn login(
     Json(request): Json<LoginRequest>,
 ) -> Response {
     let address = client_address(&headers, &extensions);
-    match app.guarded(&address, &request.username, || app.store.login(&request)) {
+    match app.guarded(&address, &request.username, || {
+        app.store.login_permitted(&request, || app.limit_login(&request.username))
+    }) {
         Ok(login) => {
             let what = match request.device.trim() {
                 "" => "A device signed in to your mysync account.".to_string(),
                 device => format!("A device signed in to your mysync account: {}.", plain(device)),
             };
-            app.alert("new sign-in", &request.username, &what, &address, &headers);
+            app.alert(SIGN_IN, &request.username, &what, &address, &headers);
             Json(login).into_response()
         }
         Err(response) => response,
