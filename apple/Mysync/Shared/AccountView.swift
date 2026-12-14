@@ -42,9 +42,14 @@ struct Account {
         return (try session.twoStepOn(response: response), try session.storedItems(response: response))
     }
 
-    /// Starts turning two-step sign-in on: the key for the authenticator app.
-    func twoStepSetup() async throws -> TwoStepSetup {
-        try session.twoStepSetup(response: await send(try session.twoStepSetupRequest()))
+    /// Proves the current password, then starts turning two-step sign-in on.
+    func twoStepSetup(current: String) async throws -> TwoStepSetup {
+        let session = session
+        return try await Task.detached {
+            let params = await send(session.passwordParamsRequest())
+            let request = try session.twoStepSetupRequest(current: current, params: params)
+            return try session.twoStepSetup(response: await send(request))
+        }.value
     }
 
     /// Turns two-step sign-in on or off; either takes a code from the app.
@@ -365,6 +370,7 @@ private struct TwoStepView: View {
     let finished: (String) -> Void
 
     @State private var setup: TwoStepSetup?
+    @State private var current = ""
     @State private var code = ""
     @State private var busy = false
     @State private var message = ""
@@ -423,11 +429,10 @@ private struct TwoStepView: View {
                 }
             } else {
                 Section {
-                    if message.isEmpty {
-                        HStack { Spacer(); ProgressView(); Spacer() }
-                    } else {
-                        Text(message).foregroundStyle(.secondary)
-                    }
+                    SecureField("Current password", text: $current)
+                        .textContentType(.password)
+                } footer: {
+                    Text(message.isEmpty ? "Confirm your password before adding a new way to sign in." : message)
                 }
             }
         }
@@ -439,18 +444,12 @@ private struct TwoStepView: View {
                 if busy {
                     ProgressView()
                 } else {
-                    Button(on ? "Turn off" : "Turn on", action: turn)
+                    Button(on ? "Turn off" : setup == nil ? "Continue" : "Turn on") {
+                        if on || setup != nil { turn() } else { startSetup() }
+                    }
                         .fontWeight(.semibold)
-                        .disabled(code.isEmpty || !(on || setup != nil))
+                        .disabled(on || setup != nil ? code.isEmpty : current.isEmpty)
                 }
-            }
-        }
-        .task {
-            if on || setup != nil { return }
-            do {
-                setup = try await account.twoStepSetup()
-            } catch {
-                message = words(error)
             }
         }
     }
@@ -464,6 +463,24 @@ private struct TwoStepView: View {
                 // What was said about the last code is not about this one.
                 if !new.isEmpty { message = "" }
             }
+    }
+
+    private func startSetup() {
+        busy = true
+        message = "Checking the password…"
+        Task {
+            defer { busy = false }
+            do {
+                setup = try await account.twoStepSetup(current: current)
+                current = ""
+                message = ""
+                codeFocused = true
+            } catch let MysyncError.Failed(status, text, _, _, _) {
+                message = status == 401 ? "The current password is not right." : text
+            } catch {
+                message = error.localizedDescription
+            }
+        }
     }
 
     private func turn() {
