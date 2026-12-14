@@ -165,7 +165,18 @@ impl Store {
         Ok(())
     }
 
+    /// Opens the database at `path`, making it if there is none. It holds
+    /// what signs an account in, so it is the server's alone to read: made
+    /// that way, and one from before made so (`private`).
     pub fn open(path: &Path, registration: Registration) -> Result<Self> {
+        private(path, true).map_err(|e| StoreError::Internal(format!("{}: {e}", path.display())))?;
+        // What SQLite keeps beside the database it makes with the database's
+        // own permissions; what is there already may be older than that.
+        for beside in ["-wal", "-shm", "-journal"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(beside);
+            let _ = private(Path::new(&name), false);
+        }
         Self::init(Connection::open(path)?, registration)
     }
 
@@ -213,6 +224,9 @@ impl Store {
         if part.exists() {
             std::fs::remove_file(part).map_err(io)?;
         }
+        // The copy holds all the database does. SQLite fills a file that is
+        // there and empty, and would make one anybody may read.
+        private(part, true).map_err(io)?;
         self.conn().execute("VACUUM INTO ?1", params![part.to_str().ok_or(StoreError::Invalid("bad path"))?])?;
         let copy = Connection::open(part)?;
         copy.pragma_update(None, "synchronous", "FULL")?;
@@ -685,6 +699,43 @@ impl Store {
         }
         Ok(page)
     }
+}
+
+/// Makes the file at `path` the server's alone to read and write (0600):
+/// an empty one if there is none and `create` says so, and one that is
+/// there if others may read it, as those made before this was looked after.
+///
+/// Where that cannot be done, because the file is somebody else's, the
+/// server says so and goes on as before rather than not start.
+#[cfg(unix)]
+fn private(path: &Path, create: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if create {
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // A link to the file is followed: the file is what is opened.
+    let metadata = match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(()),
+        other => other?,
+    };
+    if metadata.is_file() && metadata.permissions().mode() & 0o077 != 0 {
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            eprintln!(
+                "{} can be read by other users of this machine, and that could not be changed: {e}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn private(_path: &Path, _create: bool) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServerItem> {
