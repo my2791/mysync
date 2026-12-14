@@ -266,6 +266,8 @@ async function openNotes(session) {
     dialog.showModal()
     let backup, summary
     try {
+      // Not read at all when it is larger than anything the core takes (import.rs, FILE_BYTES).
+      if (file.size > 256 * 1024 * 1024) throw Error('This file is too large to be read here (over 256 MB).')
       const bytes = new Uint8Array(await file.arrayBuffer())
       // What the file holds and what would come of it is the core's to say.
       backup = core(() => read_backup(bytes, Date.now()))
