@@ -592,7 +592,12 @@ impl Replica {
                         || content.same_as(&ours.content)
                         || (content.version, known) == (0, 0) =>
                 {
-                    self.entries.insert(id.clone(), clean(content));
+                    // The same thing under a lower number is an old version
+                    // handed out again, one whose fields a later change
+                    // happened to bring back. Its number is not taken: with
+                    // it, every version between the two would be news again.
+                    let version = content.version.max(known);
+                    self.entries.insert(id.clone(), clean(Content { version, ..content }));
                     outcome.changed.push(id.clone());
                 }
                 // Not newer than what this device has, yet different.
@@ -622,6 +627,17 @@ impl Replica {
             (true, Remote::Gone(_) | Remote::Unproven) => {
                 self.entries.remove(id);
             }
+            // Deleted here, and the server is behind what was deleted: an
+            // old version handed out again brings nothing back. It may as
+            // well be an edit by an app from before versions existed, so
+            // what differs from what was deleted is kept as a copy.
+            (true, Remote::Live(theirs)) if ours.base.as_ref().is_some_and(|base| theirs.version < base.version) => {
+                self.entries.insert(id.clone(), Entry { sent: Vec::new(), server_rev: item.rev, ..ours.clone() });
+                if !ours.base.as_ref().is_some_and(|base| base.same_as(&theirs)) {
+                    self.keep_aside(id, theirs)?;
+                }
+                outcome.refused.push(id.clone());
+            }
             // Deleted here, edited there: the edit wins.
             (true, Remote::Live(theirs)) => {
                 self.entries.insert(id.clone(), clean(theirs));
@@ -635,7 +651,9 @@ impl Replica {
                 self.entries.insert(id.clone(), stand(&ours, 0, None));
             }
             (false, Remote::Live(theirs)) if ours.content.same_as(&theirs) => {
-                self.entries.insert(id.clone(), clean(theirs));
+                // As above: the number an old version came with is not taken.
+                let version = theirs.version.max(ours.base.as_ref().map_or(0, |base| base.version));
+                self.entries.insert(id.clone(), clean(Content { version, ..theirs }));
             }
             // The server is behind what this edit started from.
             (false, Remote::Live(theirs)) if ours.base.as_ref().is_some_and(|base| theirs.version < base.version) => {
@@ -1277,6 +1295,104 @@ mod tests {
         assert_eq!(all_texts(&a), ["first", "fourth"]);
         sync(&mut b, &mut server);
         assert_eq!(all_texts(&b), ["first", "fourth"]);
+    }
+
+    #[test]
+    fn an_older_version_with_the_fields_of_today_does_not_open_the_way_back() {
+        let (mut server, mut a) = (MemoryServer::default(), Replica::new(KEY));
+        let id = a.create("note", text("kept"), 1).unwrap();
+        sync(&mut a, &mut server);
+        let first = server.items[&id].blob.clone();
+        a.update(&id, text("dropped"), 2).unwrap();
+        sync(&mut a, &mut server);
+        let second = server.items[&id].blob.clone();
+        // The change is undone: the newest version reads as the first did.
+        a.update(&id, text("kept"), 3).unwrap();
+        sync(&mut a, &mut server);
+
+        // The first version changes nothing to see, and must not make the
+        // second one news.
+        plant(&mut server, &id, false, &first);
+        assert!(settle(&mut a, &mut server).refused.is_empty());
+        plant(&mut server, &id, false, &second);
+        assert_eq!(settle(&mut a, &mut server).refused, vec![id.clone()]);
+        assert_eq!(text_of(&a, &id), "kept");
+        settle(&mut a, &mut server);
+        assert_eq!(a.unsent(), 0);
+        let mut b = Replica::new(KEY);
+        sync(&mut b, &mut server);
+        assert_eq!(text_of(&b, &id), "kept");
+    }
+
+    #[test]
+    fn an_older_version_handed_out_again_does_not_undo_a_deletion() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.create("note", text("first"), 1).unwrap();
+        sync(&mut a, &mut server);
+        let first = server.items[&id].blob.clone();
+        a.update(&id, text("second"), 2).unwrap();
+        sync(&mut a, &mut server);
+
+        // The server answers the deletion with a version from before it.
+        a.delete(&id, 3).unwrap();
+        plant(&mut server, &id, false, &first);
+        assert_eq!(settle(&mut a, &mut server).refused, vec![id.clone()]);
+        assert!(a.get(&id).is_none());
+        settle(&mut a, &mut server);
+        assert!(server.items[&id].deleted);
+        assert_eq!(a.unsent(), 0);
+        // What it held is not thrown away: it is a copy now.
+        assert_eq!(all_texts(&a), ["first"]);
+
+        // The deleted version itself, handed out again, leaves no copy.
+        let kept = a.create("note", text("kept"), 4).unwrap();
+        sync(&mut a, &mut server);
+        let again = server.items[&kept].blob.clone();
+        a.update(&kept, text("changed"), 5).unwrap();
+        a.update(&kept, text("kept"), 6).unwrap();
+        sync(&mut a, &mut server);
+        a.delete(&kept, 7).unwrap();
+        plant(&mut server, &kept, false, &again);
+        settle(&mut a, &mut server);
+        assert!(server.items[&kept].deleted);
+        assert_eq!(all_texts(&a), ["first"]);
+
+        // An edit by another device still beats a deletion.
+        let other = a.create("note", text("one"), 8).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+        b.update(&other, text("one, edited"), 9).unwrap();
+        sync(&mut b, &mut server);
+        a.delete(&other, 10).unwrap();
+        settle(&mut a, &mut server);
+        assert_eq!(text_of(&a, &other), "one, edited");
+    }
+
+    #[test]
+    fn an_edit_by_an_app_from_before_versions_outlives_a_deletion_as_a_copy() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.create("note", text("first"), 1).unwrap();
+        sync(&mut a, &mut server);
+        a.update(&id, text("second"), 2).unwrap();
+        sync(&mut a, &mut server);
+
+        // Deleted here while an old app, which writes no version, saves new words.
+        a.delete(&id, 3).unwrap();
+        let content =
+            json!({ "type": "note", "created_at": 1, "updated_at": 3, "fields": { "text": "edited by an old app" } });
+        let edit = crypto::seal_text(&KEY, id.as_bytes(), content.to_string().as_bytes()).unwrap();
+        plant(&mut server, &id, false, &edit);
+        assert_eq!(settle(&mut a, &mut server).refused, vec![id.clone()]);
+        settle(&mut a, &mut server);
+        assert!(a.get(&id).is_none());
+        assert!(server.items[&id].deleted);
+        assert_eq!(a.unsent(), 0);
+
+        // The words are not lost: every device finds them in a copy.
+        assert_eq!(all_texts(&a), ["edited by an old app"]);
+        settle(&mut b, &mut server);
+        assert!(b.get(&id).is_none());
+        assert_eq!(all_texts(&b), ["edited by an old app"]);
     }
 
     #[test]

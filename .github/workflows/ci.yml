@@ -7,6 +7,10 @@ on:
   push:
     branches: [main]
 
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
