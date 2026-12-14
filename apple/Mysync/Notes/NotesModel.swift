@@ -38,7 +38,7 @@ final class NotesModel: SyncedModel {
         let (replica, session) = (replica, session)
         // Opening each version is work: not for the main thread.
         return try await Task.detached {
-            let answer = await send(session.historyRequest(id: id))
+            let answer = try await sendHistory(session, id: id)
             return try session.history(replica: replica, id: id, response: answer)
         }.value
     }

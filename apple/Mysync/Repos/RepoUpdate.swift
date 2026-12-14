@@ -25,7 +25,8 @@ private final class SameSite: NSObject, URLSessionTaskDelegate {
         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
     ) {
         let asked = task.originalRequest?.url
-        let same = request.url?.host == asked?.host && request.url?.scheme == asked?.scheme && request.url?.port == asked?.port
+        let same = request.url.flatMap { credentialURL($0.absoluteString) } != nil
+            && request.url?.host == asked?.host && request.url?.scheme == asked?.scheme && request.url?.port == asked?.port
         completionHandler(same ? request : nil)
     }
 }
@@ -34,7 +35,7 @@ private final class SameSite: NSObject, URLSessionTaskDelegate {
 private let gitSession = URLSession(configuration: .ephemeral, delegate: SameSite(), delegateQueue: nil)
 
 private func gitCall(_ request: GitRequest) -> URLRequest? {
-    guard let url = URL(string: request.url) else { return nil }
+    guard let url = credentialURL(request.url) else { return nil }
     var call = URLRequest(url: url)
     call.httpMethod = request.method
     call.cachePolicy = .reloadIgnoringLocalCacheData

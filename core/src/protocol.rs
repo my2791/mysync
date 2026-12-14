@@ -3,6 +3,10 @@
 use crate::crypto::KdfParams;
 use serde::{Deserialize, Serialize};
 
+fn zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterRequest {
     pub username: String,
@@ -106,8 +110,8 @@ pub struct SyncResponse {
     /// devices see another name and send again everything they have.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub epoch: String,
-    /// `items` is only the first part of what is new, and `cursor` is where
-    /// it stops: ask again, with that cursor, for the rest.
+    /// This answer reached its item or byte budget. Ask again for newer items
+    /// after `cursor`; unsent changes are retried by the client too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
 }
@@ -119,4 +123,15 @@ pub struct Revision {
     pub blob: String,
     /// Milliseconds since 1970, by the server's clock.
     pub created_at: i64,
+}
+
+/// One bounded part of an item's revisions, newest first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RevisionPage {
+    pub revisions: Vec<Revision>,
+    /// Pass this as `before` to ask for the next, older page.
+    #[serde(default, skip_serializing_if = "zero")]
+    pub before: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
 }

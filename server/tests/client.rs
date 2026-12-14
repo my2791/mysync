@@ -10,7 +10,7 @@ use mysync_server::store::{Page, Registration, Store};
 use std::sync::Arc;
 use tower::ServiceExt;
 
-const SERVER: &str = "http://server.test";
+const SERVER: &str = "https://server.test";
 
 /// What an app does with a request: carry it over, bring the answer back.
 async fn send(app: &axum::Router, request: Request) -> Response {
@@ -98,7 +98,8 @@ async fn an_account_from_creation_to_a_new_password() {
     assert!(!laptop.two_step_on(&answer).unwrap());
     // The account page's count comes with it; an older server leaves it out.
     assert!(laptop.stored_items(&answer).unwrap().is_some());
-    let answer = send(&app, laptop.two_step_setup_request().unwrap()).await;
+    let params = send(&app, laptop.password_params_request()).await;
+    let answer = send(&app, laptop.two_step_setup_request("second password", &params).unwrap()).await;
     laptop.two_step_setup(&answer).unwrap();
 
     // Signed out, the device is told so.

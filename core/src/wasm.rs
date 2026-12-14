@@ -39,6 +39,18 @@ pub fn server_url(text: &str) -> String {
     client::server_url(text)
 }
 
+/// The answer to give in place of sending a request, if it would travel
+/// unencrypted; empty if it may be sent. Asked before every request (api.js).
+#[wasm_bindgen]
+pub fn request_refused(url: &str) -> JsResult<String> {
+    if client::encrypted_address(url) {
+        return Ok(String::new());
+    }
+    let request = client::Request { method: "GET", url: url.into(), token: None, body: None };
+    let refused = request.refused().unwrap_or_default();
+    to_json(&json!({ "status": refused.status, "body": refused.body }))
+}
+
 #[wasm_bindgen]
 pub fn registration_request(server: &str) -> JsResult<String> {
     to_json(&client::registration_request(server))
@@ -206,6 +218,22 @@ impl Session {
         to_json(&self.0.history_request(id))
     }
 
+    /// The request for the next page of versions, or `null` after the last.
+    pub fn next_history_page_request(&self, id: &str, response: &str) -> JsResult<String> {
+        sent(self.0.next_history_request(id, &answer(response)?))
+    }
+
+    /// Combines bounded response bodies without sending `u64` revisions
+    /// through JavaScript numbers, which cannot represent all of them.
+    pub fn combine_revision_pages(&self, responses: &str) -> JsResult<String> {
+        let responses = serde_json::from_str::<Vec<String>>(responses)?
+            .into_iter()
+            .map(|response| answer(&response))
+            .collect::<JsResult<Vec<_>>>()?;
+        let response = self.0.combine_revision_pages(&responses).map_err(fail)?;
+        to_json(&json!({ "status": response.status, "body": response.body }))
+    }
+
     pub fn history(&self, replica: &Replica, id: &str, response: &str) -> JsResult<String> {
         sent(self.0.history(&replica.0, id, &answer(response)?))
     }
@@ -241,8 +269,8 @@ impl Session {
         Ok(self.0.stored_items(&answer(response)?).map_err(fail)?.map(|items| items as f64))
     }
 
-    pub fn two_step_setup_request(&self) -> JsResult<String> {
-        sent(self.0.two_step_setup_request())
+    pub fn two_step_setup_request(&self, current: &str, params: &str) -> JsResult<String> {
+        sent(self.0.two_step_setup_request(current, &answer(params)?))
     }
 
     pub fn two_step_setup(&self, response: &str) -> JsResult<String> {
@@ -361,7 +389,7 @@ impl Replica {
         if response.status != 200 {
             return Err(JsError::new("Unable to retrieve file history"));
         }
-        let revisions: Vec<crate::protocol::Revision> = serde_json::from_str(&response.body)?;
+        let revisions = response.revision_page().map_err(fail)?.revisions;
         let mut history = vec![];
         for rev in revisions.into_iter().filter(|r| !r.deleted) {
             let item = self.0.decrypt(id, &rev.blob)?;

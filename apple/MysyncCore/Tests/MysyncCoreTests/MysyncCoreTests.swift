@@ -41,6 +41,29 @@ final class MysyncCoreTests: XCTestCase {
         }
     }
 
+    func testNothingIsSentToAnAddressThatIsNotEncrypted() async {
+        XCTAssertNotNil(credentialURL("https://sync.example.org"))
+        XCTAssertNil(credentialURL("http://192.168.1.5:3000"))
+        XCTAssertNil(credentialURL("http://sync.local"))
+        XCTAssertNil(credentialURL("http://127.0.0.1.example.org"))
+        // This device itself is no network to cross: the same in every build.
+        XCTAssertNotNil(credentialURL("http://127.0.0.1:3000"))
+        XCTAssertNotNil(credentialURL("http://[::1]:3000"))
+        XCTAssertNotNil(credentialURL("http://localhost:3000"))
+
+        // The request is answered without being sent, and the answer says why:
+        // not that the server cannot be reached.
+        let answer = await send(registrationRequest(server: "http://192.168.1.5:3000"))
+        XCTAssertEqual(answer.status, 0)
+        XCTAssertFalse(registrationOpen(response: answer))
+        XCTAssertThrowsError(try check(response: answer)) { error in
+            guard case let MysyncError.Failed(_, message, unreachable, _, _) = error else { return XCTFail("\(error)") }
+            XCTAssertFalse(unreachable)
+            XCTAssertTrue(message.contains("not encrypted"), message)
+        }
+        XCTAssertThrowsError(try registerRequest(server: "http://sync.local", username: "ada", password: "correct horse battery"))
+    }
+
     /// The whole life of an account, against a real server: set
     /// MYSYNC_TEST_SERVER to the address of one that takes new accounts.
     func testTwoDevicesAgainstARealServer() async throws {
@@ -112,7 +135,7 @@ final class MysyncCoreTests: XCTestCase {
 
         // The server kept both versions of the edited note.
         let session = Session(info: phone)
-        let answer = await send(session.historyRequest(id: id))
+        let answer = try await sendHistory(session, id: id)
         let history = try session.history(replica: restarted, id: id, response: answer)
         XCTAssertEqual(history.compactMap { $0.note?.text }, ["two", "one"])
 
