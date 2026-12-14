@@ -187,30 +187,44 @@ export async function twoStepForm({ link, parent, say, on, changed = () => {} })
     code.focus()
     return
   }
-  let setup
-  try {
-    setup = await twoStepSetup(link)
-  } catch (error) {
-    say(error?.message || String(error))
-    return
+  const showSetup = (setup) => {
+    const qr = qrcode(0, 'M')
+    qr.addData(setup.uri)
+    qr.make()
+    formDialog(parent, 'Turn on two-step sign-in', [
+      h('p.hint', {}, 'Scan this with an authenticator app (on a phone, ', h('a', { href: setup.uri }, 'open it in the app'), '), or type the key in by hand.'),
+      h('img.qr', { src: qr.createDataURL(5, 10), alt: 'QR code for the authenticator app', width: '180', height: '180' }),
+      h('code.secret', { 'aria-label': 'Key' }, setup.secret.replace(/(.{4})/g, '$1 ').trim()),
+      h('label', {}, 'Then enter the code the app shows', code),
+      h('p.hint', {}, 'If you lose the app, you cannot sign in on a new device; whoever runs the server can turn this off again (mysync two-step-off).'),
+    ], 'Turn on', async (message) => {
+      try {
+        await twoStepEnable(link, code.value)
+      } catch (error) {
+        return wrong(error, message)
+      }
+      say('Two-step sign-in is on.')
+      changed(true)
+    })
+    code.focus()
   }
-  const qr = qrcode(0, 'M')
-  qr.addData(setup.uri)
-  qr.make()
+
+  const current = h('input', { type: 'password', name: 'current', autocomplete: 'current-password', required: true })
   formDialog(parent, 'Turn on two-step sign-in', [
-    h('p.hint', {}, 'Scan this with an authenticator app (on a phone, ', h('a', { href: setup.uri }, 'open it in the app'), '), or type the key in by hand.'),
-    h('img.qr', { src: qr.createDataURL(5, 10), alt: 'QR code for the authenticator app', width: '180', height: '180' }),
-    h('code.secret', { 'aria-label': 'Key' }, setup.secret.replace(/(.{4})/g, '$1 ').trim()),
-    h('label', {}, 'Then enter the code the app shows', code),
-    h('p.hint', {}, 'If you lose the app, you cannot sign in on a new device; whoever runs the server can turn this off again (mysync two-step-off).'),
-  ], 'Turn on', async (message) => {
+    h('label', {}, 'Current password', current),
+    h('p.hint', {}, 'Confirm your password before adding a new way to sign in.'),
+  ], 'Continue', async (message) => {
+    message.textContent = 'Checking the password…'
     try {
-      await twoStepEnable(link, code.value)
+      const setup = await twoStepSetup(link, current.value)
+      current.value = ''
+      setTimeout(() => showSetup(setup), 0)
     } catch (error) {
-      return wrong(error, message)
+      if (error?.status !== 401) throw error
+      message.textContent = 'The current password is not right.'
+      current.focus()
+      return false
     }
-    say('Two-step sign-in is on.')
-    changed(true)
   })
-  code.focus()
+  current.focus()
 }

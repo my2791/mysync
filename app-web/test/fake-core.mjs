@@ -15,3 +15,4 @@ export class Session {
 
 export const sync_status = (_unsent, _syncing, _fetching, _offline, problem) => JSON.stringify({ text: problem })
 export const server_url = url => url
+export const request_refused = () => ''
