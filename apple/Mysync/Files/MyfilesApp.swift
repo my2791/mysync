@@ -12,6 +12,7 @@ struct MyfilesApp: App {
             Group {
                 if let files = app.files {
                     FileHomeView(files: files, signOut: app.signOut)
+                        .id(ObjectIdentifier(files))
                         .transition(.opacity)
                 } else {
                     SignInView(
@@ -92,6 +93,8 @@ final class FilesApp: ObservableObject {
     }
 
     init() {
+        // A forced quit can leave a decrypted preview behind.
+        try? FileManager.default.removeItem(at: FilePreview.root)
         defer { updateLocation() }
         guard let info = Keychain.load() else { return }
         (server, username) = (info.server, info.username)

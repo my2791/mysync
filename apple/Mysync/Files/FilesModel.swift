@@ -185,7 +185,8 @@ final class FilesModel: SyncedModel {
         folderProgress = nil
     }
 
-    func download(_ item: LibraryItem, to folder: URL) async throws {
+    @discardableResult
+    func download(_ item: LibraryItem, to folder: URL, forPreview: Bool = false) async throws -> URL {
         guard !busy, let data = item.fields.data else { throw URLError(.cannotDecodeContentData) }
         let name = item.fields.name
         guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
@@ -212,11 +213,12 @@ final class FilesModel: SyncedModel {
             try? FileManager.default.removeItem(at: stale)
         }
         let partial = folder.appendingPathComponent(".mysync-\(UUID().uuidString).partial")
-        try Data().write(to: partial, options: .withoutOverwriting)
+        try Data().write(to: partial, options: forPreview ? [.withoutOverwriting, .completeFileProtection] : .withoutOverwriting)
         defer { try? FileManager.default.removeItem(at: partial) }
         let file = try FileHandle(forWritingTo: partial)
         defer { try? file.close() }
         for (index, hash) in chunks.enumerated() {
+            try Task.checkCancellation()
             let sealed = try await transfer(hash)
             try await Task.detached {
                 let bytes = try reader.read(index: UInt32(index), bytes: sealed)
@@ -226,6 +228,8 @@ final class FilesModel: SyncedModel {
         }
         guard try file.offset() == UInt64(data.size) else { throw URLError(.cannotDecodeContentData) }
         try file.close()
+        try Task.checkCancellation()
         try FileManager.default.moveItem(at: partial, to: destination)
+        return destination
     }
 }
