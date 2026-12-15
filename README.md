@@ -44,7 +44,13 @@ data:
 - an edit beats a deletion made elsewhere.
 
 **History.** The server keeps every version it ever accepted, deletions
-included. The apps can show them and restore one.
+included. The apps can show them and restore one. The one exception is a
+file deleted for good from the Myfiles bin: once the server has that
+deletion, the app has it remove the file's encrypted data, every version of
+it, and the room it took is free again. That cannot be undone. If another
+device edits or restores the file before it hears of the deletion, the edit
+wins as always and the file is back; where its data was already removed, it
+is back without content.
 
 **Failures.** A change stays marked as unsent on the device until the server
 confirms it, so a dropped connection or a crash only means sending it again.

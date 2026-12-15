@@ -60,6 +60,12 @@ export class Synced extends EventTarget {
 
   /** Every version of an item the server has, as the core's `read` gives them. */
   async versions(id, read) {
+    const answer = await this.revisions(id)
+    return JSON.parse(core(() => read(answer)))
+  }
+
+  /** The server's answer with every version of an item, for the core to read. */
+  async revisions(id) {
     // The server gives them a page at a time, newest first. The core joins
     // the pages, so that each version can be told from the one before it
     // across a page's end; a page that failed fails the whole.
@@ -71,8 +77,7 @@ export class Synced extends EventTarget {
       const next = core(() => this.link.next_history_page_request(id, page))
       request = next === 'null' ? null : next
     }
-    const answer = core(() => this.link.combine_revision_pages(JSON.stringify(answers)))
-    return JSON.parse(core(() => read(answer)))
+    return core(() => this.link.combine_revision_pages(JSON.stringify(answers)))
   }
 
   changed() {

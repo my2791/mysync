@@ -1461,6 +1461,11 @@ impl Replica {
     pub fn empty_file_bin(&self, now: i64) -> Result<()> {
         Ok(lock(&self.0).empty_file_bin(now)?)
     }
+    /// The files deleted for good whose data the server can remove now.
+    /// Store what `drain_persist` gives after it.
+    pub fn file_removals(&self) -> Vec<String> {
+        lock(&self.0).file_removals()
+    }
     pub fn save_file(&self, id: String, patch: String, now: i64) -> Result<String> {
         let mut replica = lock(&self.0);
         let mut fields = replica.get(&id).map(|i| i.content.fields).unwrap_or_default();
@@ -2218,6 +2223,23 @@ impl Session {
     pub fn combine_history_pages(&self, responses: Vec<Response>) -> Result<Response> {
         let responses: Vec<_> = responses.into_iter().map(client::Response::from).collect();
         Ok(self.0.combine_revision_pages(&responses)?.into())
+    }
+
+    /// The requests that remove from the server the data of a file deleted
+    /// for good, one of `Replica::file_removals`. `history` is what
+    /// `sendHistory` gave for it. Send them in order, up to the first that
+    /// fails, and give the answers to `finish_file_removal`.
+    pub fn file_removal_requests(&self, replica: &Replica, id: String, history: Response) -> Result<Vec<Request>> {
+        let requests = self.0.file_removal_requests(&lock(&replica.0), &id, &history.into())?;
+        Ok(requests.into_iter().map(Request::from).collect())
+    }
+
+    /// Takes in their answers. When all are good the file is forgotten
+    /// here; otherwise it is asked again later. False when the server is
+    /// one from before it could remove data.
+    pub fn finish_file_removal(&self, replica: &Replica, id: String, responses: Vec<Response>) -> Result<bool> {
+        let responses: Vec<_> = responses.into_iter().map(client::Response::from).collect();
+        Ok(self.0.finish_file_removal(&mut lock(&replica.0), &id, &responses)?)
     }
 
     /// One fetched page, or combined pages, of a note's versions, newest first.

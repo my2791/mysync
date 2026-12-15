@@ -92,6 +92,9 @@ impl From<crate::Error> for Failure {
 
 pub type Result<T> = std::result::Result<T, Failure>;
 
+/// How many chunks one request asks the server to remove; it takes up to 1000.
+const REMOVED_AT_ONCE: usize = 500;
+
 impl Response {
     /// The body of a good answer, or what went wrong.
     pub fn ok(&self) -> Result<&str> {
@@ -607,6 +610,40 @@ impl Session {
         let body =
             serde_json::to_string(&RevisionPage { revisions, ..Default::default() }).map_err(|_| unexpected())?;
         Ok(Response { status: 200, body })
+    }
+
+    /// What to ask so that the server removes the data of a file deleted
+    /// for good, one of [`Replica::file_removals`]: its chunks, a request
+    /// for so many at a time. `history` is every version the server has of
+    /// it, pages combined, which is where the chunks of its older versions
+    /// are read from. No requests when it has none to remove. Send them in
+    /// order, up to the first that fails, and give the answers to
+    /// [`Session::finish_file_removal`].
+    pub fn file_removal_requests(&self, replica: &Replica, id: &str, history: &Response) -> Result<Vec<Request>> {
+        let revisions = history.revision_page()?.revisions;
+        let path = format!("/v1/items/{}/objects/remove", percent_encode(id));
+        let chunks = replica.file_removal_chunks(id, &revisions);
+        chunks.chunks(REMOVED_AT_ONCE).map(|digests| self.post(&path, &json!({ "digests": digests }))).collect()
+    }
+
+    /// Takes in the answers to [`Session::file_removal_requests`], all of
+    /// them or up to the first that failed. When every one is good the
+    /// file's data is gone from the server and the file is forgotten here.
+    /// Otherwise it is asked again later: an error says why, except where
+    /// the server kept the data because the file is back there (an edit
+    /// made on another device won, which the next sync brings). `false`
+    /// when the server is one from before it could remove data: asking it
+    /// again for another file is of no use until it is updated.
+    pub fn finish_file_removal(&self, replica: &mut Replica, id: &str, responses: &[Response]) -> Result<bool> {
+        for response in responses {
+            match response.status {
+                404 | 405 => return Ok(false),
+                409 => return Ok(true),
+                _ => response.ok()?,
+            };
+        }
+        replica.file_removed(id);
+        Ok(true)
     }
 
     /// One page, newest first, as the server gives it.

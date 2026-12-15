@@ -245,6 +245,17 @@ try {
   assert.equal(await page.locator('.file-tree .entry').count(),0)
   const view = page.getByLabel('View',{exact:true})
   const accept = () => page.once('dialog', dialog => dialog.accept())
+  // Encrypted chunks the server holds. A file deleted for good gives its own back.
+  const chunks = () => {
+    try {
+      return readdirSync(s3 ? join(dir,'store','objects') : storage, {recursive:true,withFileTypes:true}).filter(e => e.isFile()).length
+    } catch { return 0 }
+  }
+  const stored = async expected => {
+    for (let i = 0; chunks() !== expected && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(chunks(), expected)
+  }
+  const before = chunks()
   const trashTravel = async () => {
     await click('Options for Travel')
     accept()
@@ -266,12 +277,14 @@ try {
   accept()
   await click('Delete permanently')
   assert.equal(await page.locator('.file-tree .entry').count(),2)
+  await stored(before - 1)
   await search.fill('Travel')
   accept()
   await click('Empty bin')
   await search.fill('')
   assert.equal(await page.locator('.file-tree .entry').count(),0)
   await page.locator('.sidebar .status',{hasText:'All changes saved'}).waitFor()
+  await stored(before - 2)
   await page.reload()
   await view.selectOption('Recycle bin')
   await page.getByText('Nothing here yet.').waitFor()

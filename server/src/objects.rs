@@ -1,5 +1,6 @@
 //! Only the authenticated account and the digest of the ciphertext enter a path.
-//! No delete operation: old revisions and backup snapshots may still use a chunk.
+//! A chunk goes only when a device asks for it, for a file it deleted for good
+//! (`remove`). Backup snapshots keep theirs.
 use super::*;
 use axum::body::Bytes;
 use mysync_core::files::{digest, CHUNK};
@@ -8,7 +9,15 @@ use std::process::{Command, Stdio};
 use std::{fs, path::PathBuf};
 
 pub(super) const LIMIT: usize = CHUNK + 41;
+/// The most chunks one request may ask to have removed, and the room its
+/// list of them takes.
+pub(super) const REMOVED_AT_ONCE: usize = 1000;
+pub(super) const REMOVAL_LIMIT: usize = 128 * 1024;
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+/// Chunks are removed while none is on its way in or out: one that is
+/// written and one that is removed must not be the same chunk half done,
+/// noted as stored and gone from where it is kept.
+static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 enum Backend {
     Disk(PathBuf),
@@ -86,6 +95,72 @@ impl Backend {
         }
         Ok(())
     }
+    /// Removes an account's chunks. One that is not there is no error: it
+    /// went with an earlier request whose answer got lost.
+    fn remove(&self, user: i64, digests: &[String]) -> io::Result<()> {
+        match self {
+            Self::Disk(root) => {
+                let mut failure = None;
+                for digest in digests {
+                    match fs::remove_file(root.join(format!("{user}/{digest}"))) {
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => failure = Some(e),
+                        _ => {}
+                    }
+                }
+                failure.map_or(Ok(()), Err)
+            }
+            Self::Remote(remote) => {
+                // One rclone for all of them: it looks up each name it is
+                // given and passes over those that are not there.
+                let mut cmd = rclone("delete", &format!("{remote}/{user}"));
+                let mut child = cmd.args(["--files-from", "-"]).stdin(Stdio::piped()).spawn()?;
+                let result = child.stdin.take().unwrap().write_all(digests.join("\n").as_bytes());
+                let status = child.wait()?;
+                result?;
+                if !status.success() {
+                    return Err(io::Error::other("object removal failed"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct Removal {
+    digests: Vec<String>,
+}
+
+/// Removes chunks of a file that was deleted for good: `id` is the file's
+/// item, `digests` its chunks, as only a device can tell. Refused (409)
+/// while the item is live here: an edit made on another device brought it
+/// back, and it keeps its data. What an account stores gets smaller by it.
+pub(super) async fn remove(
+    State(app): State<App>,
+    SignedIn(user): SignedIn,
+    Path(id): Path<String>,
+    Json(removal): Json<Removal>,
+) -> ApiResult {
+    let digests = removal.digests;
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    if digests.len() > REMOVED_AT_ONCE || digests.iter().any(|d| d.len() != 64 || !d.bytes().all(hex)) {
+        return Err(StoreError::Invalid("invalid digests"));
+    }
+    let store = configured()?;
+    tokio::task::spawn_blocking(move || {
+        let _gate = GATE.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The chunks are forgotten first and removed second: one that is
+        // listed and not there would stop the backups, one that is there
+        // and not listed only waits for the device to ask again.
+        if !app.store.forget_objects(user, &id, &digests)? {
+            let body = json!({ "error": "this file is not deleted; its data is kept" });
+            return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+        }
+        store.remove(user, &digests).map_err(failed)?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
+    .await
+    .map_err(failed)?
 }
 
 pub(super) async fn upload(
@@ -113,6 +188,7 @@ async fn transfer(app: App, user: i64, hash: String, upload: Option<Bytes>) -> A
     let Ok(permit) = SLOTS.try_acquire() else { return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response()) };
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _gate = GATE.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = format!("{user}/{hash}");
         let known = app.store.has_object(user, &hash)?;
         // The room for a new chunk is taken before it is written anywhere,

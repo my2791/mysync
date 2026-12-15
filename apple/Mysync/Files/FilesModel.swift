@@ -28,9 +28,54 @@ final class FilesModel: SyncedModel {
 
     private static func key(_ parent: String, _ name: String) -> String { parent + "/" + name }
 
+    /// The server is being asked to remove the data of files deleted for good.
+    private var removing = false
+    /// Not asked again before this: it failed, or cannot remove data yet.
+    private var removeAfter = Date.distantPast
+
     override func synced(_ outcome: SyncOutcome) {
         if outcome.pushed > 0 || !outcome.changed.isEmpty {
             NSFileProviderManager(for: FilesDomain.domain(info))?.signalEnumerator(for: .workingSet) { _ in }
+        }
+        if !outcome.more { removeDeleted() }
+    }
+
+    /// The server keeps a file's encrypted data until a device names the
+    /// chunks, which only a device can read. It is asked once it has the
+    /// deletion: an edit made on another device wins over a deletion, and
+    /// then the file keeps its data. The web apps' counterpart is
+    /// `removeDeleted` in app-web/src/files/files.js.
+    private func removeDeleted() {
+        guard !removing, Date() >= removeAfter else { return }
+        let ids = replica.fileRemovals()
+        guard !ids.isEmpty else {
+            keep()
+            return
+        }
+        removing = true
+        let (replica, session) = (replica, session)
+        Task {
+            do {
+                for id in ids {
+                    let history = try await sendHistory(session, id: id)
+                    var answers: [MysyncCore.Response] = []
+                    for request in try session.fileRemovalRequests(replica: replica, id: id, history: history) {
+                        let answer = await send(request)
+                        answers.append(answer)
+                        if answer.status != 204 { break }
+                    }
+                    // A server from before it could remove data: left until the app is opened again.
+                    if try !session.finishFileRemoval(replica: replica, id: id, responses: answers) {
+                        removeAfter = .distantFuture
+                        break
+                    }
+                }
+            } catch {
+                // Unreachable or failing: the files stay listed for a later try.
+                removeAfter = Date().addingTimeInterval(5 * 60)
+            }
+            removing = false
+            keep()
         }
     }
 

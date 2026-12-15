@@ -113,6 +113,10 @@ fn routes(app: App, origins: &[String]) -> Router {
             "/v1/objects/{hash}",
             get(objects::download).post(objects::upload).layer(DefaultBodyLimit::max(objects::LIMIT)),
         )
+        .route(
+            "/v1/items/{id}/objects/remove",
+            post(objects::remove).layer(DefaultBodyLimit::max(objects::REMOVAL_LIMIT)),
+        )
         .layer(DefaultBodyLimit::max(MAX_SMALL_BODY))
         .layer(cors)
         .with_state(app)

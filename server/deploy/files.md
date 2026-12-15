@@ -21,7 +21,10 @@ Configure exactly one of the following in the server environment.
   endpoint and region from the console. Set `RCLONE_CONFIG` to the service's
   private configuration file and `MYSYNC_OBJECTS_REMOTE=hetzner:YOUR-BUCKET/objects`.
   Use a dedicated empty prefix for this database. Grant only the required
-  read, write and listing access. No public bucket or browser S3 keys are needed.
+  read, write, listing and delete access. Without delete access everything
+  else works, but files deleted for good keep their chunks in the bucket and
+  the server logs a failed removal each time an app asks again.
+  No public bucket or browser S3 keys are needed.
 
 Without either setting object transfers fail. The rest of the suite can
 still sync. Do not switch prefixes without copying and verifying the objects.
@@ -113,11 +116,19 @@ all newer files have been reconciled.
   An existing file of the same name must be moved or renamed first.
 - Keep the app open during transfers. Transient chunk failures retry up to
   three times. After interruption restart the transfer from the beginning.
-  There is no automatic cleanup and, unless you set one, no limit on what
-  an account stores: see "Storage limits" in the [server guide](README.md).
+  Chunks go only when a file is deleted for good from the bin, and, unless
+  you set one, there is no limit on what an account stores: see "Storage
+  limits" in the [server guide](README.md).
   Limit registration to trusted users and configure billing alerts.
 - Version history covers synced revisions. Binning retains all versions.
-  Move children out of folders before binning. No automatic permanent deletion.
+  Nothing is deleted for good automatically. Deleting a file from the bin,
+  or emptying the bin, removes the chunks of all its versions from primary
+  storage once the deletion has synced, and frees their room in a storage
+  limit. This needs a server and clients from this version on; with an older
+  server the chunks stay. Chunks shared with a file that still exists (a
+  conflict copy) stay. Encrypted records of the deleted file remain in the
+  database, and backup snapshots keep the chunks they already hold, so
+  restoring a snapshot together with its objects brings such a file back.
 - Offline caches hold the selected version's encrypted bytes. Browser eviction,
   sign-out or a new file version can require another download. Keep originals
   until a recovery drill succeeds.

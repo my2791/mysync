@@ -1,5 +1,5 @@
 import { FileUpload, FileDownload } from '../core/mysync_core.js'
-import { encrypted } from '../api.js'
+import { core, encrypted, send } from '../api.js'
 
 export const bufferLimit = 32 * 1024 * 1024
 const chunk = 4 * 1024 * 1024
@@ -46,6 +46,40 @@ export class Files {
     if (this.stopped) throw Error('Session ended')
     this.replica.empty_file_bin(Date.now())
     this.model.changed()
+  }
+
+  // The server keeps a file's encrypted data until a device names the
+  // chunks, which only a device can read. Ask once it has the deletion: an
+  // edit made on another device wins over a deletion, and keeps the data.
+  async removeDeleted() {
+    if (this.removing || this.stopped || Date.now() < (this.removeAfter ?? 0)) return
+    this.removing = true
+    try {
+      for (const id of JSON.parse(this.replica.file_removals())) {
+        const history = await this.model.revisions(id)
+        const link = this.model.link
+        const requests = JSON.parse(core(() => link.file_removal_requests(this.replica, id, history)))
+        const answers = []
+        for (const request of requests) {
+          if (this.stopped) return
+          const answer = await send(JSON.stringify(request))
+          answers.push(answer)
+          if (JSON.parse(answer).status !== 204) break
+        }
+        if (this.stopped) return
+        // A server from before it could remove data: leave it until the app is opened again.
+        if (!core(() => link.finish_file_removal(this.replica, id, JSON.stringify(answers)))) {
+          this.removeAfter = Infinity
+          return
+        }
+      }
+    } catch {
+      // Unreachable or failing: the files stay listed for a later try.
+      this.removeAfter = Date.now() + 5 * 60 * 1000
+    } finally {
+      this.removing = false
+      if (!this.stopped) this.model.persist()
+    }
   }
 
   history(id) {

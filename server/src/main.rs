@@ -31,8 +31,9 @@ Settings (environment variables):
   MYSYNC_ACCOUNT_QUOTA the most one account may store, such as 50G
   MYSYNC_SERVER_QUOTA  the most all accounts together may store
                        (bytes, or with K, M, G or T; default: no limit.
-                       Nothing is ever removed: an account that is full
-                       stops syncing until its limit is raised)
+                       Only files deleted for good make room: an account
+                       that is full stops syncing until then, or until
+                       its limit is raised)
   MYSYNC_REGISTRATION  who may create an account:
                          first   only while there is no account yet
                          open    anyone who can reach the server

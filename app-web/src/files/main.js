@@ -497,6 +497,7 @@ async function openFiles(session) {
   model.addEventListener('change', changed)
   model.addEventListener('status', pending)
   model.addEventListener('synced', changed)
+  model.addEventListener('synced', event => { if (!event.detail?.more) library.removeDeleted() })
   model.addEventListener('fetching', render)
   model.addEventListener('signedout', async () => { await close(); leaveSignedOut(app, session) })
   window.addEventListener('beforeunload', event => { if (busy) event.preventDefault() })

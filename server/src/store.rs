@@ -72,8 +72,9 @@ pub struct Store {
 
 /// How much may be stored, in bytes: by one account, and by all together.
 /// `None` is no limit, which is how a server starts unless it is told
-/// otherwise: nothing is ever removed, so an account that reached a limit
-/// nobody chose for it would stop syncing until somebody raised it.
+/// otherwise: nothing is removed but the chunks of files deleted for good,
+/// so an account that reached a limit nobody chose for it would stop
+/// syncing until somebody raised it.
 ///
 /// What counts is what the server keeps for good: every version of every
 /// item, the current ones a second time, the files' chunks, and `ROW_BYTES`
@@ -215,6 +216,45 @@ impl Store {
         }
         added?;
         Ok(())
+    }
+
+    /// Forgets chunks of a file that was deleted for good, and gives the
+    /// account their room back. Only for an item no device holds: one that
+    /// is deleted here, or that never came. For one that is live nothing is
+    /// done and the answer is `false`: an edit made on another device
+    /// brought the file back, and it keeps its data.
+    pub(crate) fn forget_objects(&self, user: i64, item: &str, digests: &[String]) -> Result<bool> {
+        let mut freed = 0u64;
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let live: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE user_id=?1 AND id=?2 AND deleted=0)",
+                params![user, item],
+                |r| r.get(0),
+            )?;
+            if live {
+                return Ok(false);
+            }
+            for digest in digests {
+                let bytes: Option<u64> = tx
+                    .query_row(
+                        "SELECT bytes FROM file_objects WHERE user_id=?1 AND digest=?2",
+                        params![user, digest],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(bytes) = bytes {
+                    tx.execute("DELETE FROM file_objects WHERE user_id=?1 AND digest=?2", params![user, digest])?;
+                    freed = freed.saturating_add(bytes).saturating_add(ROW_BYTES);
+                }
+            }
+            tx.commit()?;
+        }
+        if self.limits.any() {
+            self.refund(user, freed);
+        }
+        Ok(true)
     }
 
     /// Takes the room for a chunk of `size` bytes out of what the account
