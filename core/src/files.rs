@@ -233,6 +233,13 @@ impl Replica {
     /// has taken the deletion, or the file never left this device. One that
     /// is back, because an edit made on another device won over the
     /// deletion, keeps its data and is forgotten here.
+    ///
+    /// None while a file here is changed or deleted and the server has not
+    /// confirmed it (`unsent_files`). Which chunks are in use is read from
+    /// the files as they are here, and the server's version of such a file
+    /// is another: a file whose content was replaced here still has its
+    /// old chunks as its current version there, for every other device,
+    /// until the replacement has synced. They wait for that sync.
     pub fn file_removals(&mut self) -> Vec<String> {
         let ids: Vec<String> = self.removals().keys().cloned().collect();
         let mut ready = Vec::new();
@@ -242,6 +249,9 @@ impl Replica {
                 Presence::Leaving => {}
                 Presence::Gone => ready.push(id),
             }
+        }
+        if self.unsent_files() {
+            ready.clear();
         }
         ready
     }
@@ -428,14 +438,26 @@ mod tests {
         let page = RevisionPage { revisions: history(&server, &id), ..Default::default() };
         let answer = |status: u16| Response { status, body: String::new() };
         let pages = Response { status: 200, body: serde_json::to_string(&page).unwrap() };
-        let requests = session.file_removal_requests(&r, &id, &pages).unwrap();
+        let requests = session.file_removal_requests(&mut r, &id, &pages).unwrap();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].url.ends_with(&format!("/v1/items/{id}/objects/remove")));
         assert_eq!(
             serde_json::from_str::<Value>(requests[0].body.as_ref().unwrap()).unwrap(),
             json!({"digests": both, "seen": server.seq, "epoch": ""})
         );
-        assert!(session.file_removal_requests(&r, &id, &answer(500)).is_err());
+        assert!(session.file_removal_requests(&mut r, &id, &answer(500)).is_err());
+        // While a file is changed here and not yet synced, what is in use
+        // on the server cannot be read off this device: nothing is asked,
+        // also when the change came while the history was fetched, and the
+        // file stays listed for later.
+        let (other, _) = data(b"other");
+        let unsynced = r.save_file("", file(&other, false), 3).unwrap();
+        assert!(r.file_removals().is_empty());
+        assert!(session.file_removal_requests(&mut r, &id, &pages).unwrap().is_empty());
+        assert_eq!(session.finish_file_removal(&mut r, &id, &[]), Ok(true));
+        r.delete(&unsynced, 3).unwrap();
+        assert_eq!(r.file_removals(), [id.as_str()]);
+        assert_eq!(session.file_removal_requests(&mut r, &id, &pages).unwrap().len(), 1);
         // A server from before, one that fails and one that has the file
         // back: the file is asked about again later.
         assert_eq!(session.finish_file_removal(&mut r, &id, &[answer(404)]), Ok(false));
@@ -501,8 +523,9 @@ mod tests {
         // While the second is live it keeps the chunk.
         assert!(r.file_removal_chunks(&first, &history(&server, &first)).is_empty());
         // Deleted here, it may still come back: the server has not heard.
+        // Nothing is asked for meanwhile, and the chunk would not be named.
         r.delete_binned_file(&second, 3).unwrap();
-        assert_eq!(r.file_removals(), [first.as_str()]);
+        assert!(r.file_removals().is_empty());
         assert!(r.file_removal_chunks(&first, &history(&server, &first)).is_empty());
         // The server has both deletions. The chunk is left to the request
         // of the file that is asked about last.
@@ -532,14 +555,15 @@ mod tests {
         peer.save_file(&second, renamed, 3).unwrap();
         sync(&mut peer, &mut server);
         r.delete_binned_file(&second, 4).unwrap();
-        // The first file's request goes out while the second's fate is open.
-        assert_eq!(r.file_removals(), [first.as_str()]);
-        assert!(r.file_removal_chunks(&first, &history(&server, &first)).is_empty());
-        r.file_removed(&first);
+        // The first file waits while the second's fate is open.
+        assert!(r.file_removals().is_empty());
         sync(&mut r, &mut server);
         let survivor = r.get(&second).unwrap().content;
         assert_eq!(survivor.fields["name"], "kept");
         assert_eq!(chunks(&survivor.fields).collect::<Vec<_>>(), [chunk.as_str()]);
+        assert_eq!(r.file_removals(), [first.as_str()]);
+        assert!(r.file_removal_chunks(&first, &history(&server, &first)).is_empty());
+        r.file_removed(&first);
         assert!(r.file_removals().is_empty());
     }
 

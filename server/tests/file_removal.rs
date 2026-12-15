@@ -418,6 +418,79 @@ async fn a_file_restored_on_another_device_keeps_the_chunk_it_shares() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+// Two files share a chunk again, and one is deleted for good. While the
+// device fetches that file's history, the other file's content is replaced
+// on the device, and the replacement has not synced. By what the device
+// shows, the shared chunk is nobody's now. On the server it is still the
+// current version of the other file, the one every other device reads.
+#[tokio::test]
+async fn a_file_replaced_on_the_device_keeps_its_chunk_until_the_replacement_has_synced() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let dir = objects("replaced");
+    let store = Arc::new(Store::in_memory(Registration::Open).unwrap());
+    let app = mysync_server::router(store.clone(), &[]);
+    send(&app, client::register_request(SERVER, "ann", "a long password").unwrap()).await.ok().unwrap();
+    let (laptop, mut on_laptop) = device(&app, "ann", "a long password").await;
+    let (phone, mut on_phone) = device(&app, "ann", "a long password").await;
+
+    let content = |fill: u8| {
+        let mut manifest = Manifest::new(1000, String::new()).unwrap();
+        let sealed = manifest.push(&chunk(fill)).unwrap();
+        (manifest.chunks[0].clone(), manifest, sealed)
+    };
+    let file = |name: &str, data: &Manifest, trashed: bool| {
+        let mut fields = json!({ "name": name, "folder": false, "parent": "", "data": data });
+        if trashed {
+            fields["trashed"] = json!(1);
+        }
+        fields.as_object().unwrap().clone()
+    };
+    let stored = |hash: &String| {
+        let (app, path, token) = (app.clone(), object(hash), phone.token.clone());
+        async move { call(&app, "GET", &path, &token, vec![]).await.0 }
+    };
+    let (shared, old, sealed) = content(1);
+    assert_eq!(call(&app, "POST", &object(&shared), &laptop.token, sealed).await.0, StatusCode::NO_CONTENT);
+    let gone = on_laptop.save_file("", file("gone", &old, true), 1).unwrap();
+    let kept = on_laptop.save_file("", file("kept", &old, false), 1).unwrap();
+    sync(&app, &laptop, &mut on_laptop).await;
+    on_laptop.delete_binned_file(&gone, 2).unwrap();
+    sync(&app, &laptop, &mut on_laptop).await;
+    sync(&app, &phone, &mut on_phone).await;
+    assert_eq!(on_laptop.file_removals(), [gone.as_str()]);
+
+    // The cleanup has begun: the deleted file's history is on its way.
+    // Meanwhile the other file gets new content, on this device only.
+    let history = send(&app, laptop.history_request(&gone)).await;
+    let (new_chunk, new, sealed) = content(2);
+    assert_eq!(call(&app, "POST", &object(&new_chunk), &laptop.token, sealed).await.0, StatusCode::NO_CONTENT);
+    on_laptop.save_file(&kept, file("kept", &new, false), 3).unwrap();
+    // With the history in hand, nothing is asked of the server, and the
+    // file stays put down to be asked about later.
+    let requests = laptop.file_removal_requests(&mut on_laptop, &gone, &history).unwrap();
+    assert!(requests.is_empty(), "the device asked to remove a chunk of a version the server still has");
+    assert_eq!(laptop.finish_file_removal(&mut on_laptop, &gone, &[]), Ok(true));
+    assert!(on_laptop.file_removals().is_empty());
+    assert_eq!(remove_deleted(&app, &laptop, &mut on_laptop).await, [] as [u16; 0]);
+    // The phone reads the file as the server has it.
+    let on_server = on_phone.get(&kept).unwrap().content.fields["data"]["chunks"][0].clone();
+    assert_eq!(on_server, shared.as_str());
+    assert_eq!(stored(&shared).await, StatusCode::OK);
+
+    // Once the replacement has synced, the old chunk is no file's current
+    // version, and the cleanup takes it.
+    sync(&app, &laptop, &mut on_laptop).await;
+    assert_eq!(on_laptop.file_removals(), [gone.as_str()]);
+    assert_eq!(remove_deleted(&app, &laptop, &mut on_laptop).await, [204]);
+    assert!(on_laptop.file_removals().is_empty());
+    assert_eq!(stored(&shared).await, StatusCode::NOT_FOUND);
+    sync(&app, &phone, &mut on_phone).await;
+    let on_server = on_phone.get(&kept).unwrap().content.fields["data"]["chunks"][0].clone();
+    assert_eq!(on_server, new_chunk.as_str());
+    assert_eq!(stored(&new_chunk).await, StatusCode::OK);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // The storage takes its time over one account's removal: an rclone that
 // does not come back. Nobody else waits for it. Only an upload of the very
 // chunk that is being removed is told to come again.

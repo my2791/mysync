@@ -241,8 +241,8 @@ impl Session {
     /// The requests that remove from the server the data of a file deleted
     /// for good, as a JSON array; `history` is the combined answer of
     /// `history_request` and its pages.
-    pub fn file_removal_requests(&self, replica: &Replica, id: &str, history: &str) -> JsResult<String> {
-        sent(self.0.file_removal_requests(&replica.0, id, &answer(history)?))
+    pub fn file_removal_requests(&self, replica: &mut Replica, id: &str, history: &str) -> JsResult<String> {
+        sent(self.0.file_removal_requests(&mut replica.0, id, &answer(history)?))
     }
 
     /// Takes in their answers, a JSON array of them as `send` gave them.

@@ -627,8 +627,20 @@ impl Session {
     /// (`seen`), and the server removes nothing if the account has changed
     /// since. Build the requests after a sync that left nothing to fetch,
     /// and send them at once.
-    pub fn file_removal_requests(&self, replica: &Replica, id: &str, history: &Response) -> Result<Vec<Request>> {
+    ///
+    /// The same reading is no good while a file is changed or deleted here
+    /// and not yet synced, which may have happened while `history` was
+    /// fetched: the server still has that file's version from before, and
+    /// the chunks it uses. Then there are no requests either, and the file
+    /// stays listed for after the next sync: hand the (empty) answers to
+    /// [`Session::finish_file_removal`] as always, it knows.
+    pub fn file_removal_requests(&self, replica: &mut Replica, id: &str, history: &Response) -> Result<Vec<Request>> {
         let revisions = history.revision_page()?.revisions;
+        let unsent = replica.unsent_files();
+        replica.put_off_removal(id, unsent);
+        if unsent {
+            return Ok(Vec::new());
+        }
         let path = format!("/v1/items/{}/objects/remove", percent_encode(id));
         let chunks = replica.file_removal_chunks(id, &revisions);
         let (seen, epoch) = replica.seen();
@@ -647,6 +659,10 @@ impl Session {
     /// before it could remove data: asking it again for another file is of
     /// no use until it is updated.
     pub fn finish_file_removal(&self, replica: &mut Replica, id: &str, responses: &[Response]) -> Result<bool> {
+        // Nothing was asked, because it could not be: see `file_removal_requests`.
+        if replica.take_put_off_removal(id) {
+            return Ok(true);
+        }
         for response in responses {
             match response.status {
                 404 | 405 => return Ok(false),

@@ -135,7 +135,10 @@ all newer files have been reconciled.
   nobody's, and the server takes its word only if that device has seen
   every change of the account: when another device has changed anything
   since (it may have restored a file that shares a chunk), the server
-  refuses, and the app asks again after its next sync. Encrypted records of the deleted file remain in the
+  refuses, and the app asks again after its next sync. For the same reason
+  the app asks for nothing while a file change of its own has not synced
+  yet (a replaced file still has its old chunks as its current version on
+  the server); removal follows the sync that sends it. Encrypted records of the deleted file remain in the
   database, and backup snapshots keep the chunks they already hold, so
   restoring a snapshot together with its objects brings such a file back.
   A chunk is gone for the account at once. It leaves primary storage, and

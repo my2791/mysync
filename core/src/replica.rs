@@ -203,6 +203,9 @@ pub struct Replica {
     /// until the server has removed them; see `files`.
     removals: BTreeMap<String, Vec<String>>,
     removals_touched: BTreeSet<String>,
+    /// Files whose removal was put off the last time it was prepared; see
+    /// `put_off_removal`. Not kept.
+    removals_put_off: BTreeSet<String>,
     pending: Option<BTreeMap<String, Pushed>>,
     touched: BTreeSet<String>,
     meta_touched: bool,
@@ -238,6 +241,7 @@ impl Replica {
             entries: BTreeMap::new(),
             removals: BTreeMap::new(),
             removals_touched: BTreeSet::new(),
+            removals_put_off: BTreeSet::new(),
             pending: None,
             touched: BTreeSet::new(),
             meta_touched: false,
@@ -392,6 +396,31 @@ impl Replica {
     /// sync, and the name of the database that answered it.
     pub(crate) fn seen(&self) -> (u64, &str) {
         (self.cursor, &self.epoch)
+    }
+
+    /// Whether a file here is not as the server has it: changed or deleted
+    /// on this device, and not yet confirmed by the server. What the server
+    /// has of such a file, and with it the chunks its version there uses,
+    /// is not what this device shows.
+    pub(crate) fn unsent_files(&self) -> bool {
+        self.entries.values().any(|entry| entry.dirty && entry.content.kind == "file")
+    }
+
+    /// Notes that the removal of a file's data was prepared and found not
+    /// to be safe to ask for now (`true`), so that no requests were made
+    /// for it: their absence then does not mean that nothing is left to
+    /// remove. `false` takes the note back.
+    pub(crate) fn put_off_removal(&mut self, id: &str, put_off: bool) {
+        if put_off {
+            self.removals_put_off.insert(id.into());
+        } else {
+            self.removals_put_off.remove(id);
+        }
+    }
+
+    /// Whether the file's removal was put off, which this call forgets.
+    pub(crate) fn take_put_off_removal(&mut self, id: &str) -> bool {
+        self.removals_put_off.remove(id)
     }
 
     /// The files deleted for good whose chunks the server may still have.

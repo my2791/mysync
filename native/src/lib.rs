@@ -2230,7 +2230,7 @@ impl Session {
     /// `sendHistory` gave for it. Send them in order, up to the first that
     /// fails, and give the answers to `finish_file_removal`.
     pub fn file_removal_requests(&self, replica: &Replica, id: String, history: Response) -> Result<Vec<Request>> {
-        let requests = self.0.file_removal_requests(&lock(&replica.0), &id, &history.into())?;
+        let requests = self.0.file_removal_requests(&mut lock(&replica.0), &id, &history.into())?;
         Ok(requests.into_iter().map(Request::from).collect())
     }
 
