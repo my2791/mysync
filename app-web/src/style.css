@@ -197,6 +197,34 @@ dialog.history > .hint { padding: 1rem; }
 }
 dialog.settings a { color: var(--accent); }
 
+dialog.attachments { width: min(36rem, calc(100vw - 2rem)); height: min(38rem, calc(100dvh - 2rem)); }
+dialog.attachments[open] { display: flex; flex-direction: column; }
+dialog.attachments .bar { padding: .8rem 1rem 0; border: 0; font-size: 1.1rem; }
+.attachments .bar button { border: 0; color: var(--accent); padding: .3rem 0 .3rem .6rem; font-size: .9rem; }
+.attachments .tools { display: flex; gap: .6rem; padding: .75rem 1rem 1rem; }
+.attachments input[type=search] { flex: 1; }
+.attachments .hint { padding: 1rem; overflow-wrap: anywhere; }
+.attachments > .hint { padding-top: 0; }
+.attachments > .hint:empty { display: none; }
+.attachments .results { overflow-y: auto; overscroll-behavior: contain; }
+.attachments h3 {
+  display: flex; align-items: baseline; justify-content: space-between; margin: 0; padding: .4rem 1rem;
+  background: var(--panel); color: var(--muted); font-size: .8rem; font-weight: 600;
+}
+.attachments ul { list-style: none; margin: 0; padding: 0 1rem; }
+.attachments li { display: flex; align-items: center; gap: .75rem; }
+.attachments li + li { border-top: 1px solid var(--line); }
+dialog.attachments li a {
+  flex: 1; min-width: 0; padding: .55rem 0; color: var(--text); font-size: .95rem;
+  font-weight: 500; line-height: 1.35; text-decoration: none; overflow-wrap: anywhere; white-space: pre-wrap;
+}
+.attachments li a:hover span { text-decoration: underline; }
+.attachments small { display: block; margin-top: .12rem; color: var(--muted); font-weight: 400; font-size: .8rem; }
+.attachments li button { flex: none; min-width: 4.6rem; padding: .45rem .6rem; font-size: .875rem; color: var(--accent); }
+.attachments .attached button { color: var(--muted); }
+.attachments li button:hover { background: var(--panel); }
+.attachments .more { width: 100%; padding: .75rem; border: 0; color: var(--accent); font-size: .9rem; }
+
 /* Scrollbars: slim, quiet, and with a place of their own so that they never cover what is in the list. */
 * { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent; }
 @supports selector(::-webkit-scrollbar) {
