@@ -253,10 +253,18 @@ impl Replica {
     ///
     /// Another file counts for as long as it can still be there: while it
     /// is live, while it is deleted here and the server has not taken the
-    /// deletion, and while it waits for its own chunks to be removed. The
-    /// server checks a request against the one file it names, so a shared
-    /// chunk goes only with the request of the last file that used it, and
-    /// not at all if an edit made on another device brings that file back.
+    /// deletion, and while it waits for its own chunks to be removed. So a
+    /// shared chunk goes only with the request of the last file that used
+    /// it, and not at all if an edit made on another device brings one of
+    /// them back.
+    ///
+    /// That last part this device cannot see for itself: a file it knows
+    /// as gone may be back on the server since its last sync. The request
+    /// therefore says how far the device has followed the server, and the
+    /// server removes nothing if the account has changed since: see
+    /// [`crate::client::Session::file_removal_requests`]. Only the version
+    /// a file is at counts as in use; an older version of a file that is
+    /// still there does not hold on to a chunk it shared with this one.
     pub fn file_removal_chunks(&self, id: &str, revisions: &[Revision]) -> Vec<String> {
         let mut found: BTreeSet<String> = self.removals().get(id).into_iter().flatten().cloned().collect();
         for revision in revisions.iter().filter(|revision| !revision.deleted) {
@@ -425,7 +433,7 @@ mod tests {
         assert!(requests[0].url.ends_with(&format!("/v1/items/{id}/objects/remove")));
         assert_eq!(
             serde_json::from_str::<Value>(requests[0].body.as_ref().unwrap()).unwrap(),
-            json!({"digests": both})
+            json!({"digests": both, "seen": server.seq, "epoch": ""})
         );
         assert!(session.file_removal_requests(&r, &id, &answer(500)).is_err());
         // A server from before, one that fails and one that has the file
@@ -468,8 +476,10 @@ mod tests {
     }
 
     // Two files share a chunk, as a file and the copy kept of it after a
-    // conflict do. The server checks a request against the one file it is
-    // for, so the chunk must not be named while the other file may be there.
+    // conflict do. The chunk must not be named while the other file may be
+    // there. (That it is not removed either when the other file comes back
+    // on the server unknown to this device is the server's to see to: the
+    // request says what the device has seen. The server's tests have it.)
     #[test]
     fn a_shared_chunk_goes_only_with_the_last_file_that_uses_it() {
         let key = [1; 32];

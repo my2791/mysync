@@ -619,21 +619,33 @@ impl Session {
     /// are read from. No requests when it has none to remove. Send them in
     /// order, up to the first that fails, and give the answers to
     /// [`Session::finish_file_removal`].
+    ///
+    /// Which chunks no other file uses is this device's reading, and only
+    /// as good as what it knows: a file that shares one may be back on the
+    /// server, restored on another device, without this one having heard.
+    /// So each request says how far the device has followed the server
+    /// (`seen`), and the server removes nothing if the account has changed
+    /// since. Build the requests after a sync that left nothing to fetch,
+    /// and send them at once.
     pub fn file_removal_requests(&self, replica: &Replica, id: &str, history: &Response) -> Result<Vec<Request>> {
         let revisions = history.revision_page()?.revisions;
         let path = format!("/v1/items/{}/objects/remove", percent_encode(id));
         let chunks = replica.file_removal_chunks(id, &revisions);
-        chunks.chunks(REMOVED_AT_ONCE).map(|digests| self.post(&path, &json!({ "digests": digests }))).collect()
+        let (seen, epoch) = replica.seen();
+        let request =
+            |digests: &[String]| self.post(&path, &json!({ "digests": digests, "seen": seen, "epoch": epoch }));
+        chunks.chunks(REMOVED_AT_ONCE).map(request).collect()
     }
 
     /// Takes in the answers to [`Session::file_removal_requests`], all of
     /// them or up to the first that failed. When every one is good the
     /// file's data is gone from the server and the file is forgotten here.
     /// Otherwise it is asked again later: an error says why, except where
-    /// the server kept the data because the file is back there (an edit
-    /// made on another device won, which the next sync brings). `false`
-    /// when the server is one from before it could remove data: asking it
-    /// again for another file is of no use until it is updated.
+    /// the server kept the data because this device is behind (409): the
+    /// file is back there, or something else changed, on another device,
+    /// which the next sync brings. `false` when the server is one from
+    /// before it could remove data: asking it again for another file is of
+    /// no use until it is updated.
     pub fn finish_file_removal(&self, replica: &mut Replica, id: &str, responses: &[Response]) -> Result<bool> {
         for response in responses {
             match response.status {

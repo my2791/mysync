@@ -128,7 +128,14 @@ all newer files have been reconciled.
   storage once the deletion has synced, and frees their room in a storage
   limit. This needs a server and clients from this version on; with an older
   server the chunks stay. Chunks shared with a file that still exists (a
-  conflict copy) stay. Encrypted records of the deleted file remain in the
+  conflict copy) stay; an older version of a file that still exists does
+  not keep them, so after a conflict copy is deleted for good the version
+  of the original it was a copy of can no longer be opened from its
+  history. The device that deleted the file decides which chunks are
+  nobody's, and the server takes its word only if that device has seen
+  every change of the account: when another device has changed anything
+  since (it may have restored a file that shares a chunk), the server
+  refuses, and the app asks again after its next sync. Encrypted records of the deleted file remain in the
   database, and backup snapshots keep the chunks they already hold, so
   restoring a snapshot together with its objects brings such a file back.
   A chunk is gone for the account at once. It leaves primary storage, and
@@ -136,7 +143,8 @@ all newer files have been reconciled.
   backup may still be copying (for six hours after `mysync backup` made its
   database copy) a chunk that copy lists is kept, so the snapshot stays
   whole; a backup that runs longer than that can fail on such a chunk and
-  succeeds on its next run.
+  succeeds on its next run. A slow storage delays only the removal: other
+  transfers go on meanwhile.
 - Offline caches hold the selected version's encrypted bytes. Browser eviction,
   sign-out or a new file version can require another download. Keep originals
   until a recovery drill succeeds.

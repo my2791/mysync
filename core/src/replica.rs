@@ -388,6 +388,12 @@ impl Replica {
         }
     }
 
+    /// How far this device has followed the server: the cursor of the last
+    /// sync, and the name of the database that answered it.
+    pub(crate) fn seen(&self) -> (u64, &str) {
+        (self.cursor, &self.epoch)
+    }
+
     /// The files deleted for good whose chunks the server may still have.
     pub(crate) fn removals(&self) -> &BTreeMap<String, Vec<String>> {
         &self.removals

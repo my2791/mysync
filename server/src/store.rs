@@ -58,6 +58,16 @@ pub enum Registration {
     Closed,
 }
 
+/// What became of a request to remove chunks; see `Store::queue_removals`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Queued {
+    Done,
+    /// The file is not deleted.
+    Live,
+    /// The account has changed since the device last synced.
+    Behind,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     registration: Registration,
@@ -246,11 +256,26 @@ impl Store {
     /// Takes chunks of a file that was deleted for good off the account's
     /// list and puts them down to be removed from where they are kept
     /// (`due_removals`). They count toward a limit until they are really
-    /// gone. Only for an item no device holds: one that is deleted here, or
-    /// that never came. For one that is live nothing is done and the answer
-    /// is `false`: an edit made on another device brought the file back,
-    /// and it keeps its data.
-    pub(crate) fn queue_removals(&self, user: i64, item: &str, digests: &[String]) -> Result<bool> {
+    /// gone.
+    ///
+    /// Which chunks a file has, and that no other file uses them, is the
+    /// device's reading: the server cannot tell. So nothing is done unless
+    /// the device has followed the account to this very moment: `seen` is
+    /// its sync cursor and `epoch` the database it got it from. If anything
+    /// has changed since, a file that shares one of the chunks may be back,
+    /// restored on another device, and the device has to sync and look
+    /// again (`Behind`). Checked and done in one transaction, as a sync is:
+    /// no change slips in between. Likewise for an item that is live
+    /// (`Live`): only one that is deleted here, or that never came, has no
+    /// device holding it.
+    pub(crate) fn queue_removals(
+        &self,
+        user: i64,
+        item: &str,
+        digests: &[String],
+        seen: u64,
+        epoch: &str,
+    ) -> Result<Queued> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let live: bool = tx.query_row(
@@ -259,7 +284,11 @@ impl Store {
             |r| r.get(0),
         )?;
         if live {
-            return Ok(false);
+            return Ok(Queued::Live);
+        }
+        let seq: u64 = tx.query_row("SELECT seq FROM users WHERE id = ?1", params![user], |r| r.get(0))?;
+        if seq != seen || epoch != self.epoch {
+            return Ok(Queued::Behind);
         }
         // Read once the database is this request's alone: a backup that
         // wrote its time before sees the chunk as queued after it.
@@ -273,22 +302,28 @@ impl Store {
             tx.execute("DELETE FROM file_objects WHERE user_id=?1 AND digest=?2", params![user, digest])?;
         }
         tx.commit()?;
-        Ok(true)
+        Ok(Queued::Done)
     }
 
-    /// Chunks that can be removed now, of `user` or of every account, at
-    /// most `limit` of them. One that a backup under way may still have to
-    /// copy waits: the backup's copy of the database, made at `snapshot_at`,
-    /// lists every chunk that was queued after it.
-    pub(crate) fn due_removals(&self, user: Option<i64>, limit: usize) -> Result<Vec<(i64, String)>> {
-        let conn = self.conn();
+    /// Up to when a chunk must have been put down to be removed now. One
+    /// that a backup under way may still have to copy waits: the backup's
+    /// copy of the database, made at `snapshot_at`, lists every chunk that
+    /// was queued after it.
+    fn removable_before(&self, conn: &Connection) -> Result<i64> {
         let snapshot: Option<i64> =
             conn.query_row("SELECT value FROM settings WHERE name = 'snapshot_at'", [], |r| r.get(0)).optional()?;
         // Queued before this: on no backup's list, or on one that is done by now.
-        let before = match snapshot {
+        Ok(match snapshot {
             Some(at) if now().saturating_sub(at) < self.snapshot_hold => at,
             _ => i64::MAX,
-        };
+        })
+    }
+
+    /// Chunks that can be removed now, of `user` or of every account, at
+    /// most `limit` of them.
+    pub(crate) fn due_removals(&self, user: Option<i64>, limit: usize) -> Result<Vec<(i64, String)>> {
+        let conn = self.conn();
+        let before = self.removable_before(&conn)?;
         let mut statement = conn.prepare(
             "SELECT user_id, digest FROM object_removals
              WHERE (?1 IS NULL OR user_id = ?1) AND queued_at < ?2 ORDER BY user_id, digest LIMIT ?3",
@@ -296,6 +331,23 @@ impl Store {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = statement.query_map(params![user, before, limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Which of these chunks of `user` can still be removed now: one that
+    /// was stored again since it was listed no longer waits.
+    pub(crate) fn still_due(&self, user: i64, digests: &[String]) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let before = self.removable_before(&conn)?;
+        let mut statement = conn.prepare(
+            "SELECT EXISTS(SELECT 1 FROM object_removals WHERE user_id=?1 AND digest=?2 AND queued_at < ?3)",
+        )?;
+        let mut due = Vec::new();
+        for digest in digests {
+            if statement.query_row(params![user, digest, before], |r| r.get(0))? {
+                due.push(digest.clone());
+            }
+        }
+        Ok(due)
     }
 
     /// The chunks are gone from where they were kept: they are forgotten,
