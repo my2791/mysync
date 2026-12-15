@@ -30,12 +30,22 @@ export class Files {
     if (patch.data && current?.dirty) throw Error('Sync the current version before replacing it.')
     if (id && JSON.stringify({ ...previous, dirty: false }) !== JSON.stringify({ ...current, dirty: false }))
       throw Error('This item changed. Reopen it to review the latest version.')
-    if (patch.trashed && fields.folder && this.list().some(x => x.parent === id && !x.trashed))
-      throw Error('Move the contents out of this folder first.')
     if (fields.data && !patch.data) fields.data = this.manifest(fields.data)
     const saved = this.replica.save_file(id, JSON.stringify({ ...fields, ...patch }), Date.now())
     this.model.changed()
     return saved
+  }
+
+  deleteBinned(item) {
+    if (this.stopped) throw Error('Session ended')
+    this.replica.delete_binned_file(item.id, Date.now())
+    this.model.changed()
+  }
+
+  emptyBin() {
+    if (this.stopped) throw Error('Session ended')
+    this.replica.empty_file_bin(Date.now())
+    this.model.changed()
   }
 
   history(id) {

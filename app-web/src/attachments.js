@@ -1,5 +1,9 @@
 import { h } from './dom.js'
 import { Files } from './files/files.js'
+import { hierarchy } from './files/tree.js'
+
+const pageSize = 100
+const order = new Intl.Collator(undefined, { numeric: true })
 
 // Store links on the file so an edit to a task, contact or note cannot erase them.
 export function attachments(model, getId) {
@@ -7,45 +11,100 @@ export function attachments(model, getId) {
     const id = getId()
     if (!id) return
     const library = new Files(model)
-    const dialog = h('dialog.settings')
-    const body = h('div.body')
-    const message = h('span.hint', { role: 'status' })
-    const search = h('input', { type: 'search', placeholder: 'Find a file', 'aria-label': 'Find a file', oninput: render })
-    const upload = h('input', { type: 'file', 'aria-label': 'Upload attachment', onchange: async () => {
+    const dialog = h('dialog.settings.attachments', { 'aria-label': 'Attachments' })
+    const results = h('div.results')
+    const message = h('p.hint', { role: 'status' })
+    let attached, available, limit = pageSize
+    const search = h('input', { type: 'search', placeholder: 'Name or path', 'aria-label': 'Find a file by name or path',
+      oninput: () => {
+        limit = pageSize
+        render()
+        results.scrollTop = 0
+      },
+    })
+    const uploadButton = h('button.primary', { type: 'button', onclick: () => upload.click() }, 'Upload')
+    const upload = h('input', { type: 'file', hidden: true, 'aria-label': 'Upload attachment', onchange: async () => {
       const file = upload.files[0]
       if (!file) return
-      upload.disabled = true
+      uploadButton.disabled = true
       try {
         message.textContent = 'Uploading…'
         await library.upload(file, '', null, () => {}, [id])
         message.textContent = 'Attached'
+        results.scrollTop = 0
       } catch (e) { message.textContent = e.message }
-      finally { upload.disabled = false; upload.value = '' }
+      finally { uploadButton.disabled = false; upload.value = '' }
     } })
-    function render() {
-      const files = library.list().filter(f => !f.folder && !f.trashed)
-      const linked = f => f.links?.includes(id)
-      body.replaceChildren(...files.filter(f => linked(f) || f.name.toLowerCase().includes(search.value.toLowerCase()))
-        .sort((a,b) => Number(!!linked(b)) - Number(!!linked(a))).map(f =>
-          h('div.option', {}, h('a.button', { href: '../files/#' + f.id, target: '_blank', rel: 'noopener' }, f.name),
-            h('button', { type: 'button', onclick: () => {
-              try {
-                const links = linked(f) ? f.links.filter(x => x !== id) : [...(f.links || []), id]
-                library.save(f, { links })
-              } catch (e) { message.textContent = e.message }
-            } }, linked(f) ? 'Detach' : 'Attach'))))
+
+    // Rebuild paths only when the library changes, not on every keystroke.
+    function refresh() {
+      const tree = hierarchy(library.list())
+      attached = []
+      available = []
+      for (const file of tree.byId.values()) {
+        if (file.folder || file.trashed) continue
+        const folders = tree.path(tree.parents.get(file.id)).map(f => f.name)
+        const path = [...folders, file.name].join('/')
+        const group = file.links?.includes(id) ? attached : available
+        group.push({ file, folder: folders.join(' / ') || 'Root', path, key: path.toLowerCase() })
+      }
+      const compare = (a, b) => order.compare(a.file.name, b.file.name) || order.compare(a.path, b.path)
+      attached.sort(compare)
+      available.sort(compare)
+      render()
     }
-    dialog.oncancel = event => { if (upload.disabled) event.preventDefault() }
+
+    function row({ file, folder, path }, linked) {
+      const label = 'attachment-' + file.id
+      return h('li', {},
+        h('a', { id: label, title: path, href: '../files/#' + file.id, target: '_blank', rel: 'noopener' },
+          h('span', {}, file.name), h('small', {}, folder)),
+        h('button', { type: 'button', 'aria-describedby': label, onclick: () => {
+          try {
+            message.textContent = ''
+            const links = linked ? file.links.filter(x => x !== id) : [...(file.links || []), id]
+            library.save(file, { links })
+          } catch (e) { message.textContent = e.message }
+        } }, linked ? 'Detach' : 'Attach'))
+    }
+
+    function render() {
+      const query = search.value.trim().toLowerCase().replace(/\s*\/\s*/g, '/')
+      const matches = query ? available.filter(item => item.key.includes(query)) : available
+      results.replaceChildren()
+      if (attached.length) results.append(
+        h('h3', {}, 'Attached', h('span', {}, attached.length)),
+        h('ul.attached', {}, attached.map(item => row(item, true))))
+      results.append(h('h3', {}, query ? 'Search results' : 'Files', h('span', {}, matches.length.toLocaleString())))
+      if (!matches.length) {
+        results.append(h('p.hint', {}, query ? 'No matching files available to attach.' :
+          attached.length ? 'All files are attached.' : 'No files yet. Upload a file to attach it.'))
+        return
+      }
+      const list = h('ul', {}, matches.slice(0, limit).map(item => row(item, false)))
+      results.append(list)
+      if (matches.length <= limit) return
+      const more = h('button.more', { type: 'button', onclick: () => {
+        const next = matches.slice(limit, limit + pageSize).map(item => row(item, false))
+        list.append(...next)
+        limit += pageSize
+        if (limit >= matches.length) more.remove()
+        next[0].querySelector('a').focus({ preventScroll: true })
+      } }, 'Show more')
+      results.append(more)
+    }
+
+    dialog.oncancel = event => { if (uploadButton.disabled) event.preventDefault() }
     dialog.append(h('header.bar', {}, h('strong', {}, 'Attachments'), h('span.spacer'),
-      h('button', { type: 'button', onclick: () => { if (!upload.disabled) dialog.close() } }, 'Close')),
-      h('div.body', {}, upload, message, search), body)
+      h('button', { type: 'button', onclick: () => { if (!uploadButton.disabled) dialog.close() } }, 'Close')),
+      h('div.tools', {}, search, uploadButton, upload), message, results)
     document.body.append(dialog)
-    for (const event of ['change','synced']) model.addEventListener(event, render)
+    for (const event of ['change','synced']) model.addEventListener(event, refresh)
     dialog.onclose = () => {
-      for (const event of ['change','synced']) model.removeEventListener(event, render)
+      for (const event of ['change','synced']) model.removeEventListener(event, refresh)
       dialog.remove()
     }
-    render()
+    refresh()
     dialog.showModal()
   } }, 'Attachments')
 }

@@ -50,6 +50,20 @@ final class FilesModel: SyncedModel {
         catch { failure = words(error) }
     }
 
+    func deleteBinned(_ item: LibraryItem) {
+        do {
+            try replica.deleteBinnedFile(id: item.id, now: now())
+            flush()
+        } catch { failure = words(error) }
+    }
+
+    func emptyBin() {
+        do {
+            try replica.emptyFileBin(now: now())
+            flush()
+        } catch { failure = words(error) }
+    }
+
     private func write(_ id: String, _ patch: [String: Any]) throws -> String {
         let bytes = try JSONSerialization.data(withJSONObject: patch)
         let saved = try replica.saveFile(id: id, patch: String(decoding: bytes, as: UTF8.self), now: now())

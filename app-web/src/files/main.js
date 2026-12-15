@@ -313,6 +313,8 @@ async function openFiles(session) {
       !item.folder && action('Remove offline copy', async () => { await library.removeOffline(item.data); say('Local copy removed.') }),
       action('Copy link', async () => { await navigator.clipboard.writeText(new URL('./#' + item.id, location.href).href); say('Link copied. Sign-in required.') }),
       action('Move to bin', () => {
+        if (item.folder && tree.children.has(item.id) &&
+          !confirm('Move this folder and all its contents to the bin? Any attachments inside will be hidden.')) return
         if (item.links?.length && !confirm('This file is attached to other items. Move it to the bin and hide those attachments?')) return
         library.save(item, { trashed: Date.now() })
       })))
@@ -322,12 +324,18 @@ async function openFiles(session) {
     reveal(item.id)
   }
 
+  function deleteBinned(item) {
+    const contents = item.folder ? ' and the contents moved to the bin with it' : ''
+    if (confirm('Permanently delete “' + item.name + '”' + contents + '? This cannot be undone.'))
+      library.deleteBinned(item)
+  }
+
   function row({ item, depth }) {
     const bin = filter.value === 'Recycle bin'
     const fullPath = tree.path(item.id).map(f => f.name).join(' / ')
     const count = tree.children.get(item.id)?.length ?? 0
     const meta = [flat && tree.path(item.parent).map(f => f.name).join(' / '),
-      item.folder ? count + (count === 1 ? ' item' : ' items') : size(item.data.size),
+      item.folder ? bin ? 'Folder' : count + (count === 1 ? ' item' : ' items') : size(item.data.size),
       item.links?.length && 'Attached',
       item.conflict && 'Conflict copy', item.dirty && 'Pending'].filter(Boolean)
     const isFolder = item.folder && !bin
@@ -416,7 +424,14 @@ async function openFiles(session) {
     localOnly.checked = !!scope
     scopeLabel.textContent = target ? 'Only in “' + target.name + '” and subfolders' : ''
     const locationPath = tree.path(parent)
-    trail.replaceChildren(button('Root', () => reveal(''), '.link'),
+    if (bin) {
+      const empty = button('Empty bin', () => {
+        if (confirm('Permanently delete all files and folders in the recycle bin, including hidden search results? This cannot be undone.'))
+          library.emptyBin()
+      }, '.danger')
+      empty.disabled = !items.some(item => item.trashed)
+      trail.replaceChildren(empty)
+    } else trail.replaceChildren(button('Root', () => reveal(''), '.link'),
       ...locationPath.flatMap(f => [' / ', button(f.name, () => reveal(f.id), '.link')]))
     const key = JSON.stringify([query, view, scope])
     const scroll = key === lastView ? list.scrollTop : 0
@@ -446,7 +461,8 @@ async function openFiles(session) {
       button('‹ Files', () => { selectedId = ''; render() }, '.back'),
       h('span.spacer'),
       ...(!selected.folder ? [button('Download', () => read(selected))] : []),
-      bin ? button('Restore', () => restore(selected)) : button('Details', () => actions(selected)))
+      ...(bin ? [button('Restore', () => restore(selected)), button('Delete permanently', () => deleteBinned(selected), '.danger')]
+        : [button('Details', () => actions(selected))]))
     heading.replaceChildren(h('h2', {}, selected.name),
       h('p.hint', {}, [tree.path(selected.parent).map(f => f.name).join(' / ') || 'Root',
         !selected.folder && size(selected.data.size)].filter(Boolean).join(' · ')))
