@@ -46,6 +46,14 @@ try {
   const page = await browser.newPage()
   page.setDefaultTimeout(12000)
   page.on('pageerror', e => { throw e })
+  // The sign-in form checks registration only once when the server field changes.
+  for (let i = 0; ; i++) {
+    try {
+      if ((await fetch(`${api}/v1/health`)).ok) break
+    } catch {}
+    if (i >= 100) throw new Error('the server did not start')
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
   await page.goto(site+'/notes/')
   await page.getByLabel('Server').fill(api)
   await page.getByLabel('Server').blur()
@@ -243,6 +251,42 @@ try {
   await click('Details')
   await click('Remove favorite')
   assert.equal(await page.locator('.file-tree .entry').count(),0)
+
+  // The folder upload above put different copies of trip.txt in two directories.
+  await page.getByRole('link',{name:'Notes',exact:true}).click()
+  await page.getByRole('button',{name:'New note'}).first().click()
+  await click('Attachments')
+  const picker = page.getByRole('dialog',{name:'Attachments'})
+  const find = picker.getByRole('searchbox')
+  await find.fill('trip.txt')
+  const trips = picker.getByRole('link',{name:/trip\.txt/})
+  assert.equal(await trips.count(),2)
+  const itinerary = picker.getByRole('listitem').filter({has:page.getByText('Receipts / Travel',{exact:true})})
+  const ticket = picker.getByRole('listitem').filter({has:page.getByText('Receipts / Travel / Tickets',{exact:true})})
+  const target = await ticket.getByRole('link').getAttribute('href')
+  assert.notEqual(target, await itinerary.getByRole('link').getAttribute('href'))
+  await find.fill('travel/tickets')
+  assert.equal(await trips.count(),1)
+  await ticket.getByRole('button',{name:'Attach'}).click()
+  await click('Close')
+  await click('Attachments')
+  await find.fill('trip.txt')
+  await itinerary.getByRole('button',{name:'Attach'}).waitFor()
+  await ticket.getByRole('button',{name:'Detach'}).click()
+  assert.equal(await ticket.getByRole('link').getAttribute('href'),target)
+  assert.equal(await picker.getByRole('button',{name:'Attach',exact:true}).count(),2)
+  const choose = page.waitForEvent('filechooser')
+  await picker.getByRole('button',{name:'Upload'}).click()
+  await (await choose).setFiles({name:'trip.txt',mimeType:'text/plain',buffer:Buffer.from('new attachment')})
+  const rootCopy = picker.getByRole('listitem').filter({has:page.getByText('Root',{exact:true})})
+  await rootCopy.getByRole('button',{name:'Detach'}).waitFor()
+  assert.equal(await trips.count(),3)
+  await click('Close')
+
+  // Back in Files, the bin: this deletes the Travel folder used above.
+  await page.getByRole('link',{name:'Files',exact:true}).click()
+  await page.getByRole('button',{name:'Options for Receipts',exact:true}).waitFor()
+  if (await page.getByRole('button',{name:'Expand Receipts'}).count()) await click('Expand Receipts')
   const view = page.getByLabel('View',{exact:true})
   const accept = () => page.once('dialog', dialog => dialog.accept())
   // Encrypted chunks the server holds. A file deleted for good gives its own back.

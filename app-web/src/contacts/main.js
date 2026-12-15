@@ -177,10 +177,11 @@ async function openContacts(session) {
     const mine = !contact.trashedAt && h('p.mine', {},
       h('button.link', { type: 'button', onclick: () => { contacts.setMyContact(contact.id, !contact.me); select(contact.id) } },
         contact.me ? 'This is not me' : 'This is me'))
+    const rows = fields(contact)
+    rows.append(attachments(contacts, () => contact.id))
     body.replaceChildren(
       h('h2', {}, contact.title, contact.me && h('span.badge.me', {}, 'Me')),
-      fields(contact),
-      attachments(contacts, () => contact.id),
+      rows,
       mine,
       h('p.when', {}, `Changed ${new Date(contact.updatedAt).toLocaleString()}`),
     )
