@@ -24,6 +24,7 @@
 .file-tree .disclosure svg { stroke-width: 1.8; }
 .file-tree .disclosure[aria-expanded="true"] svg { transform: rotate(90deg); }
 .file-tree li button.more { font-weight: 600; }
+.files > .bar { flex-wrap: wrap; }
 .files .heading h2 { margin: 0; font-size: 1.55rem; overflow-wrap: anywhere; }
 .files .heading p { margin: .2rem 0 .85rem; overflow-wrap: anywhere; }
 .files .heading { max-height: 30%; overflow: auto; }

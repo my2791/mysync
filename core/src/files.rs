@@ -4,6 +4,7 @@ use crate::{crypto, merge::Fields, Error, Replica, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 
 pub const CHUNK: usize = 4 * 1024 * 1024;
 pub const MAX: u64 = 256 * 1024 * 1024 * 1024;
@@ -146,14 +147,127 @@ impl Replica {
         if old.kind != "file" || old.fields.get("folder") != fields.get("folder") {
             return Err(invalid());
         }
+        let before = old.fields.get("trashed");
+        let after = fields.get("trashed");
+        if folder && before.is_some() != after.is_some() {
+            for child in self.file_descendants(id, before) {
+                let mut content = self.get(&child).ok_or_else(invalid)?.content;
+                if let Some(at) = after {
+                    content.fields.insert("trashed".into(), at.clone());
+                } else {
+                    content.fields.remove("trashed");
+                }
+                self.update(&child, content.fields, now)?;
+            }
+        }
         self.update(id, fields, now)?;
         Ok(id.into())
+    }
+
+    // The same trash timestamp travels with the whole subtree. Stop at
+    // independently binned children, and tolerate cycles from concurrent moves.
+    fn file_descendants(&self, root: &str, trashed: Option<&Value>) -> Vec<String> {
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (id, item, _) in self.live_items() {
+            if item.kind == "file" && item.fields.get("trashed") == trashed {
+                if let Some(parent) = item.fields.get("parent").and_then(Value::as_str) {
+                    children.entry(parent).or_default().push(id);
+                }
+            }
+        }
+        let mut stack = vec![root];
+        let mut seen = HashSet::from([root]);
+        let mut result = Vec::new();
+        while let Some(parent) = stack.pop() {
+            for child in children.remove(parent).unwrap_or_default() {
+                if seen.insert(child) {
+                    result.push(child.to_owned());
+                    stack.push(child);
+                }
+            }
+        }
+        result
+    }
+
+    pub fn delete_binned_file(&mut self, id: &str, now: i64) -> Result<()> {
+        let item = self.get(id).ok_or_else(invalid)?.content;
+        if item.kind != "file" {
+            return Err(invalid());
+        }
+        let at = item.fields.get("trashed").ok_or_else(|| Error::Invalid("File is no longer in the bin".into()))?;
+        if item.fields.get("folder") == Some(&Value::Bool(true)) {
+            for child in self.file_descendants(id, Some(at)) {
+                self.delete(&child, now)?;
+            }
+        }
+        self.delete(id, now)
+    }
+
+    pub fn empty_file_bin(&mut self, now: i64) -> Result<()> {
+        let ids: Vec<_> = self
+            .live_items()
+            .filter(|(_, item, _)| item.kind == "file" && item.fields.contains_key("trashed"))
+            .map(|(id, _, _)| id.to_owned())
+            .collect();
+        for id in ids {
+            self.delete(&id, now)?;
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_bin_operations_preserve_independent_items_and_sync_deletions() {
+        let mut r = Replica::new([1; 32]);
+        let folder = |parent: &str| json!({"name":"dir","folder":true,"parent":parent}).as_object().unwrap().clone();
+        let root = r.save_file("", folder(""), 1).unwrap();
+        let nested = r.save_file("", folder(&root), 2).unwrap();
+        let file =
+            json!({"name":"empty","folder":false,"parent":nested,"data":Manifest::new(0,String::new()).unwrap()});
+        let leaf = r.save_file("", file.as_object().unwrap().clone(), 3).unwrap();
+        let mut earlier = folder(&root);
+        earlier.insert("trashed".into(), json!(4));
+        let separate = r.save_file("", earlier, 4).unwrap();
+        let other = r.save_file("", folder(""), 5).unwrap();
+        let note = r.create("note", json!({"trashed":4}).as_object().unwrap().clone(), 5).unwrap();
+        assert!(r.delete_binned_file(&root, 5).is_err());
+        assert!(r.delete_binned_file(&note, 5).is_err());
+
+        let mut trash = folder("");
+        trash.insert("trashed".into(), json!(6));
+        r.save_file(&root, trash.clone(), 6).unwrap();
+        for id in [&root, &nested, &leaf] {
+            assert_eq!(r.get(id).unwrap().content.fields["trashed"], 6);
+        }
+        r.save_file(&root, folder(""), 7).unwrap();
+        assert_eq!(r.get(&leaf).unwrap().content.fields, *file.as_object().unwrap());
+        assert_eq!(r.get(&nested).unwrap().content.fields, folder(&root));
+        assert_eq!(r.get(&separate).unwrap().content.fields["trashed"], 4);
+
+        let mut server = crate::replica::testing::MemoryServer::default();
+        let mut peer = Replica::new([1; 32]);
+        let mut sync = |replica: &mut Replica| {
+            let request = replica.begin_sync().unwrap();
+            replica.finish_sync(&server.sync(&request)).unwrap();
+        };
+        r.save_file(&root, trash, 8).unwrap();
+        sync(&mut r);
+        sync(&mut peer);
+        peer.delete_binned_file(&root, 9).unwrap();
+        assert!(peer.get(&separate).is_some());
+        peer.empty_file_bin(10).unwrap();
+        sync(&mut peer);
+        sync(&mut r);
+        for id in [&root, &nested, &leaf, &separate] {
+            assert!(r.get(id).is_none());
+        }
+        assert!(r.get(&other).is_some());
+        assert!(r.get(&note).is_some());
+    }
+
     #[test]
     fn large_file_round_trips_through_sync_and_authenticates_tail() {
         // Stand in for earlier ciphertext objects without allocating their contents.
