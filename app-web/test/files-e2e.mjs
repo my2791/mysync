@@ -46,6 +46,14 @@ try {
   const page = await browser.newPage()
   page.setDefaultTimeout(12000)
   page.on('pageerror', e => { throw e })
+  // The sign-in form checks registration only once when the server field changes.
+  for (let i = 0; ; i++) {
+    try {
+      if ((await fetch(`${api}/v1/health`)).ok) break
+    } catch {}
+    if (i >= 100) throw new Error('the server did not start')
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
   await page.goto(site+'/notes/')
   await page.getByLabel('Server').fill(api)
   await page.getByLabel('Server').blur()
