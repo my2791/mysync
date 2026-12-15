@@ -171,7 +171,13 @@ export class Synced extends EventTarget {
     const fetching = this.fetching
     try {
       this.flush()
-      const response = await send(core(() => this.link.sync_request(this.replica)))
+      const request = core(() => this.link.sync_request(this.replica))
+      // What is about to go out is stored before it does. Should the tab be
+      // closed before the answer, the replica still knows its own change
+      // when the server hands it back, and does not take it for another
+      // device's.
+      this.persist()
+      const response = await send(request)
       // Anything typed while the request was under way belongs to the merge.
       this.flush()
       let outcome

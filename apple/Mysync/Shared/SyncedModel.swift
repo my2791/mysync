@@ -204,6 +204,12 @@ class SyncedModel: ObservableObject {
             // Sealing and opening records is work: not for the main thread.
             let work = Task.detached {
                 let request = try session.syncRequest(replica: replica)
+                // What is about to go out is on disk before it does. Should
+                // the app be stopped before the answer, the replica still
+                // knows its own change when the server hands it back, and
+                // does not take it for another device's. A write that fails
+                // is tried again, and reported, by the one after the answer.
+                try? store.save(replica)
                 let answer = await send(request)
                 // After a failure nothing is lost: every change stays unsent.
                 // What was sent is remembered, should the server have taken it.

@@ -746,6 +746,114 @@ mod tests {
         assert_eq!(copies[0].text, "one!\ntwo\nTHREE\nFOUR\n");
     }
 
+    /// Issue #141. One device types a word into a note, key by key, while it
+    /// syncs: answers come late, get lost before or after the server took
+    /// the request, and now and then the app is stopped and opened again.
+    /// None of that makes the device's own keystrokes somebody else's.
+    #[test]
+    fn typing_on_one_device_never_makes_a_conflict_copy() {
+        use crate::replica::testing::MemoryServer;
+        const KEY: crypto::Key = [7; 32];
+        let (before, word, after) = ("one\ntwo ", "abcdefghijklmnopqrstuvwxyz", "\nthree\n");
+        // What the app has on disk: it stores after every change and sync.
+        fn store(device: &mut Replica, disk: &mut BTreeMap<String, String>) {
+            for op in device.drain_persist().unwrap() {
+                match op.value {
+                    Some(value) => disk.insert(op.key, value),
+                    None => disk.remove(&op.key),
+                };
+            }
+        }
+        // One device changed nothing but what it typed: a sync has nothing
+        // to bring, to combine or to keep aside.
+        fn quiet(outcome: &crate::SyncOutcome) -> bool {
+            outcome.changed.is_empty()
+                && outcome.merged.is_empty()
+                && outcome.conflicts.is_empty()
+                && outcome.refused.is_empty()
+                && !outcome.server_rolled_back
+        }
+
+        for seed in 0..200u64 {
+            let mut state = seed;
+            let mut dice = move |sides: u64| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 33) % sides
+            };
+            let (mut server, mut device, mut disk) = (MemoryServer::default(), Replica::new(KEY), BTreeMap::new());
+            let mut shown = format!("{before}{after}");
+            let id = device.create_note("Plan", &shown, &[], 1).unwrap();
+            let request = device.begin_sync().unwrap();
+            device.finish_sync(&server.sync(&request)).unwrap();
+            store(&mut device, &mut disk);
+
+            // The request under way, and how many more keys until its answer.
+            let mut under_way: Option<(crate::protocol::SyncRequest, u64)> = None;
+            for (typed, _) in word.char_indices() {
+                match under_way.take() {
+                    None if dice(2) == 0 => under_way = Some((device.begin_sync().unwrap(), dice(4))),
+                    None => {}
+                    Some((request, 0)) => match dice(4) {
+                        0 | 1 => {
+                            let outcome = device.finish_sync(&server.sync(&request)).unwrap();
+                            assert!(quiet(&outcome), "seed {seed}: {outcome:?}");
+                        }
+                        // The server took it; its answer went missing.
+                        2 => {
+                            server.sync(&request);
+                            device.abort_sync();
+                        }
+                        // It never got there.
+                        _ => device.abort_sync(),
+                    },
+                    Some((request, keys)) => under_way = Some((request, keys - 1)),
+                }
+                store(&mut device, &mut disk);
+
+                // The app is stopped. A request under way may still arrive.
+                if dice(8) == 0 {
+                    if let Some((request, _)) = under_way.take().filter(|_| dice(2) == 0) {
+                        server.sync(&request);
+                    }
+                    device =
+                        Replica::load(KEY, disk.iter().map(|(key, value)| (key.as_str(), value.as_str()))).unwrap();
+                    assert_eq!(device.note(&id).unwrap().text, shown, "seed {seed}");
+                }
+
+                // A key: the editor says what it showed and what it holds now.
+                let now = format!("{before}{}{after}", &word[..=typed]);
+                assert_eq!(device.type_note(&id, &shown, &now, 2 + typed as i64).unwrap(), now, "seed {seed}");
+                shown = now;
+                store(&mut device, &mut disk);
+            }
+
+            // The connection holds again: everything goes through.
+            if let Some((request, _)) = under_way.take() {
+                if dice(2) == 0 {
+                    server.sync(&request);
+                }
+                device.abort_sync();
+            }
+            loop {
+                let request = device.begin_sync().unwrap();
+                let outcome = device.finish_sync(&server.sync(&request)).unwrap();
+                assert!(quiet(&outcome), "seed {seed}: {outcome:?}");
+                if !outcome.more {
+                    break;
+                }
+            }
+            let mut other = Replica::new(KEY);
+            let request = other.begin_sync().unwrap();
+            other.finish_sync(&server.sync(&request)).unwrap();
+            for replica in [&device, &other] {
+                let notes = replica.notes();
+                assert_eq!(notes.len(), 1, "seed {seed}: one note, no copy");
+                assert_eq!((notes[0].text.as_str(), &notes[0].conflict_of), (shown.as_str(), &None), "seed {seed}");
+            }
+            assert_eq!((device.unsent(), server.items.len()), (0, 1), "seed {seed}");
+        }
+    }
+
     #[test]
     fn links_by_title_become_links_by_id() {
         let mut replica = replica();

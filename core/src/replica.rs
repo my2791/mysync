@@ -15,6 +15,10 @@
 //!   out again, is refused and this device's copy is sent back.
 //! * Local changes stay marked as unsent until the server confirms them, so a
 //!   lost connection or a crash at any point only means sending them again.
+//! * A request that got no answer may have arrived all the same. What it
+//!   carried is remembered, and sent again as it was, until the server
+//!   answers: so the server holds either what it confirmed last or that one
+//!   version, which this device knows for its own when it comes back.
 //!
 //! The replica does no input or output. The caller hands it the server's
 //! response and stores the records it asks to have stored, which is what lets
@@ -84,9 +88,11 @@ struct Entry {
     /// While dirty: the content at `server_rev`, the common ancestor for a
     /// merge. `None` if the item did not exist there.
     base: Option<Content>,
-    /// What was sent in requests that got no answer. The server may have
-    /// applied one of them all the same; if this comes back from it, it is
-    /// this device's own change and not somebody else's.
+    /// What was sent for the item and has not been answered. The server may
+    /// have applied it all the same; if this comes back from it, it is this
+    /// device's own change and not somebody else's. Until the server answers,
+    /// nothing else is sent for the item (see `begin_sync`), so this is one
+    /// version; records written before that was the rule hold up to three.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sent: Vec<Pushed>,
 }
@@ -107,9 +113,6 @@ impl Pushed {
         }
     }
 }
-
-/// How many unanswered requests are remembered for an item.
-const SENT_KEPT: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ItemView {
@@ -498,6 +501,18 @@ impl Replica {
 
     /// Starts a sync: returns what to send to the server. Follow with
     /// `finish_sync` (with the response) or `abort_sync` (if none came).
+    ///
+    /// What goes out for an item is remembered from here on, until the
+    /// server answers for it: store `drain_persist` before sending, so that
+    /// it is remembered even if the app is stopped before the answer.
+    ///
+    /// An item whose last request got no answer is sent again as it went out
+    /// then, not as it is now. The server may hold that version already, and
+    /// nothing tells which request reached it: were every retry to carry the
+    /// newest edit, any of them could be the one it holds, and one forgotten
+    /// would come back looking like another device's edit, colliding with
+    /// what was typed since. This way there is one version to recognise. The
+    /// newest edit follows with the next sync, once the server has answered.
     pub fn begin_sync(&mut self) -> Result<SyncRequest> {
         if self.pending.is_some() {
             return Err(Error::SyncInProgress);
@@ -509,19 +524,30 @@ impl Replica {
         let (entries, stuck) = (&self.entries, &self.stuck);
         let dirty = |last: bool| entries.iter().filter(move |(id, e)| e.dirty && stuck.contains(*id) == last);
         for (id, entry) in dirty(false).chain(dirty(true)) {
-            let blob = if entry.deleted {
-                let tombstone = Tombstone { deleted: true, version: entry.content.version };
+            let pushed = match entry.sent.last() {
+                Some(unanswered) => unanswered.clone(),
+                None => Pushed { content: entry.content.clone(), deleted: entry.deleted },
+            };
+            let blob = if pushed.deleted {
+                let tombstone = Tombstone { deleted: true, version: pushed.content.version };
                 crypto::seal_text(&self.key, id.as_bytes(), &serde_json::to_vec(&tombstone).map_err(invalid)?)?
             } else {
-                self.encrypt(id, &entry.content)?
+                self.encrypt(id, &pushed.content)?
             };
             bytes = bytes.saturating_add(blob.len());
             let full = changes.len() >= self.push_limit.changes.max(1) || bytes > self.push_limit.bytes;
             if full && !changes.is_empty() {
                 break;
             }
-            changes.push(Change { id: id.clone(), base_rev: entry.server_rev, deleted: entry.deleted, blob });
-            pending.insert(id.clone(), Pushed { content: entry.content.clone(), deleted: entry.deleted });
+            changes.push(Change { id: id.clone(), base_rev: entry.server_rev, deleted: pushed.deleted, blob });
+            pending.insert(id.clone(), pushed);
+        }
+        for (id, pushed) in &pending {
+            let Some(entry) = self.entries.get_mut(id) else { continue };
+            if entry.sent.is_empty() {
+                entry.sent.push(pushed.clone());
+                self.touched.insert(id.clone());
+            }
         }
         self.pending = Some(pending);
         Ok(SyncRequest { since: self.cursor, changes })
@@ -529,18 +555,11 @@ impl Replica {
 
     /// The request got no usable answer. Nothing is lost: every change is
     /// still marked unsent and goes out again with the next sync. The server
-    /// may have applied the request before the answer went missing, so what
-    /// was sent is remembered, to be recognised when it comes back.
+    /// may have applied the request before the answer went missing; what was
+    /// sent is remembered since `begin_sync`, to be recognised when it comes
+    /// back.
     pub fn abort_sync(&mut self) {
-        for (id, pushed) in self.pending.take().into_iter().flatten() {
-            let Some(entry) = self.entries.get_mut(&id) else { continue };
-            if !entry.sent.contains(&pushed) {
-                entry.sent.push(pushed);
-                let extra = entry.sent.len().saturating_sub(SENT_KEPT);
-                entry.sent.drain(..extra);
-                self.touched.insert(id);
-            }
-        }
+        self.pending = None;
     }
 
     pub fn finish_sync(&mut self, response: &SyncResponse) -> Result<SyncOutcome> {
@@ -1605,6 +1624,90 @@ mod tests {
         let outcome = settle(&mut a, &mut server);
         assert!(outcome.conflicts.is_empty());
         assert_eq!(all_texts(&a), ["hello world!!"]);
+    }
+
+    #[test]
+    fn own_changes_are_known_however_many_answers_were_lost() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.create("note", text("hello"), 1).unwrap();
+        sync(&mut a, &mut server);
+
+        // Typing goes on through one unanswered request after another. The
+        // server takes the first; the others carry the same version again.
+        for (n, typed) in ["hello w", "hello wo", "hello wor", "hello worl", "hello world"].into_iter().enumerate() {
+            a.update(&id, text(typed), 2 + n as i64).unwrap();
+            sync_losing_the_answer(&mut a, &mut server);
+        }
+        assert_eq!(server.history.len(), 2, "the note as it was made, and as it first went out again");
+        assert_eq!(a.decrypt(&id, &server.items[&id].blob).unwrap().fields, text("hello w"));
+
+        let outcome = settle(&mut a, &mut server);
+        assert!(outcome.conflicts.is_empty() && outcome.merged.is_empty() && outcome.changed.is_empty());
+        assert_eq!((all_texts(&a), a.unsent()), (vec!["hello world".to_string()], 0));
+        settle(&mut b, &mut server);
+        assert_eq!(all_texts(&b), ["hello world"]);
+    }
+
+    #[test]
+    fn a_request_under_way_when_the_app_stops_is_not_forgotten() {
+        let (mut server, mut a) = (MemoryServer::default(), Replica::new(KEY));
+        let id = a.create("note", text("hello"), 1).unwrap();
+        sync(&mut a, &mut server);
+        let mut disk = BTreeMap::new();
+        let mut store = |replica: &mut Replica| {
+            disk.extend(replica.drain_persist().unwrap().into_iter().filter_map(|op| Some((op.key, op.value?))));
+            disk.clone()
+        };
+
+        // What is about to go out is stored before it does. More is typed,
+        // the server takes the request, and the app is stopped before the
+        // answer: nothing but what is stored says what was sent.
+        a.update(&id, text("hello wor"), 2).unwrap();
+        let request = a.begin_sync().unwrap();
+        store(&mut a);
+        a.update(&id, text("hello world"), 3).unwrap();
+        let disk = store(&mut a);
+        server.sync(&request);
+
+        let mut restarted = Replica::load(KEY, disk.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap();
+        let outcome = settle(&mut restarted, &mut server);
+        assert!(outcome.conflicts.is_empty() && outcome.merged.is_empty() && outcome.changed.is_empty());
+        assert_eq!((all_texts(&restarted), restarted.unsent()), (vec!["hello world".to_string()], 0));
+        assert_eq!(restarted.decrypt(&id, &server.items[&id].blob).unwrap().fields, text("hello world"));
+    }
+
+    #[test]
+    fn another_devices_edit_still_merges_or_collides_after_a_lost_answer() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.create("note", text("one\ntwo\nthree\n"), 1).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+
+        // A's request never arrives, and A types on. B changes another line.
+        a.update(&id, text("ONE\ntwo\nthree\n"), 2).unwrap();
+        a.begin_sync().unwrap();
+        a.abort_sync();
+        a.update(&id, text("ONE!\ntwo\nthree\n"), 3).unwrap();
+        b.update(&id, text("one\ntwo\nTHREE\n"), 4).unwrap();
+        sync(&mut b, &mut server);
+        let outcome = settle(&mut a, &mut server);
+        assert_eq!((outcome.merged, outcome.conflicts), (vec![id.clone()], vec![]));
+        assert_eq!(all_texts(&a), ["ONE!\ntwo\nTHREE\n"]);
+        settle(&mut b, &mut server);
+
+        // The same line on both: A's newest text is the one kept as a copy.
+        a.update(&id, text("ONE!\ntwo\nTHREE, says a\n"), 5).unwrap();
+        a.begin_sync().unwrap();
+        a.abort_sync();
+        a.update(&id, text("ONE!\ntwo\nTHREE, says a!\n"), 6).unwrap();
+        b.update(&id, text("ONE!\ntwo\nTHREE, says b\n"), 7).unwrap();
+        sync(&mut b, &mut server);
+        let outcome = settle(&mut a, &mut server);
+        assert_eq!(outcome.conflicts.len(), 1);
+        assert_eq!(text_of(&a, &id), "ONE!\ntwo\nTHREE, says b\n");
+        assert_eq!(text_of(&a, &outcome.conflicts[0].copy_id), "ONE!\ntwo\nTHREE, says a!\n");
+        settle(&mut b, &mut server);
+        assert_eq!(all_texts(&a), all_texts(&b));
     }
 
     #[test]
