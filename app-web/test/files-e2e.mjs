@@ -191,14 +191,6 @@ try {
   assert.equal((await fetch(endpoint,{headers,method:'POST',body:original.subarray(0,200)})).status,400)
   writeFileSync(path,'corrupt')
   assert.equal((await fetch(endpoint,{headers})).status,500)
-  // The sign-in form checks registration only once when the server field changes.
-  for (let i = 0; ; i++) {
-    try {
-      if ((await fetch(`${api}/v1/health`)).ok) break
-    } catch {}
-    if (i >= 100) throw new Error('the server did not start')
-    await new Promise(resolve => setTimeout(resolve, 100))
-  }
   await page.goto(site+'/files/')
   const sample = await browser.newPage()
   await sample.setContent('<h1>Invoice</h1><p style="break-before:page">Receipt</p>')
