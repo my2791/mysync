@@ -248,8 +248,15 @@ impl Replica {
 
     /// The chunks the server can remove for such a file: those of every
     /// version it has (`revisions`, all of them) and of the last one here,
-    /// less what a file that is still there uses. A copy kept after a
-    /// conflict shares its chunks with the file it is a copy of.
+    /// less what another file uses. A copy kept after a conflict shares its
+    /// chunks with the file it is a copy of.
+    ///
+    /// Another file counts for as long as it can still be there: while it
+    /// is live, while it is deleted here and the server has not taken the
+    /// deletion, and while it waits for its own chunks to be removed. The
+    /// server checks a request against the one file it names, so a shared
+    /// chunk goes only with the request of the last file that used it, and
+    /// not at all if an edit made on another device brings that file back.
     pub fn file_removal_chunks(&self, id: &str, revisions: &[Revision]) -> Vec<String> {
         let mut found: BTreeSet<String> = self.removals().get(id).into_iter().flatten().cloned().collect();
         for revision in revisions.iter().filter(|revision| !revision.deleted) {
@@ -259,8 +266,14 @@ impl Replica {
                 }
             }
         }
-        for (_, item, _) in self.live_items().filter(|(_, item, _)| item.kind == "file") {
+        let live = self.live_items().map(|(other, item, _)| (other, item));
+        for (_, item) in live.chain(self.leaving_items()).filter(|(other, item)| *other != id && item.kind == "file") {
             for chunk in chunks(&item.fields) {
+                found.remove(chunk);
+            }
+        }
+        for (_, waiting) in self.removals().iter().filter(|(other, _)| other.as_str() != id) {
+            for chunk in waiting {
                 found.remove(chunk);
             }
         }
@@ -337,47 +350,51 @@ mod tests {
         assert!(r.get(&note).is_some());
     }
 
+    type Server = crate::replica::testing::MemoryServer;
+
+    fn sync(replica: &mut Replica, server: &mut Server) {
+        let request = replica.begin_sync().unwrap();
+        replica.finish_sync(&server.sync(&request)).unwrap();
+    }
+
+    /// Every version the server has of an item, newest first.
+    fn history(server: &Server, id: &str) -> Vec<Revision> {
+        let versions = server.history.iter().rev().filter(|item| item.id == id);
+        versions.map(|i| Revision { rev: i.rev, deleted: i.deleted, blob: i.blob.clone(), created_at: 0 }).collect()
+    }
+
+    /// The data of a file of one chunk, and the chunk's digest.
+    fn data(bytes: &[u8]) -> (Value, String) {
+        let mut manifest = Manifest::new(bytes.len() as u64, String::new()).unwrap();
+        manifest.push(bytes).unwrap();
+        (json!(manifest), manifest.chunks[0].clone())
+    }
+
+    fn file(data: &Value, trashed: bool) -> Fields {
+        let mut fields = json!({"name":"f","folder":false,"parent":"","data":data}).as_object().unwrap().clone();
+        if trashed {
+            fields.insert("trashed".into(), json!(1));
+        }
+        fields
+    }
+
     #[test]
     fn data_of_a_file_deleted_for_good_is_removed_once_the_server_has_the_deletion() {
         use crate::client::{Response, Session};
         use crate::protocol::RevisionPage;
         let key = [1; 32];
-        let mut server = crate::replica::testing::MemoryServer::default();
+        let mut server = Server::default();
         let (mut r, mut peer) = (Replica::new(key), Replica::new(key));
-        fn sync(replica: &mut Replica, server: &mut crate::replica::testing::MemoryServer) {
-            let request = replica.begin_sync().unwrap();
-            replica.finish_sync(&server.sync(&request)).unwrap();
-        }
-        let history = |server: &crate::replica::testing::MemoryServer, id: &str| -> Vec<Revision> {
-            let versions = server.history.iter().rev().filter(|item| item.id == id);
-            versions.map(|i| Revision { rev: i.rev, deleted: i.deleted, blob: i.blob.clone(), created_at: 0 }).collect()
-        };
-        // A file of one chunk, and the chunk's digest.
-        let data = |bytes: &[u8]| {
-            let mut manifest = Manifest::new(bytes.len() as u64, String::new()).unwrap();
-            manifest.push(bytes).unwrap();
-            (json!(manifest), manifest.chunks[0].clone())
-        };
-        let file = |data: &Value, trashed: bool| {
-            let mut fields = json!({"name":"f","folder":false,"parent":"","data":data}).as_object().unwrap().clone();
-            if trashed {
-                fields.insert("trashed".into(), json!(1));
-            }
-            fields
-        };
 
-        // Two versions, and a second file that shares the newer one's chunk,
-        // as a copy kept after a conflict does.
+        // Two versions of a file.
         let ((old, old_chunk), (new, new_chunk)) = (data(b"old"), data(b"new"));
         let id = r.save_file("", file(&old, false), 1).unwrap();
         sync(&mut r, &mut server);
-        r.save_file(&id, file(&new, false), 2).unwrap();
-        let copy = r.save_file("", file(&new, false), 2).unwrap();
-        r.save_file(&id, file(&new, true), 3).unwrap();
+        r.save_file(&id, file(&new, true), 2).unwrap();
         sync(&mut r, &mut server);
 
         // Nothing is asked of the server before it has the deletion.
-        r.delete_binned_file(&id, 4).unwrap();
+        r.delete_binned_file(&id, 3).unwrap();
         assert!(r.file_removals().is_empty());
         sync(&mut r, &mut server);
         assert_eq!(r.file_removals(), [id.as_str()]);
@@ -386,13 +403,11 @@ mod tests {
             r.drain_persist().unwrap().into_iter().filter_map(|op| Some((op.key, op.value?))).collect();
         let mut r = Replica::load(key, stored.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap();
         assert_eq!(r.file_removals(), [id.as_str()]);
-        // Every version's chunks go, but for the one the other file uses.
-        assert_eq!(r.file_removal_chunks(&id, &history(&server, &id)), [old_chunk.as_str()]);
-        assert_eq!(r.file_removal_chunks(&id, &[]), Vec::<String>::new());
-        r.save_file(&copy, file(&new, true), 5).unwrap();
-        r.delete_binned_file(&copy, 5).unwrap();
-        let mut both = [old_chunk.clone(), new_chunk.clone()];
+        // The chunks of every version go: the last one's are known here,
+        // the older ones' are read from the server's history.
+        let mut both = [old_chunk, new_chunk.clone()];
         both.sort();
+        assert_eq!(r.file_removal_chunks(&id, &[]), [new_chunk.as_str()]);
         assert_eq!(r.file_removal_chunks(&id, &history(&server, &id)), both);
 
         // The requests name them, and good answers end it.
@@ -427,8 +442,8 @@ mod tests {
         // A file that never left this device has its chunks on the server
         // all the same, and no history there.
         let (lone, lone_chunk) = data(b"lone");
-        let unsent = r.save_file("", file(&lone, true), 6).unwrap();
-        r.delete_binned_file(&unsent, 6).unwrap();
+        let unsent = r.save_file("", file(&lone, true), 4).unwrap();
+        r.delete_binned_file(&unsent, 4).unwrap();
         assert_eq!(r.file_removals(), [unsent.as_str()]);
         assert_eq!(r.file_removal_chunks(&unsent, &[]), [lone_chunk]);
         r.file_removed(&unsent);
@@ -437,20 +452,85 @@ mod tests {
         // is back, and keeps its data.
         sync(&mut r, &mut server);
         let (kept, _) = data(b"kept");
-        let back = r.save_file("", file(&kept, true), 7).unwrap();
+        let back = r.save_file("", file(&kept, true), 5).unwrap();
         sync(&mut r, &mut server);
         sync(&mut peer, &mut server);
         let mut renamed = file(&kept, true);
         renamed.insert("name".into(), json!("renamed"));
-        peer.save_file(&back, renamed, 8).unwrap();
+        peer.save_file(&back, renamed, 6).unwrap();
         sync(&mut peer, &mut server);
-        r.empty_file_bin(9).unwrap();
-        // (The second file of above went with the sync, and is ready.)
-        assert_eq!(r.file_removals(), [copy.as_str()]);
+        r.empty_file_bin(7).unwrap();
+        assert!(r.file_removals().is_empty());
         sync(&mut r, &mut server);
         assert_eq!(r.get(&back).unwrap().content.fields["name"], "renamed");
-        assert_eq!(r.file_removals(), [copy]);
+        assert!(r.file_removals().is_empty());
         assert!(r.drain_persist().unwrap().iter().any(|op| op.key == format!("removal:{back}") && op.value.is_none()));
+    }
+
+    // Two files share a chunk, as a file and the copy kept of it after a
+    // conflict do. The server checks a request against the one file it is
+    // for, so the chunk must not be named while the other file may be there.
+    #[test]
+    fn a_shared_chunk_goes_only_with_the_last_file_that_uses_it() {
+        let key = [1; 32];
+        let (shared, chunk) = data(b"shared");
+        let two_files = |server: &mut Server| {
+            let mut r = Replica::new(key);
+            let first = r.save_file("", file(&shared, true), 1).unwrap();
+            let second = r.save_file("", file(&shared, true), 1).unwrap();
+            sync(&mut r, server);
+            (r, first, second)
+        };
+
+        // Both deleted for good, one after the other.
+        let mut server = Server::default();
+        let (mut r, first, second) = two_files(&mut server);
+        r.delete_binned_file(&first, 2).unwrap();
+        sync(&mut r, &mut server);
+        assert_eq!(r.file_removals(), [first.as_str()]);
+        // While the second is live it keeps the chunk.
+        assert!(r.file_removal_chunks(&first, &history(&server, &first)).is_empty());
+        // Deleted here, it may still come back: the server has not heard.
+        r.delete_binned_file(&second, 3).unwrap();
+        assert_eq!(r.file_removals(), [first.as_str()]);
+        assert!(r.file_removal_chunks(&first, &history(&server, &first)).is_empty());
+        // The server has both deletions. The chunk is left to the request
+        // of the file that is asked about last.
+        sync(&mut r, &mut server);
+        let mut ready = r.file_removals();
+        ready.sort();
+        let mut expected = [first.clone(), second.clone()];
+        expected.sort();
+        assert_eq!(ready, expected);
+        assert!(r.file_removal_chunks(&first, &history(&server, &first)).is_empty());
+        assert!(r.file_removal_chunks(&second, &history(&server, &second)).is_empty());
+        r.file_removed(&first);
+        assert_eq!(r.file_removal_chunks(&second, &history(&server, &second)), [chunk.as_str()]);
+        r.file_removed(&second);
+        assert!(r.file_removals().is_empty());
+
+        // The second file's deletion loses to an edit made on another
+        // device: it is back, readable, and its chunk is never named.
+        let mut server = Server::default();
+        let (mut r, first, second) = two_files(&mut server);
+        let mut peer = Replica::new(key);
+        sync(&mut peer, &mut server);
+        r.delete_binned_file(&first, 2).unwrap();
+        sync(&mut r, &mut server);
+        let mut renamed = file(&shared, false);
+        renamed.insert("name".into(), json!("kept"));
+        peer.save_file(&second, renamed, 3).unwrap();
+        sync(&mut peer, &mut server);
+        r.delete_binned_file(&second, 4).unwrap();
+        // The first file's request goes out while the second's fate is open.
+        assert_eq!(r.file_removals(), [first.as_str()]);
+        assert!(r.file_removal_chunks(&first, &history(&server, &first)).is_empty());
+        r.file_removed(&first);
+        sync(&mut r, &mut server);
+        let survivor = r.get(&second).unwrap().content;
+        assert_eq!(survivor.fields["name"], "kept");
+        assert_eq!(chunks(&survivor.fields).collect::<Vec<_>>(), [chunk.as_str()]);
+        assert!(r.file_removals().is_empty());
     }
 
     #[test]

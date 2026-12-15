@@ -62,7 +62,7 @@ final class FilesModel: SyncedModel {
                     for request in try session.fileRemovalRequests(replica: replica, id: id, history: history) {
                         let answer = await send(request)
                         answers.append(answer)
-                        if answer.status != 204 { break }
+                        if !(200..<300).contains(answer.status) { break }
                     }
                     // A server from before it could remove data: left until the app is opened again.
                     if try !session.finishFileRemoval(replica: replica, id: id, responses: answers) {

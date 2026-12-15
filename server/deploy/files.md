@@ -22,8 +22,10 @@ Configure exactly one of the following in the server environment.
   private configuration file and `MYSYNC_OBJECTS_REMOTE=hetzner:YOUR-BUCKET/objects`.
   Use a dedicated empty prefix for this database. Grant only the required
   read, write, listing and delete access. Without delete access everything
-  else works, but files deleted for good keep their chunks in the bucket and
-  the server logs a failed removal each time an app asks again.
+  else works, but files deleted for good keep their chunks in the bucket.
+  They stay counted toward a storage limit, and the server logs a failed
+  removal when it tries again: at the account's next removal, when it
+  starts, and every hour.
   No public bucket or browser S3 keys are needed.
 
 Without either setting object transfers fail. The rest of the suite can
@@ -129,6 +131,12 @@ all newer files have been reconciled.
   conflict copy) stay. Encrypted records of the deleted file remain in the
   database, and backup snapshots keep the chunks they already hold, so
   restoring a snapshot together with its objects brings such a file back.
+  A chunk is gone for the account at once. It leaves primary storage, and
+  stops counting toward a limit, when the storage has confirmed it. While a
+  backup may still be copying (for six hours after `mysync backup` made its
+  database copy) a chunk that copy lists is kept, so the snapshot stays
+  whole; a backup that runs longer than that can fail on such a chunk and
+  succeeds on its next run.
 - Offline caches hold the selected version's encrypted bytes. Browser eviction,
   sign-out or a new file version can require another download. Keep originals
   until a recovery drill succeeds.

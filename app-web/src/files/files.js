@@ -64,7 +64,8 @@ export class Files {
           if (this.stopped) return
           const answer = await send(JSON.stringify(request))
           answers.push(answer)
-          if (JSON.parse(answer).status !== 204) break
+          const { status } = JSON.parse(answer)
+          if (status < 200 || status >= 300) break
         }
         if (this.stopped) return
         // A server from before it could remove data: leave it until the app is opened again.

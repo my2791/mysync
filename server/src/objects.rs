@@ -1,6 +1,7 @@
 //! Only the authenticated account and the digest of the ciphertext enter a path.
 //! A chunk goes only when a device asks for it, for a file it deleted for good
-//! (`remove`). Backup snapshots keep theirs.
+//! (`remove`), and not while a backup may still have to copy it. Backup
+//! snapshots keep theirs.
 use super::*;
 use axum::body::Bytes;
 use mysync_core::files::{digest, CHUNK};
@@ -16,7 +17,9 @@ pub(super) const REMOVAL_LIMIT: usize = 128 * 1024;
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 /// Chunks are removed while none is on its way in or out: one that is
 /// written and one that is removed must not be the same chunk half done,
-/// noted as stored and gone from where it is kept.
+/// noted as stored and gone from where it is kept. A chunk leaves the
+/// account's list in the database first (`Store::queue_removals`), which
+/// needs no gate; only taking it from where it is kept does.
 static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 enum Backend {
@@ -95,33 +98,74 @@ impl Backend {
         }
         Ok(())
     }
-    /// Removes an account's chunks. One that is not there is no error: it
-    /// went with an earlier request whose answer got lost.
-    fn remove(&self, user: i64, digests: &[String]) -> io::Result<()> {
+    /// Removes an account's chunks, and says which are gone now. One that
+    /// was not there is gone too: it went with an earlier try. The rest
+    /// stay put down to be removed and are tried again later.
+    fn remove(&self, user: i64, digests: &[String]) -> Vec<String> {
         match self {
             Self::Disk(root) => {
-                let mut failure = None;
-                for digest in digests {
-                    match fs::remove_file(root.join(format!("{user}/{digest}"))) {
-                        Err(e) if e.kind() != io::ErrorKind::NotFound => failure = Some(e),
-                        _ => {}
+                let gone = |digest: &&String| match fs::remove_file(root.join(format!("{user}/{digest}"))) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        eprintln!("object storage: a chunk could not be removed: {e}");
+                        false
                     }
-                }
-                failure.map_or(Ok(()), Err)
+                    _ => true,
+                };
+                digests.iter().filter(gone).cloned().collect()
             }
             Self::Remote(remote) => {
                 // One rclone for all of them: it looks up each name it is
-                // given and passes over those that are not there.
-                let mut cmd = rclone("delete", &format!("{remote}/{user}"));
-                let mut child = cmd.args(["--files-from", "-"]).stdin(Stdio::piped()).spawn()?;
-                let result = child.stdin.take().unwrap().write_all(digests.join("\n").as_bytes());
-                let status = child.wait()?;
-                result?;
-                if !status.success() {
-                    return Err(io::Error::other("object removal failed"));
+                // given and passes over those that are not there. When it
+                // fails there is no telling which went, so none is counted.
+                let run = || -> io::Result<bool> {
+                    let mut cmd = rclone("delete", &format!("{remote}/{user}"));
+                    let mut child = cmd.args(["--files-from", "-"]).stdin(Stdio::piped()).spawn()?;
+                    let result = child.stdin.take().unwrap().write_all(digests.join("\n").as_bytes());
+                    let status = child.wait()?;
+                    result?;
+                    Ok(status.success())
+                };
+                match run() {
+                    Ok(true) => digests.to_vec(),
+                    Ok(false) => {
+                        eprintln!("object storage: chunks could not be removed (may the storage key delete?)");
+                        Vec::new()
+                    }
+                    Err(e) => {
+                        eprintln!("object storage: chunks could not be removed: {e}");
+                        Vec::new()
+                    }
                 }
-                Ok(())
             }
+        }
+    }
+}
+
+/// Removes the chunks that are put down for it and can go now, of `user`
+/// or of every account, and gives their room back as each is really gone.
+/// What fails stays put down, counted, and is tried again: with the
+/// account's next request, when the server starts, and every hour.
+pub(super) fn finish_removals(store: &Store, user: Option<i64>) -> Result<(), StoreError> {
+    let backend = configured()?;
+    let _gate = GATE.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A chunk that will not go comes up again: stop at the first batch
+    // that brings nothing, and go on past one that brings something.
+    let mut skipped = std::collections::HashSet::new();
+    loop {
+        let due = store.due_removals(user, REMOVED_AT_ONCE + skipped.len())?;
+        let mut batches: std::collections::BTreeMap<i64, Vec<String>> = Default::default();
+        for (owner, digest) in due {
+            if !skipped.contains(&(owner, digest.clone())) {
+                batches.entry(owner).or_default().push(digest);
+            }
+        }
+        if batches.is_empty() {
+            return Ok(());
+        }
+        for (owner, digests) in batches {
+            let gone = backend.remove(owner, &digests);
+            store.confirm_removals(owner, &gone)?;
+            skipped.extend(digests.into_iter().filter(|digest| !gone.contains(digest)).map(|digest| (owner, digest)));
         }
     }
 }
@@ -134,7 +178,9 @@ pub(super) struct Removal {
 /// Removes chunks of a file that was deleted for good: `id` is the file's
 /// item, `digests` its chunks, as only a device can tell. Refused (409)
 /// while the item is live here: an edit made on another device brought it
-/// back, and it keeps its data. What an account stores gets smaller by it.
+/// back, and it keeps its data. The chunks are off the account's list at
+/// once and for good; they are removed from where they are kept, and stop
+/// counting toward a limit, as soon as that works and no backup needs them.
 pub(super) async fn remove(
     State(app): State<App>,
     SignedIn(user): SignedIn,
@@ -146,17 +192,17 @@ pub(super) async fn remove(
     if digests.len() > REMOVED_AT_ONCE || digests.iter().any(|d| d.len() != 64 || !d.bytes().all(hex)) {
         return Err(StoreError::Invalid("invalid digests"));
     }
-    let store = configured()?;
+    configured()?;
     tokio::task::spawn_blocking(move || {
-        let _gate = GATE.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // The chunks are forgotten first and removed second: one that is
-        // listed and not there would stop the backups, one that is there
-        // and not listed only waits for the device to ask again.
-        if !app.store.forget_objects(user, &id, &digests)? {
+        if !app.store.queue_removals(user, &id, &digests)? {
             let body = json!({ "error": "this file is not deleted; its data is kept" });
             return Ok((StatusCode::CONFLICT, Json(body)).into_response());
         }
-        store.remove(user, &digests).map_err(failed)?;
+        // The device has done its part. What cannot be removed now is the
+        // server's to try again, and is no failure of this request.
+        if let Err(error) = finish_removals(&app.store, Some(user)) {
+            eprintln!("object storage: removal put off: {error:?}");
+        }
         Ok(StatusCode::NO_CONTENT.into_response())
     })
     .await

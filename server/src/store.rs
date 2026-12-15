@@ -68,7 +68,14 @@ pub struct Store {
     limits: StorageLimits,
     /// What each account stores, in bytes; kept only where there is a limit.
     usage: Mutex<HashMap<i64, u64>>,
+    /// How long after a backup's copy of the database was made its chunks
+    /// may still be on their way to the backup, in milliseconds.
+    snapshot_hold: i64,
 }
+
+/// A backup is given this long to copy the chunks its database lists
+/// before one of them is removed: see `Store::due_removals`.
+pub const SNAPSHOT_HOLD: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
 /// How much may be stored, in bytes: by one account, and by all together.
 /// `None` is no limit, which is how a server starts unless it is told
@@ -176,6 +183,13 @@ CREATE TABLE IF NOT EXISTS file_objects (
     bytes INTEGER NOT NULL,
     PRIMARY KEY (user_id, digest)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS object_removals (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    digest TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    queued_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, digest)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS items (
     user_id INTEGER NOT NULL REFERENCES users(id),
     id TEXT NOT NULL,
@@ -207,45 +221,100 @@ impl Store {
 
     /// Notes that the account has the chunk `hash`. `charged` is what
     /// `charge_object` took for it; it is given back if the chunk was there
-    /// already, as when two uploads of it ran at once.
+    /// already, as when two uploads of it ran at once. A chunk that was
+    /// waiting to be removed is wanted again: it no longer waits, and is
+    /// counted once.
     pub(crate) fn record_object(&self, user: i64, hash: &str, size: usize, charged: u64) -> Result<()> {
-        let added =
-            self.conn().execute("INSERT OR IGNORE INTO file_objects VALUES (?1,?2,?3)", params![user, hash, size]);
-        if !matches!(added, Ok(1)) {
+        let noted = (|| {
+            let mut conn = self.conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let added =
+                tx.execute("INSERT OR IGNORE INTO file_objects VALUES (?1,?2,?3)", params![user, hash, size])?;
+            let waiting =
+                tx.execute("DELETE FROM object_removals WHERE user_id=?1 AND digest=?2", params![user, hash])?;
+            tx.commit()?;
+            Ok::<_, StoreError>((added == 1, waiting == 1))
+        })();
+        let (added, waiting) = noted.inspect_err(|_| self.refund(user, charged))?;
+        // Counted already: as stored, or as waiting to be removed.
+        if !added || waiting {
             self.refund(user, charged);
         }
-        added?;
         Ok(())
     }
 
-    /// Forgets chunks of a file that was deleted for good, and gives the
-    /// account their room back. Only for an item no device holds: one that
-    /// is deleted here, or that never came. For one that is live nothing is
-    /// done and the answer is `false`: an edit made on another device
-    /// brought the file back, and it keeps its data.
-    pub(crate) fn forget_objects(&self, user: i64, item: &str, digests: &[String]) -> Result<bool> {
+    /// Takes chunks of a file that was deleted for good off the account's
+    /// list and puts them down to be removed from where they are kept
+    /// (`due_removals`). They count toward a limit until they are really
+    /// gone. Only for an item no device holds: one that is deleted here, or
+    /// that never came. For one that is live nothing is done and the answer
+    /// is `false`: an edit made on another device brought the file back,
+    /// and it keeps its data.
+    pub(crate) fn queue_removals(&self, user: i64, item: &str, digests: &[String]) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let live: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE user_id=?1 AND id=?2 AND deleted=0)",
+            params![user, item],
+            |r| r.get(0),
+        )?;
+        if live {
+            return Ok(false);
+        }
+        // Read once the database is this request's alone: a backup that
+        // wrote its time before sees the chunk as queued after it.
+        let queued_at = now();
+        for digest in digests {
+            tx.execute(
+                "INSERT OR IGNORE INTO object_removals (user_id, digest, bytes, queued_at)
+                 SELECT user_id, digest, bytes, ?3 FROM file_objects WHERE user_id=?1 AND digest=?2",
+                params![user, digest, queued_at],
+            )?;
+            tx.execute("DELETE FROM file_objects WHERE user_id=?1 AND digest=?2", params![user, digest])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Chunks that can be removed now, of `user` or of every account, at
+    /// most `limit` of them. One that a backup under way may still have to
+    /// copy waits: the backup's copy of the database, made at `snapshot_at`,
+    /// lists every chunk that was queued after it.
+    pub(crate) fn due_removals(&self, user: Option<i64>, limit: usize) -> Result<Vec<(i64, String)>> {
+        let conn = self.conn();
+        let snapshot: Option<i64> =
+            conn.query_row("SELECT value FROM settings WHERE name = 'snapshot_at'", [], |r| r.get(0)).optional()?;
+        // Queued before this: on no backup's list, or on one that is done by now.
+        let before = match snapshot {
+            Some(at) if now().saturating_sub(at) < self.snapshot_hold => at,
+            _ => i64::MAX,
+        };
+        let mut statement = conn.prepare(
+            "SELECT user_id, digest FROM object_removals
+             WHERE (?1 IS NULL OR user_id = ?1) AND queued_at < ?2 ORDER BY user_id, digest LIMIT ?3",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = statement.query_map(params![user, before, limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The chunks are gone from where they were kept: they are forgotten,
+    /// and the account has their room back.
+    pub(crate) fn confirm_removals(&self, user: i64, digests: &[String]) -> Result<()> {
         let mut freed = 0u64;
         {
             let mut conn = self.conn();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let live: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM items WHERE user_id=?1 AND id=?2 AND deleted=0)",
-                params![user, item],
-                |r| r.get(0),
-            )?;
-            if live {
-                return Ok(false);
-            }
             for digest in digests {
                 let bytes: Option<u64> = tx
                     .query_row(
-                        "SELECT bytes FROM file_objects WHERE user_id=?1 AND digest=?2",
+                        "SELECT bytes FROM object_removals WHERE user_id=?1 AND digest=?2",
                         params![user, digest],
                         |r| r.get(0),
                     )
                     .optional()?;
                 if let Some(bytes) = bytes {
-                    tx.execute("DELETE FROM file_objects WHERE user_id=?1 AND digest=?2", params![user, digest])?;
+                    tx.execute("DELETE FROM object_removals WHERE user_id=?1 AND digest=?2", params![user, digest])?;
                     freed = freed.saturating_add(bytes).saturating_add(ROW_BYTES);
                 }
             }
@@ -254,7 +323,12 @@ impl Store {
         if self.limits.any() {
             self.refund(user, freed);
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// How many chunks wait to be removed, for all accounts.
+    pub fn waiting_removals(&self) -> Result<u64> {
+        Ok(self.conn().query_row("SELECT COUNT(*) FROM object_removals", [], |r| r.get(0))?)
     }
 
     /// Takes the room for a chunk of `size` bytes out of what the account
@@ -316,6 +390,8 @@ impl Store {
                      SELECT user_id, COALESCE(SUM(length(blob)), 0) + COUNT(*) * ?1 FROM revisions GROUP BY user_id
                      UNION ALL
                      SELECT user_id, COALESCE(SUM(bytes), 0) + COUNT(*) * ?1 FROM file_objects GROUP BY user_id
+                     UNION ALL
+                     SELECT user_id, COALESCE(SUM(bytes), 0) + COUNT(*) * ?1 FROM object_removals GROUP BY user_id
                  ) GROUP BY user_id",
             )?;
             let rows = statement.query_map(params![ROW_BYTES], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -371,7 +447,15 @@ impl Store {
             page: Page::default(),
             limits: StorageLimits::default(),
             usage: Mutex::default(),
+            snapshot_hold: SNAPSHOT_HOLD.as_millis() as i64,
         })
+    }
+
+    /// Another time for a backup to copy its chunks than the usual one; the
+    /// tests use none.
+    pub fn with_snapshot_hold(mut self, hold: std::time::Duration) -> Self {
+        self.snapshot_hold = i64::try_from(hold.as_millis()).unwrap_or(i64::MAX);
+        self
     }
 
     /// Another page size than the usual one; the tests use small ones.
@@ -401,6 +485,11 @@ impl Store {
         // The copy holds all the database does. SQLite fills a file that is
         // there and empty, and would make one anybody may read.
         private(part, true).map_err(io)?;
+        // The copy lists the chunks a backup goes on to fetch. Those are
+        // not removed while it may be at it: the running server reads here
+        // when the copy was made (`due_removals`).
+        self.conn()
+            .execute("INSERT OR REPLACE INTO settings (name, value) VALUES ('snapshot_at', ?1)", params![now()])?;
         self.conn().execute("VACUUM INTO ?1", params![part.to_str().ok_or(StoreError::Invalid("bad path"))?])?;
         let copy = Connection::open(part)?;
         copy.pragma_update(None, "synchronous", "FULL")?;

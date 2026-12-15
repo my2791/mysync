@@ -175,10 +175,21 @@ async fn main() {
             _ = terminate.recv() => {}
         }
     };
+    let store = Arc::new(store);
+    // What files deleted for good left behind when it could not be removed
+    // at once: tried again now and every hour.
+    let removals = store.clone();
+    tokio::spawn(async move {
+        let mut hourly = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+        loop {
+            hourly.tick().await;
+            let store = removals.clone();
+            let _ = tokio::task::spawn_blocking(move || mysync_server::finish_removals(&store)).await;
+        }
+    });
     if let Err(e) = axum::serve(
         listener,
-        router_with_alerts(Arc::new(store), &origins, alerts)
-            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        router_with_alerts(store, &origins, alerts).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
     .await

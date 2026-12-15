@@ -300,6 +300,9 @@ try {
     assert.equal(chunks(), expected)
   }
   const before = chunks()
+  // After a backup copied the database, chunks deleted since are kept for
+  // it to fetch: gone for the account, but not from the storage yet.
+  const held = !!process.env.TEST_BACKUP
   const trashTravel = async () => {
     await click('Options for Travel')
     accept()
@@ -321,14 +324,15 @@ try {
   accept()
   await click('Delete permanently')
   assert.equal(await page.locator('.file-tree .entry').count(),2)
-  await stored(before - 1)
+  await stored(held ? before : before - 1)
   await search.fill('Travel')
   accept()
   await click('Empty bin')
   await search.fill('')
   assert.equal(await page.locator('.file-tree .entry').count(),0)
   await page.locator('.sidebar .status',{hasText:'All changes saved'}).waitFor()
-  await stored(before - 2)
+  if (held) await new Promise(resolve => setTimeout(resolve, 3000))
+  await stored(held ? before : before - 2)
   await page.reload()
   await view.selectOption('Recycle bin')
   await page.getByText('Nothing here yet.').waitFor()

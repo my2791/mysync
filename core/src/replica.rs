@@ -374,6 +374,12 @@ impl Replica {
         self.entries.get(id).filter(|e| !e.deleted).map(|e| view(id, e))
     }
 
+    /// Items deleted here whose deletion the server has not taken yet, as
+    /// they were: an edit made on another device can still bring them back.
+    pub(crate) fn leaving_items(&self) -> impl Iterator<Item = (&str, &Content)> {
+        self.entries.iter().filter(|(_, e)| e.deleted).map(|(id, e)| (id.as_str(), &e.content))
+    }
+
     pub(crate) fn presence(&self, id: &str) -> Presence {
         match self.entries.get(id) {
             Some(entry) if entry.deleted => Presence::Leaving,
