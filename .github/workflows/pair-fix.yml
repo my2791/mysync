@@ -1,0 +1,48 @@
+name: Pair fix
+run-name: "Pair fix issue #${{ inputs.issue || github.event.issue.number }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Open issue number
+        required: true
+        type: string
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: pair-fix-${{ github.event.issue.number || inputs.issue }}-${{ github.actor }}
+  cancel-in-progress: false
+
+jobs:
+  implement:
+    if: >-
+      github.repository == 'my2791/mysync' && github.ref == 'refs/heads/main' &&
+      github.actor == 'davide-matasci' && github.triggering_actor == 'davide-matasci' &&
+      github.run_attempt == 1 &&
+      (github.event_name == 'workflow_dispatch' ||
+       (!github.event.issue.pull_request && github.event.comment.body == '/pair-fix'))
+    uses: ./.github/workflows/pair-pass.yml
+    with:
+      issue: ${{ inputs.issue || format('{0}', github.event.issue.number) }}
+    secrets:
+      claude: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      publisher: ${{ secrets.PAIR_GITHUB_TOKEN }}
+
+  correct:
+    needs: implement
+    if: needs.implement.outputs.fix == 'true' && github.run_attempt == 1
+    uses: ./.github/workflows/pair-pass.yml
+    with:
+      issue: ${{ inputs.issue || format('{0}', github.event.issue.number) }}
+      pr: ${{ needs.implement.outputs.pr }}
+      head: ${{ needs.implement.outputs.head }}
+    secrets:
+      claude: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      publisher: ${{ secrets.PAIR_GITHUB_TOKEN }}

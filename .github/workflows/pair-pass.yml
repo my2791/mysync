@@ -1,0 +1,106 @@
+name: One pair-fix pass
+on:
+  workflow_call:
+    inputs:
+      issue:
+        required: true
+        type: string
+      pr:
+        type: string
+      head:
+        type: string
+    secrets:
+      claude:
+        required: true
+      publisher:
+        required: true
+    outputs:
+      pr:
+        value: ${{ jobs.publish.outputs.pr }}
+      head:
+        value: ${{ jobs.publish.outputs.head }}
+      fix:
+        value: ${{ jobs.publish.outputs.fix }}
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+env:
+  ISSUE: ${{ inputs.issue }}
+  PR: ${{ inputs.pr }}
+  BASE: ${{ inputs.head || github.sha }}
+
+jobs:
+  edit:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASE }}
+          persist-credentials: false
+      - name: Prepare the issue and verified review comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/pair.mjs prompt > "$RUNNER_TEMP/task.txt"
+      - name: Install Claude Code
+        run: npm install --prefix "$RUNNER_TEMP/cli" --no-audit --no-fund @anthropic-ai/claude-code@2.1.345
+      - name: Edit files without shell, GitHub or MCP access
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.claude }}
+        run: |
+          test -n "$CLAUDE_CODE_OAUTH_TOKEN" || { echo "::error::Missing CLAUDE_CODE_OAUTH_TOKEN"; exit 1; }
+          "$RUNNER_TEMP/cli/node_modules/.bin/claude" -p --restricted --strict-mcp-config \
+            --disable-slash-commands --no-session-persistence --max-turns 75 \
+            --permission-mode dontAsk --tools "Read,Glob,Grep,Edit,Write" \
+            --allowedTools "Read,Glob,Grep,Edit,Write" \
+            < "$RUNNER_TEMP/task.txt" > "$RUNNER_TEMP/answer.txt"
+      - name: Collect changes for the separate publisher
+        run: |
+          git add -A
+          git diff --cached --binary > "$RUNNER_TEMP/change.patch"
+          test -s "$RUNNER_TEMP/change.patch" || { echo "::error::No patch. Inspect the issue or review manually."; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: patch-${{ inputs.pr || 'initial' }}
+          path: ${{ runner.temp }}/change.patch
+          retention-days: 1
+
+  publish:
+    needs: edit
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      pr: ${{ steps.publish.outputs.pr }}
+      head: ${{ steps.publish.outputs.head }}
+      fix: ${{ steps.wait.outputs.fix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASE }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: patch-${{ inputs.pr || 'initial' }}
+          path: ${{ runner.temp }}/pair
+      - name: Validate patch without executing changed code
+        run: |
+          git apply --cached --binary "$RUNNER_TEMP/pair/change.patch"
+          git diff --cached --check
+          node .github/pair.mjs validate
+      - name: Push and request a Codex review
+        id: publish
+        env:
+          GH_TOKEN: ${{ secrets.publisher }}
+        run: node .github/pair.mjs publish
+      - name: Wait for Codex on this exact revision
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_PR: ${{ steps.publish.outputs.pr }}
+          REVIEW_HEAD: ${{ steps.publish.outputs.head }}
+        run: node .github/pair.mjs wait
