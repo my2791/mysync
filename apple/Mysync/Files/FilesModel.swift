@@ -49,7 +49,7 @@ final class FilesModel: SyncedModel {
         guard !removing, Date() >= removeAfter else { return }
         let ids = replica.fileRemovals()
         guard !ids.isEmpty else {
-            keep()
+            storeQuietly()
             return
         }
         removing = true
@@ -75,7 +75,7 @@ final class FilesModel: SyncedModel {
                 removeAfter = Date().addingTimeInterval(5 * 60)
             }
             removing = false
-            keep()
+            storeQuietly()
         }
     }
 

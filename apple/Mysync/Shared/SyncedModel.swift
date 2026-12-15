@@ -103,7 +103,7 @@ class SyncedModel: ObservableObject {
 
     /// Stores what the replica keeps beside its items, which is nothing to
     /// send: no sync follows.
-    func keep() {
+    func storeQuietly() {
         do {
             try store.save(replica)
         } catch {
