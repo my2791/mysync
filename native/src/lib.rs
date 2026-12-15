@@ -1455,6 +1455,12 @@ impl Replica {
     pub fn file_records(&self) -> Result<String> {
         serde_json::to_string(&lock(&self.0).files()).map_err(invalid)
     }
+    pub fn delete_binned_file(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).delete_binned_file(&id, now)?)
+    }
+    pub fn empty_file_bin(&self, now: i64) -> Result<()> {
+        Ok(lock(&self.0).empty_file_bin(now)?)
+    }
     pub fn save_file(&self, id: String, patch: String, now: i64) -> Result<String> {
         let mut replica = lock(&self.0);
         let mut fields = replica.get(&id).map(|i| i.content.fields).unwrap_or_default();

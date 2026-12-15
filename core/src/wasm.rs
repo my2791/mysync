@@ -381,6 +381,12 @@ impl Replica {
     pub fn files(&self) -> JsResult<String> {
         to_json(&self.0.files())
     }
+    pub fn delete_binned_file(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.delete_binned_file(id, now as i64)?)
+    }
+    pub fn empty_file_bin(&mut self, now: f64) -> JsResult<()> {
+        Ok(self.0.empty_file_bin(now as i64)?)
+    }
     pub fn save_file(&mut self, id: &str, fields: &str, now: f64) -> JsResult<String> {
         Ok(self.0.save_file(id, serde_json::from_str(fields)?, now as i64)?)
     }

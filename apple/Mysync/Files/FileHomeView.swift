@@ -17,6 +17,8 @@ struct FileHomeView: View {
     @State private var naming = false
     @State private var editing: LibraryItem?
     @State private var name = ""
+    @State private var deleting: LibraryItem?
+    @State private var emptying = false
     @State private var leaving = false
 
     private var visible: [LibraryItem] {
@@ -70,6 +72,8 @@ struct FileHomeView: View {
                             Button("Import folder") { importingFolder = true }
                             Button("New folder") { editing = nil; name = ""; naming = true }
                             Button("Recycle bin") { bin = true; query = "" }
+                        } else if files.items.contains(where: { $0.fields.trashed != nil }) {
+                            Button("Empty bin", role: .destructive) { emptying = true }
                         }
                         Button("Sync now") { files.syncSoon(after: 0) }
                         Button("Sign out", role: .destructive) { leaving = true }
@@ -109,6 +113,20 @@ struct FileHomeView: View {
                     else { files.save("", ["name": name, "folder": true, "parent": parent]) }
                 }
             }
+            .alert("Delete permanently?", isPresented: Binding(
+                get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+            ), presenting: deleting) { item in
+                Button("Delete permanently", role: .destructive) { files.deleteBinned(item) }
+                Button("Cancel", role: .cancel) {}
+            } message: { item in
+                Text(item.fields.folder
+                     ? "Delete “\(item.fields.name)” and the contents moved to the bin with it? This cannot be undone."
+                     : "Delete “\(item.fields.name)”? This cannot be undone.")
+            }
+            .alert("Empty bin?", isPresented: $emptying) {
+                Button("Empty bin", role: .destructive) { files.emptyBin() }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("Permanently delete all files and folders in the bin, including items outside this search. This cannot be undone.") }
             .alert("Sign out?", isPresented: $leaving) {
                 Button("Sign out", role: .destructive, action: signOut)
                 Button("Cancel", role: .cancel) {}
@@ -167,8 +185,10 @@ struct FileHomeView: View {
     private func row(_ item: LibraryItem) -> some View {
         let f = item.fields
         return Button {
-            if bin { files.save(item.id, ["trashed": NSNull(), "parent": ""]) }
-            else if f.folder { parent = item.id; query = "" }
+            if bin {
+                let original = files.items.first { $0.id == f.parent && $0.fields.folder && $0.fields.trashed == nil }
+                files.save(item.id, ["trashed": NSNull(), "parent": original?.id ?? ""])
+            } else if f.folder { parent = item.id; query = "" }
             else { opening = item }
         } label: {
             Label(f.name, systemImage: bin ? "arrow.uturn.backward" : f.folder ? "folder" : "doc")
@@ -177,7 +197,9 @@ struct FileHomeView: View {
         }
         .disabled(files.busy)
         .contextMenu {
-            if !bin && !files.busy {
+            if bin && !files.busy {
+                Button("Delete permanently", role: .destructive) { deleting = item }
+            } else if !files.busy {
                 if !f.folder {
                     Button("Export…") { download = item; importing = true }
                 }
@@ -185,8 +207,8 @@ struct FileHomeView: View {
                 Button(f.favorite == true ? "Remove favorite" : "Add favorite") {
                     files.save(item.id, ["favorite": f.favorite != true])
                 }
-                if !f.folder || !files.items.contains(where: { $0.fields.parent == item.id && $0.fields.trashed == nil }) {
-                    Button("Move to bin", role: .destructive) { files.save(item.id, ["trashed": Int64(Date().timeIntervalSince1970 * 1000)]) }
+                Button("Move to bin", role: .destructive) {
+                    files.save(item.id, ["trashed": Int64(Date().timeIntervalSince1970 * 1000)])
                 }
             }
         }
