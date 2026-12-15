@@ -191,9 +191,9 @@ linux --root /data/alpine sh -c 'MYSYNC_DATA=/var/lib/mysync/mysync.sqlite /opt/
 
 ## Storage limits
 
-The server never removes anything: every version of every note stays, and
-every chunk of every file. Out of the box it also takes as much as it is
-sent. That is right for a server that is yours alone. Where other people
+The server removes next to nothing: every version of every note stays, and
+every chunk of every file but those of files deleted for good from the
+Myfiles bin. Out of the box it also takes as much as it is sent. That is right for a server that is yours alone. Where other people
 have accounts, or to keep a device gone wrong from filling the disk, set a
 limit in `/var/lib/mysync/env` and restart:
 
@@ -211,7 +211,8 @@ takes a moment on a large one).
 An account that reaches its limit is not cut down, and nothing is lost: the
 server refuses what does not fit, the apps say that the server has no more
 room, keep the changes on the device and send them again later. They go
-through once you raise the limit, the only way to make room. Choose it with
+through once you raise the limit or the account deletes files from the
+Myfiles bin for good, the only ways to make room. Choose it with
 that in mind, well above what the account holds today, and below what the
 disk has left after backups. The log says when a limit was reached, and so
 does an email if alerts are on.

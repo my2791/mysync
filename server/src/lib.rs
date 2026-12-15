@@ -31,6 +31,18 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 pub use store::Registration;
 
+/// Removes from where they are kept the chunks of files deleted for good
+/// that could not be removed when a device asked: the storage failed, or a
+/// backup still needed them. The server calls this when it starts and
+/// every hour. Does nothing where no file storage is configured.
+pub fn finish_removals(store: &Store) {
+    if store.waiting_removals().is_ok_and(|waiting| waiting > 0) {
+        if let Err(error) = objects::finish_removals(store, None) {
+            eprintln!("object storage: removal put off: {error:?}");
+        }
+    }
+}
+
 /// The largest sync accepted, in bytes. Only a signed-in device gets to send one.
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// The largest of every other request: none of them carries more than a few keys.
@@ -112,6 +124,10 @@ fn routes(app: App, origins: &[String]) -> Router {
         .route(
             "/v1/objects/{hash}",
             get(objects::download).post(objects::upload).layer(DefaultBodyLimit::max(objects::LIMIT)),
+        )
+        .route(
+            "/v1/items/{id}/objects/remove",
+            post(objects::remove).layer(DefaultBodyLimit::max(objects::REMOVAL_LIMIT)),
         )
         .layer(DefaultBodyLimit::max(MAX_SMALL_BODY))
         .layer(cors)

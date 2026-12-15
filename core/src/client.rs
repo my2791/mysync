@@ -92,6 +92,9 @@ impl From<crate::Error> for Failure {
 
 pub type Result<T> = std::result::Result<T, Failure>;
 
+/// How many chunks one request asks the server to remove; it takes up to 1000.
+const REMOVED_AT_ONCE: usize = 500;
+
 impl Response {
     /// The body of a good answer, or what went wrong.
     pub fn ok(&self) -> Result<&str> {
@@ -607,6 +610,68 @@ impl Session {
         let body =
             serde_json::to_string(&RevisionPage { revisions, ..Default::default() }).map_err(|_| unexpected())?;
         Ok(Response { status: 200, body })
+    }
+
+    /// What to ask so that the server removes the data of a file deleted
+    /// for good, one of [`Replica::file_removals`]: its chunks, a request
+    /// for so many at a time. `history` is every version the server has of
+    /// it, pages combined, which is where the chunks of its older versions
+    /// are read from. No requests when it has none to remove. Send them in
+    /// order, up to the first that fails, and give the answers to
+    /// [`Session::finish_file_removal`].
+    ///
+    /// Which chunks no other file uses is this device's reading, and only
+    /// as good as what it knows: a file that shares one may be back on the
+    /// server, restored on another device, without this one having heard.
+    /// So each request says how far the device has followed the server
+    /// (`seen`), and the server removes nothing if the account has changed
+    /// since. Build the requests after a sync that left nothing to fetch,
+    /// and send them at once.
+    ///
+    /// The same reading is no good while a file is changed or deleted here
+    /// and not yet synced, which may have happened while `history` was
+    /// fetched: the server still has that file's version from before, and
+    /// the chunks it uses. Then there are no requests either, and the file
+    /// stays listed for after the next sync: hand the (empty) answers to
+    /// [`Session::finish_file_removal`] as always, it knows.
+    pub fn file_removal_requests(&self, replica: &mut Replica, id: &str, history: &Response) -> Result<Vec<Request>> {
+        let revisions = history.revision_page()?.revisions;
+        let unsent = replica.unsent_files();
+        replica.put_off_removal(id, unsent);
+        if unsent {
+            return Ok(Vec::new());
+        }
+        let path = format!("/v1/items/{}/objects/remove", percent_encode(id));
+        let chunks = replica.file_removal_chunks(id, &revisions);
+        let (seen, epoch) = replica.seen();
+        let request =
+            |digests: &[String]| self.post(&path, &json!({ "digests": digests, "seen": seen, "epoch": epoch }));
+        chunks.chunks(REMOVED_AT_ONCE).map(request).collect()
+    }
+
+    /// Takes in the answers to [`Session::file_removal_requests`], all of
+    /// them or up to the first that failed. When every one is good the
+    /// file's data is gone from the server and the file is forgotten here.
+    /// Otherwise it is asked again later: an error says why, except where
+    /// the server kept the data because this device is behind (409): the
+    /// file is back there, or something else changed, on another device,
+    /// which the next sync brings. `false` when the server is one from
+    /// before it could remove data: asking it again for another file is of
+    /// no use until it is updated.
+    pub fn finish_file_removal(&self, replica: &mut Replica, id: &str, responses: &[Response]) -> Result<bool> {
+        // Nothing was asked, because it could not be: see `file_removal_requests`.
+        if replica.take_put_off_removal(id) {
+            return Ok(true);
+        }
+        for response in responses {
+            match response.status {
+                404 | 405 => return Ok(false),
+                409 => return Ok(true),
+                _ => response.ok()?,
+            };
+        }
+        replica.file_removed(id);
+        Ok(true)
     }
 
     /// One page, newest first, as the server gives it.

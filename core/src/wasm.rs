@@ -238,6 +238,23 @@ impl Session {
         sent(self.0.history(&replica.0, id, &answer(response)?))
     }
 
+    /// The requests that remove from the server the data of a file deleted
+    /// for good, as a JSON array; `history` is the combined answer of
+    /// `history_request` and its pages.
+    pub fn file_removal_requests(&self, replica: &mut Replica, id: &str, history: &str) -> JsResult<String> {
+        sent(self.0.file_removal_requests(&mut replica.0, id, &answer(history)?))
+    }
+
+    /// Takes in their answers, a JSON array of them as `send` gave them.
+    /// False when the server cannot remove data yet.
+    pub fn finish_file_removal(&self, replica: &mut Replica, id: &str, responses: &str) -> JsResult<bool> {
+        let responses = serde_json::from_str::<Vec<String>>(responses)?
+            .into_iter()
+            .map(|response| answer(&response))
+            .collect::<JsResult<Vec<_>>>()?;
+        self.0.finish_file_removal(&mut replica.0, id, &responses).map_err(fail)
+    }
+
     /// Every version of a contact the server has; the request is `history_request`.
     pub fn contact_history(&self, replica: &Replica, id: &str, response: &str) -> JsResult<String> {
         sent(self.0.contact_history(&replica.0, id, &answer(response)?))
@@ -386,6 +403,11 @@ impl Replica {
     }
     pub fn empty_file_bin(&mut self, now: f64) -> JsResult<()> {
         Ok(self.0.empty_file_bin(now as i64)?)
+    }
+    /// The files deleted for good whose data the server can remove now, as
+    /// a JSON array of ids. Store what `drain_persist` gives after it.
+    pub fn file_removals(&mut self) -> JsResult<String> {
+        to_json(&self.0.file_removals())
     }
     pub fn save_file(&mut self, id: &str, fields: &str, now: f64) -> JsResult<String> {
         Ok(self.0.save_file(id, serde_json::from_str(fields)?, now as i64)?)

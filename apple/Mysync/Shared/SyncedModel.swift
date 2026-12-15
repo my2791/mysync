@@ -101,6 +101,16 @@ class SyncedModel: ObservableObject {
         syncSoon(after: Self.editSyncDelay)
     }
 
+    /// Stores what the replica keeps beside its items, which is nothing to
+    /// send: no sync follows.
+    func storeQuietly() {
+        do {
+            try store.save(replica)
+        } catch {
+            connection = .problem("Changes cannot be saved on this device (\(words(error))).")
+        }
+    }
+
     /// Takes in what an extension of the app stored beside the app's own
     /// records while the app was running: the passkey the vault's AutoFill
     /// extension made. The app then shows it and sends it like a change of

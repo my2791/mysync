@@ -179,6 +179,19 @@ struct Meta {
 
 const META_KEY: &str = "meta";
 const ITEM_PREFIX: &str = "item:";
+/// A file deleted for good, whose chunks the server still has: see `files`.
+const REMOVAL_PREFIX: &str = "removal:";
+
+/// Where an item is on its way out of this replica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presence {
+    /// Here, and not deleted.
+    Live,
+    /// Deleted here; the server has not taken the deletion yet.
+    Leaving,
+    /// Not here: the server took its deletion, or it never left this device.
+    Gone,
+}
 
 pub struct Replica {
     key: Key,
@@ -186,6 +199,13 @@ pub struct Replica {
     epoch: String,
     skipped: usize,
     entries: BTreeMap<String, Entry>,
+    /// Files deleted for good, by id, with the chunks each had then. Kept
+    /// until the server has removed them; see `files`.
+    removals: BTreeMap<String, Vec<String>>,
+    removals_touched: BTreeSet<String>,
+    /// Files whose removal was put off the last time it was prepared; see
+    /// `put_off_removal`. Not kept.
+    removals_put_off: BTreeSet<String>,
     pending: Option<BTreeMap<String, Pushed>>,
     touched: BTreeSet<String>,
     meta_touched: bool,
@@ -219,6 +239,9 @@ impl Replica {
             epoch: String::new(),
             skipped: 0,
             entries: BTreeMap::new(),
+            removals: BTreeMap::new(),
+            removals_touched: BTreeSet::new(),
+            removals_put_off: BTreeSet::new(),
             pending: None,
             touched: BTreeSet::new(),
             meta_touched: false,
@@ -268,6 +291,8 @@ impl Replica {
             self.epoch = meta.epoch;
         } else if let Some(id) = name.strip_prefix(ITEM_PREFIX) {
             self.entries.insert(id.to_string(), serde_json::from_slice(&plain).map_err(invalid)?);
+        } else if let Some(id) = name.strip_prefix(REMOVAL_PREFIX) {
+            self.removals.insert(id.to_string(), serde_json::from_slice(&plain).map_err(invalid)?);
         }
         Ok(())
     }
@@ -315,6 +340,17 @@ impl Replica {
             };
             ops.push(PersistOp { key, value });
         }
+        for id in std::mem::take(&mut self.removals_touched) {
+            let key = format!("{REMOVAL_PREFIX}{id}");
+            let value = match self.removals.get(&id) {
+                Some(chunks) => {
+                    let plain = serde_json::to_vec(chunks).map_err(invalid)?;
+                    Some(crypto::seal_text(&self.key, key.as_bytes(), &plain)?)
+                }
+                None => None,
+            };
+            ops.push(PersistOp { key, value });
+        }
         if std::mem::take(&mut self.meta_touched) {
             let plain =
                 serde_json::to_vec(&Meta { cursor: self.cursor, epoch: self.epoch.clone() }).map_err(invalid)?;
@@ -340,6 +376,68 @@ impl Replica {
 
     pub fn get(&self, id: &str) -> Option<ItemView> {
         self.entries.get(id).filter(|e| !e.deleted).map(|e| view(id, e))
+    }
+
+    /// Items deleted here whose deletion the server has not taken yet, as
+    /// they were: an edit made on another device can still bring them back.
+    pub(crate) fn leaving_items(&self) -> impl Iterator<Item = (&str, &Content)> {
+        self.entries.iter().filter(|(_, e)| e.deleted).map(|(id, e)| (id.as_str(), &e.content))
+    }
+
+    pub(crate) fn presence(&self, id: &str) -> Presence {
+        match self.entries.get(id) {
+            Some(entry) if entry.deleted => Presence::Leaving,
+            Some(_) => Presence::Live,
+            None => Presence::Gone,
+        }
+    }
+
+    /// How far this device has followed the server: the cursor of the last
+    /// sync, and the name of the database that answered it.
+    pub(crate) fn seen(&self) -> (u64, &str) {
+        (self.cursor, &self.epoch)
+    }
+
+    /// Whether a file here is not as the server has it: changed or deleted
+    /// on this device, and not yet confirmed by the server. What the server
+    /// has of such a file, and with it the chunks its version there uses,
+    /// is not what this device shows.
+    pub(crate) fn unsent_files(&self) -> bool {
+        self.entries.values().any(|entry| entry.dirty && entry.content.kind == "file")
+    }
+
+    /// Notes that the removal of a file's data was prepared and found not
+    /// to be safe to ask for now (`true`), so that no requests were made
+    /// for it: their absence then does not mean that nothing is left to
+    /// remove. `false` takes the note back.
+    pub(crate) fn put_off_removal(&mut self, id: &str, put_off: bool) {
+        if put_off {
+            self.removals_put_off.insert(id.into());
+        } else {
+            self.removals_put_off.remove(id);
+        }
+    }
+
+    /// Whether the file's removal was put off, which this call forgets.
+    pub(crate) fn take_put_off_removal(&mut self, id: &str) -> bool {
+        self.removals_put_off.remove(id)
+    }
+
+    /// The files deleted for good whose chunks the server may still have.
+    pub(crate) fn removals(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.removals
+    }
+
+    /// Notes, or with `None` forgets, that the server still has the chunks
+    /// of a file deleted for good.
+    pub(crate) fn set_removal(&mut self, id: &str, chunks: Option<Vec<String>>) {
+        let changed = match chunks {
+            Some(chunks) => self.removals.insert(id.into(), chunks.clone()) != Some(chunks),
+            None => self.removals.remove(id).is_some(),
+        };
+        if changed {
+            self.removals_touched.insert(id.into());
+        }
     }
 
     /// Number of changes not yet confirmed by the server.
