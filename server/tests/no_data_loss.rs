@@ -217,6 +217,27 @@ fn conflicts_share_the_response_item_and_byte_budgets() {
 /// meanwhile. The server answers a few at a time; what it did not get to is
 /// neither accepted nor refused, and must go out again, not be forgotten.
 #[test]
+fn a_request_sent_again_as_it_was_is_taken_once() {
+    let store = Store::in_memory(Registration::First).unwrap();
+    let user = account(&store);
+    let mut phone = Replica::new(KEY);
+    let id = phone.create("note", text("hello\n"), 1).unwrap();
+    sync(&mut phone, &store, user, false);
+    phone.update(&id, text("hello world\n"), 2).unwrap();
+    sync(&mut phone, &store, user, true);
+
+    // Nothing was typed since, so the same request goes out again. The
+    // server knows it, and neither side takes the other for having gone back.
+    let request = phone.begin_sync().unwrap();
+    let response = store.sync(user, &request).unwrap();
+    assert_eq!((response.accepted.len(), response.conflicts.len()), (1, 0));
+    let outcome = phone.finish_sync(&response).unwrap();
+    assert!(!outcome.server_rolled_back && outcome.conflicts.is_empty() && !outcome.more);
+    assert_eq!(phone.unsent(), 0);
+    assert_eq!(store.revisions(user, &id, None).unwrap().revisions.len(), 2);
+}
+
+#[test]
 fn edits_the_server_did_not_get_to_are_sent_again() {
     let store = Store::in_memory(Registration::First).unwrap().with_page(Page { items: 2, bytes: usize::MAX });
     let user = account(&store);
