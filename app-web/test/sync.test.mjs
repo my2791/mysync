@@ -136,6 +136,25 @@ test('the next page waits for a successful commit', async t => {
   assert.equal(markers.size, 1)
 })
 
+test('what a sync is about to send is in the recovery copy before the request leaves', async t => {
+  const writing = Promise.withResolvers()
+  const { client } = setup(t, () => writing.promise)
+  const log = () => recoveryLog(client.session, client.app)
+  client.records.recovery = log()
+  // The edit is stored already. Starting the sync marks what goes out, and
+  // storage is slow to take the record with the mark.
+  client.link.sync_request = replica => {
+    replica.ops = first
+    return JSON.stringify({ url: 'https://example.org/sync' })
+  }
+  const done = client.syncNow()
+  assert.deepEqual(log().ops, first, 'a tab closed now still knows what it sent')
+  writing.resolve()
+  await done
+  assert.equal(await client.writes, true)
+  assert.deepEqual(log().ops, [])
+})
+
 test('reopening replays sealed edits and deletions before a successful retry', async t => {
   const { client } = setup(t, async () => { throw Error('disk full') })
   const log = () => recoveryLog(client.session, client.app)

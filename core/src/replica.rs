@@ -15,6 +15,10 @@
 //!   out again, is refused and this device's copy is sent back.
 //! * Local changes stay marked as unsent until the server confirms them, so a
 //!   lost connection or a crash at any point only means sending them again.
+//! * A request that got no answer may have arrived all the same. Everything
+//!   sent since the server last answered is remembered by a mark, so that
+//!   this device knows its own change when the server hands it back, and
+//!   does not take it for another device's.
 //!
 //! The replica does no input or output. The caller hands it the server's
 //! response and stores the records it asks to have stored, which is what lets
@@ -84,32 +88,72 @@ struct Entry {
     /// While dirty: the content at `server_rev`, the common ancestor for a
     /// merge. `None` if the item did not exist there.
     base: Option<Content>,
-    /// What was sent in requests that got no answer. The server may have
-    /// applied one of them all the same; if this comes back from it, it is
-    /// this device's own change and not somebody else's.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    sent: Vec<Pushed>,
+    /// A mark (see `mark`) for everything sent for the item since the server
+    /// last answered for it. The server may have applied any one of those
+    /// requests all the same, so none is forgotten before it answers; what
+    /// comes back from it bearing one of these marks is this device's own
+    /// change and not somebody else's. Earlier versions of the app kept
+    /// the versions themselves here, as `sent`: those are read as marks.
+    #[serde(
+        default,
+        rename = "unanswered",
+        alias = "sent",
+        deserialize_with = "marks",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    sent: Vec<String>,
 }
 
 /// What was sent for an item in a sync.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct Pushed {
     content: Content,
     deleted: bool,
 }
 
 impl Pushed {
-    fn is(&self, remote: &Remote) -> bool {
-        match remote {
-            Remote::Live(content) => !self.deleted && *content == self.content,
-            Remote::Gone(version) => self.deleted && *version == self.content.version,
-            Remote::Unproven | Remote::Unreadable => false,
+    /// What is sealed and sent: the content, or the proof of a deletion.
+    fn plain(&self) -> Result<Vec<u8>> {
+        if self.deleted {
+            serde_json::to_vec(&Tombstone { deleted: true, version: self.content.version }).map_err(invalid)
+        } else {
+            serde_json::to_vec(&self.content).map_err(invalid)
         }
     }
 }
 
-/// How many unanswered requests are remembered for an item.
-const SENT_KEPT: usize = 3;
+/// Stands for something sent for an item: short, where the thing itself can
+/// be as long as a note. `SEALED` marks what went out as it went out,
+/// sealed. No other device's edit seals to the same, even one that reads
+/// the same to the letter and the millisecond.
+fn mark(of: &[u8], bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(of);
+    hasher.update(bytes);
+    crypto::encode(&hasher.finalize()[..12])
+}
+
+const SEALED: &[u8] = b"mysync sent, sealed:";
+/// A version as it read, from a record that kept the versions themselves.
+const READ: &[u8] = b"mysync sent, read:";
+
+/// Reads an entry's marks, also from a record that still holds the versions
+/// themselves.
+fn marks<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Sent {
+        Mark(String),
+        Version(Pushed),
+    }
+    let sent = Vec::<Sent>::deserialize(deserializer)?;
+    let marks = sent.into_iter().map(|sent| match sent {
+        Sent::Mark(mark) => Ok(mark),
+        Sent::Version(pushed) => pushed.plain().map(|plain| mark(READ, &plain)),
+    });
+    marks.collect::<Result<_>>().map_err(serde::de::Error::custom)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ItemView {
@@ -207,6 +251,10 @@ pub struct Replica {
     /// `put_off_removal`. Not kept.
     removals_put_off: BTreeSet<String>,
     pending: Option<BTreeMap<String, Pushed>>,
+    /// What last went out for an item that still waits for its answer, and
+    /// how it was sealed: it goes out again just so for as long as the item
+    /// stays as it is, and needs no new mark. Not kept.
+    sealed: BTreeMap<String, (Pushed, String)>,
     touched: BTreeSet<String>,
     meta_touched: bool,
     /// Items whose last sync brought back something this device cannot
@@ -243,6 +291,7 @@ impl Replica {
             removals_touched: BTreeSet::new(),
             removals_put_off: BTreeSet::new(),
             pending: None,
+            sealed: BTreeMap::new(),
             touched: BTreeSet::new(),
             meta_touched: false,
             stuck: BTreeSet::new(),
@@ -498,6 +547,10 @@ impl Replica {
 
     /// Starts a sync: returns what to send to the server. Follow with
     /// `finish_sync` (with the response) or `abort_sync` (if none came).
+    ///
+    /// What goes out for an item is remembered from here on, until the
+    /// server answers for it: store `drain_persist` before sending, so that
+    /// it is remembered even if the app is stopped before the answer.
     pub fn begin_sync(&mut self) -> Result<SyncRequest> {
         if self.pending.is_some() {
             return Err(Error::SyncInProgress);
@@ -505,15 +558,15 @@ impl Replica {
         let mut changes = Vec::new();
         let mut pending = BTreeMap::new();
         let mut bytes = 0usize;
+        self.sealed.retain(|id, _| self.entries.get(id).is_some_and(|e| e.dirty && !e.sent.is_empty()));
         // What is stuck goes last, so that it never keeps the rest waiting.
         let (entries, stuck) = (&self.entries, &self.stuck);
         let dirty = |last: bool| entries.iter().filter(move |(id, e)| e.dirty && stuck.contains(*id) == last);
         for (id, entry) in dirty(false).chain(dirty(true)) {
-            let blob = if entry.deleted {
-                let tombstone = Tombstone { deleted: true, version: entry.content.version };
-                crypto::seal_text(&self.key, id.as_bytes(), &serde_json::to_vec(&tombstone).map_err(invalid)?)?
-            } else {
-                self.encrypt(id, &entry.content)?
+            let pushed = Pushed { content: entry.content.clone(), deleted: entry.deleted };
+            let blob = match self.sealed.get(id) {
+                Some((before, blob)) if *before == pushed => blob.clone(),
+                _ => crypto::seal_text(&self.key, id.as_bytes(), &pushed.plain()?)?,
             };
             bytes = bytes.saturating_add(blob.len());
             let full = changes.len() >= self.push_limit.changes.max(1) || bytes > self.push_limit.bytes;
@@ -521,7 +574,18 @@ impl Replica {
                 break;
             }
             changes.push(Change { id: id.clone(), base_rev: entry.server_rev, deleted: entry.deleted, blob });
-            pending.insert(id.clone(), Pushed { content: entry.content.clone(), deleted: entry.deleted });
+            pending.insert(id.clone(), pushed);
+        }
+        for change in &changes {
+            let (Some(entry), Some(pushed)) = (self.entries.get_mut(&change.id), pending.get(&change.id)) else {
+                continue;
+            };
+            let mark = mark(SEALED, &crypto::decode(&change.blob)?);
+            if !entry.sent.contains(&mark) {
+                entry.sent.push(mark);
+                self.touched.insert(change.id.clone());
+            }
+            self.sealed.insert(change.id.clone(), (pushed.clone(), change.blob.clone()));
         }
         self.pending = Some(pending);
         Ok(SyncRequest { since: self.cursor, changes })
@@ -529,18 +593,11 @@ impl Replica {
 
     /// The request got no usable answer. Nothing is lost: every change is
     /// still marked unsent and goes out again with the next sync. The server
-    /// may have applied the request before the answer went missing, so what
-    /// was sent is remembered, to be recognised when it comes back.
+    /// may have applied the request before the answer went missing; what was
+    /// sent is remembered since `begin_sync`, to be recognised when it comes
+    /// back.
     pub fn abort_sync(&mut self) {
-        for (id, pushed) in self.pending.take().into_iter().flatten() {
-            let Some(entry) = self.entries.get_mut(&id) else { continue };
-            if !entry.sent.contains(&pushed) {
-                entry.sent.push(pushed);
-                let extra = entry.sent.len().saturating_sub(SENT_KEPT);
-                entry.sent.drain(..extra);
-                self.touched.insert(id);
-            }
-        }
+        self.pending = None;
     }
 
     pub fn finish_sync(&mut self, response: &SyncResponse) -> Result<SyncOutcome> {
@@ -631,12 +688,12 @@ impl Replica {
         if self.entries.get(id).is_some_and(|e| e.server_rev >= item.rev) {
             return Ok(());
         }
-        let theirs = match self.read_remote(item) {
-            Remote::Unreadable => {
+        let (theirs, their_marks) = match self.read_remote(item) {
+            (Remote::Unreadable, _) => {
                 outcome.unreadable.push(id.clone());
                 return Ok(());
             }
-            theirs => theirs,
+            read => read,
         };
         let clean = |content: Content| Entry {
             sent: Vec::new(),
@@ -658,12 +715,15 @@ impl Replica {
         self.touched.insert(id.clone());
 
         // This device's own change, from a request whose answer never came.
-        if let Some(sent) = ours.sent.iter().find(|sent| sent.is(&theirs)) {
-            let unchanged_since = ours.deleted == sent.deleted && (ours.deleted || ours.content == sent.content);
+        if their_marks.iter().any(|mark| ours.sent.contains(mark)) {
+            let (unchanged_since, sent) = match &theirs {
+                Remote::Live(content) => (!ours.deleted && ours.content == *content, Some(content.clone())),
+                _ => (ours.deleted, None),
+            };
             let mut entry = Entry { server_rev: item.rev, sent: Vec::new(), ..ours.clone() };
             outcome.pushed += 1;
             if !unchanged_since {
-                entry.base = (!sent.deleted).then(|| sent.content.clone());
+                entry.base = sent;
                 self.entries.insert(id.clone(), entry);
             } else if entry.deleted {
                 self.entries.remove(id);
@@ -796,14 +856,18 @@ impl Replica {
 
     /// Opens what the server sent for an item. Its word that the item is
     /// deleted counts for nothing; only what a device sealed does.
-    fn read_remote(&self, item: &ServerItem) -> Remote {
-        let Ok(plain) = crypto::open_text(&self.key, item.id.as_bytes(), &item.blob) else {
-            return if item.deleted { Remote::Unproven } else { Remote::Unreadable };
+    /// With it come the marks it would have here if this device sent it.
+    fn read_remote(&self, item: &ServerItem) -> (Remote, Vec<String>) {
+        let opened = crypto::decode(&item.blob)
+            .and_then(|sealed| Ok((crypto::open(&self.key, item.id.as_bytes(), &sealed)?, sealed)));
+        let Ok((plain, sealed)) = opened else {
+            return (if item.deleted { Remote::Unproven } else { Remote::Unreadable }, Vec::new());
         };
-        if let Ok(Tombstone { deleted: true, version }) = serde_json::from_slice(&plain) {
-            return Remote::Gone(version);
-        }
-        serde_json::from_slice(&plain).map_or(Remote::Unreadable, Remote::Live)
+        let remote = match serde_json::from_slice(&plain) {
+            Ok(Tombstone { deleted: true, version }) => Remote::Gone(version),
+            _ => serde_json::from_slice(&plain).map_or(Remote::Unreadable, Remote::Live),
+        };
+        (remote, vec![mark(SEALED, &sealed), mark(READ, &plain)])
     }
 
     /// The server offered a version that is not newer than this device's, and
@@ -824,11 +888,6 @@ impl Replica {
             self.touched.insert(copy_id);
         }
         Ok(())
-    }
-
-    fn encrypt(&self, id: &str, content: &Content) -> Result<String> {
-        let plain = serde_json::to_vec(content).map_err(invalid)?;
-        crypto::seal_text(&self.key, id.as_bytes(), &plain)
     }
 
     /// Decrypts a blob as the server holds it (also used to read old revisions).
@@ -1605,6 +1664,212 @@ mod tests {
         let outcome = settle(&mut a, &mut server);
         assert!(outcome.conflicts.is_empty());
         assert_eq!(all_texts(&a), ["hello world!!"]);
+    }
+
+    #[test]
+    fn own_changes_are_known_however_many_answers_were_lost() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.create("note", text("hello"), 1).unwrap();
+        sync(&mut a, &mut server);
+
+        // Typing goes on through one unanswered request after another. The
+        // server takes the first and, the note having moved on, none after.
+        for (n, typed) in ["hello w", "hello wo", "hello wor", "hello worl", "hello world"].into_iter().enumerate() {
+            a.update(&id, text(typed), 2 + n as i64).unwrap();
+            sync_losing_the_answer(&mut a, &mut server);
+        }
+        assert_eq!(server.history.len(), 2, "the note as it was made, and as it first went out again");
+        assert_eq!(a.decrypt(&id, &server.items[&id].blob).unwrap().fields, text("hello w"));
+
+        let outcome = settle(&mut a, &mut server);
+        assert!(outcome.conflicts.is_empty() && outcome.merged.is_empty() && outcome.changed.is_empty());
+        assert_eq!((all_texts(&a), a.unsent()), (vec!["hello world".to_string()], 0));
+        settle(&mut b, &mut server);
+        assert_eq!(all_texts(&b), ["hello world"]);
+
+        // Requests that never arrive hold nothing back: the first sync that
+        // gets through leaves the server with the note as it is now.
+        for (n, typed) in ["hello world,", "hello world, again"].into_iter().enumerate() {
+            a.update(&id, text(typed), 10 + n as i64).unwrap();
+            a.begin_sync().unwrap();
+            a.abort_sync();
+        }
+        let outcome = sync(&mut a, &mut server);
+        assert!((outcome.pushed, outcome.more, a.unsent()) == (1, false, 0));
+        assert_eq!(a.decrypt(&id, &server.items[&id].blob).unwrap().fields, text("hello world, again"));
+    }
+
+    #[test]
+    fn own_changes_are_known_after_any_number_of_unanswered_requests() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.create("note", text("typed: "), 1).unwrap();
+        sync(&mut a, &mut server);
+
+        // The server takes one more letter and its answer is lost. Then, for
+        // a long time, a letter is typed before every request, and none of
+        // them arrives.
+        let mut typed = String::from("typed: a");
+        a.update(&id, text(&typed), 2).unwrap();
+        sync_losing_the_answer(&mut a, &mut server);
+        for n in 0..1500 {
+            typed.push(char::from(b'b' + (n % 25) as u8));
+            a.update(&id, text(&typed), 3 + n).unwrap();
+            a.begin_sync().unwrap();
+            a.abort_sync();
+        }
+        let outcome = settle(&mut a, &mut server);
+        assert!(outcome.conflicts.is_empty() && outcome.merged.is_empty() && outcome.changed.is_empty());
+        assert_eq!((all_texts(&a), a.unsent()), (vec![typed.clone()], 0));
+        settle(&mut b, &mut server);
+        assert_eq!(all_texts(&b), [typed]);
+    }
+
+    #[test]
+    fn asking_again_with_nothing_changed_leaves_nothing_more_to_store() {
+        let (mut server, mut a) = (MemoryServer::default(), Replica::new(KEY));
+        let id = a.create("note", text("hello"), 1).unwrap();
+        sync(&mut a, &mut server);
+        a.update(&id, text("hello world"), 2).unwrap();
+        sync_losing_the_answer(&mut a, &mut server);
+        assert!(!a.drain_persist().unwrap().is_empty());
+
+        // As when the app looks for a connection every few seconds: the
+        // same request goes out again, and the record does not grow.
+        for _ in 0..5 {
+            let request = a.begin_sync().unwrap();
+            assert_eq!(request.changes[0].blob, server.items[&id].blob);
+            a.abort_sync();
+            assert!(a.drain_persist().unwrap().is_empty());
+        }
+        let outcome = settle(&mut a, &mut server);
+        assert!(outcome.conflicts.is_empty() && outcome.merged.is_empty() && outcome.changed.is_empty());
+        assert_eq!((all_texts(&a), a.unsent(), server.history.len()), (vec!["hello world".to_string()], 0, 2));
+    }
+
+    #[test]
+    fn another_devices_identical_edit_is_not_taken_for_the_request_under_way() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.create("note", text("Meet Monday"), 1).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+
+        // Both make the same change in the same millisecond, so that what
+        // each seals reads the same. B's gets there first.
+        a.update(&id, text("Meet Tuesday"), 2).unwrap();
+        b.update(&id, text("Meet Tuesday"), 2).unwrap();
+        assert_eq!(a.get(&id).unwrap().content, b.get(&id).unwrap().content);
+        sync(&mut b, &mut server);
+
+        // A's request is under way when A changes the line again. What the
+        // server hands back is B's, not what A sent: both are kept.
+        let request = a.begin_sync().unwrap();
+        a.update(&id, text("Meet Friday"), 3).unwrap();
+        let outcome = a.finish_sync(&server.sync(&request)).unwrap();
+        assert_eq!((outcome.conflicts.len(), outcome.pushed), (1, 0));
+        settle(&mut a, &mut server);
+        settle(&mut b, &mut server);
+        assert_eq!(all_texts(&a), ["Meet Friday", "Meet Tuesday"]);
+        assert_eq!(all_texts(&b), all_texts(&a));
+
+        // The same when the answer to an earlier request of A's was lost.
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.create("note", text("Meet Monday"), 1).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+        a.update(&id, text("Meet Tuesday"), 2).unwrap();
+        b.update(&id, text("Meet Tuesday"), 2).unwrap();
+        sync(&mut b, &mut server);
+        sync_losing_the_answer(&mut a, &mut server);
+        a.update(&id, text("Meet Friday"), 3).unwrap();
+        assert_eq!(settle(&mut a, &mut server).conflicts.len(), 1);
+        settle(&mut b, &mut server);
+        assert_eq!(all_texts(&a), ["Meet Friday", "Meet Tuesday"]);
+        assert_eq!(all_texts(&b), all_texts(&a));
+    }
+
+    #[test]
+    fn what_an_earlier_version_of_the_app_remembered_is_still_known() {
+        let (mut server, mut a) = (MemoryServer::default(), Replica::new(KEY));
+        let id = a.create("note", text("hello"), 1).unwrap();
+        sync(&mut a, &mut server);
+        a.update(&id, text("hello wor"), 2).unwrap();
+        sync_losing_the_answer(&mut a, &mut server);
+        a.update(&id, text("hello world"), 3).unwrap();
+
+        // The record as it was written then: the version sent, whole, as `sent`.
+        let name = format!("{ITEM_PREFIX}{id}");
+        let mut entry = serde_json::to_value(&a.entries[&id]).unwrap();
+        let sent = a.decrypt(&id, &server.items[&id].blob).unwrap();
+        entry.as_object_mut().unwrap().remove("unanswered").expect("the mark of what was sent");
+        entry["sent"] = json!([{ "content": sent, "deleted": false }]);
+        let record = crypto::seal_text(&KEY, name.as_bytes(), entry.to_string().as_bytes()).unwrap();
+
+        let mut updated = Replica::load(KEY, [(name.as_str(), record.as_str())]).unwrap();
+        let outcome = settle(&mut updated, &mut server);
+        assert!(outcome.conflicts.is_empty() && outcome.merged.is_empty() && outcome.changed.is_empty());
+        assert_eq!((all_texts(&updated), updated.unsent()), (vec!["hello world".to_string()], 0));
+    }
+
+    #[test]
+    fn a_request_under_way_when_the_app_stops_is_not_forgotten() {
+        let (mut server, mut a) = (MemoryServer::default(), Replica::new(KEY));
+        let id = a.create("note", text("hello"), 1).unwrap();
+        sync(&mut a, &mut server);
+        let mut disk = BTreeMap::new();
+        let mut store = |replica: &mut Replica| {
+            disk.extend(replica.drain_persist().unwrap().into_iter().filter_map(|op| Some((op.key, op.value?))));
+            disk.clone()
+        };
+
+        // What is about to go out is marked, and the mark stored, before it
+        // goes. More is typed, the server takes the request, and the app is
+        // stopped before the answer: only what is stored says what was sent.
+        a.update(&id, text("hello wor"), 2).unwrap();
+        let request = a.begin_sync().unwrap();
+        store(&mut a);
+        a.update(&id, text("hello world"), 3).unwrap();
+        let disk = store(&mut a);
+        server.sync(&request);
+
+        let mut restarted = Replica::load(KEY, disk.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap();
+        let outcome = settle(&mut restarted, &mut server);
+        assert!(outcome.conflicts.is_empty() && outcome.merged.is_empty() && outcome.changed.is_empty());
+        assert_eq!((all_texts(&restarted), restarted.unsent()), (vec!["hello world".to_string()], 0));
+        assert_eq!(restarted.decrypt(&id, &server.items[&id].blob).unwrap().fields, text("hello world"));
+    }
+
+    #[test]
+    fn another_devices_edit_still_merges_or_collides_after_a_lost_answer() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.create("note", text("one\ntwo\nthree\n"), 1).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+
+        // A's request never arrives, and A types on. B changes another line.
+        a.update(&id, text("ONE\ntwo\nthree\n"), 2).unwrap();
+        a.begin_sync().unwrap();
+        a.abort_sync();
+        a.update(&id, text("ONE!\ntwo\nthree\n"), 3).unwrap();
+        b.update(&id, text("one\ntwo\nTHREE\n"), 4).unwrap();
+        sync(&mut b, &mut server);
+        let outcome = settle(&mut a, &mut server);
+        assert_eq!((outcome.merged, outcome.conflicts), (vec![id.clone()], vec![]));
+        assert_eq!(all_texts(&a), ["ONE!\ntwo\nTHREE\n"]);
+        settle(&mut b, &mut server);
+
+        // The same line on both: A's newest text is the one kept as a copy.
+        a.update(&id, text("ONE!\ntwo\nTHREE, says a\n"), 5).unwrap();
+        a.begin_sync().unwrap();
+        a.abort_sync();
+        a.update(&id, text("ONE!\ntwo\nTHREE, says a!\n"), 6).unwrap();
+        b.update(&id, text("ONE!\ntwo\nTHREE, says b\n"), 7).unwrap();
+        sync(&mut b, &mut server);
+        let outcome = settle(&mut a, &mut server);
+        assert_eq!(outcome.conflicts.len(), 1);
+        assert_eq!(text_of(&a, &id), "ONE!\ntwo\nTHREE, says b\n");
+        assert_eq!(text_of(&a, &outcome.conflicts[0].copy_id), "ONE!\ntwo\nTHREE, says a!\n");
+        settle(&mut b, &mut server);
+        assert_eq!(all_texts(&a), all_texts(&b));
     }
 
     #[test]

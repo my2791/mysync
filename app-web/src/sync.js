@@ -171,7 +171,15 @@ export class Synced extends EventTarget {
     const fetching = this.fetching
     try {
       this.flush()
-      const response = await send(core(() => this.link.sync_request(this.replica)))
+      const request = core(() => this.link.sync_request(this.replica))
+      // What is about to go out is marked, and the mark is kept before the
+      // request leaves: like an edit, at once in the copy that outlasts the
+      // tab, and then in storage. Should the tab be closed before the
+      // answer, the replica still knows its own change when the server
+      // hands it back, and does not take it for another device's. The write
+      // is not waited for: storage that is slow must not hold up the sync.
+      this.persist(true)
+      const response = await send(request)
       // Anything typed while the request was under way belongs to the merge.
       this.flush()
       let outcome
