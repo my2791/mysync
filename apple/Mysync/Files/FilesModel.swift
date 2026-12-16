@@ -68,19 +68,20 @@ final class FilesModel: SyncedModel {
             defer { self.notifying = false }
             while self.needsSignal || self.needsRescan {
                 guard Keychain.load()?.token == self.info.token else { return }
-                let rescan = self.needsRescan
                 self.needsSignal = false
-                self.needsRescan = false
                 do {
-                    guard let manager = NSFileProviderManager(for: FilesDomain.domain(self.info)) else {
+                    let domain = FilesDomain.domain(self.info)
+                    guard let manager = NSFileProviderManager(for: domain) else {
                         throw NSFileProviderError(.providerNotFound)
                     }
+                    if self.needsRescan {
+                        try Data().write(to: FilesDomain.rescanMarker(domain), options: .atomic)
+                        self.needsRescan = false
+                    }
                     try await manager.signalEnumerator(for: .workingSet)
-                    if rescan { try await manager.reimportItems(below: .rootContainer) }
                     self.providerProblem = nil
                 } catch {
                     self.needsSignal = true
-                    self.needsRescan = self.needsRescan || rescan
                     self.providerProblem = "Apple Files could not refresh (\(error.localizedDescription))."
                     return
                 }

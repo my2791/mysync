@@ -32,6 +32,20 @@ struct ListingHistory {
         listings.first { $0.anchor == anchor }
     }
 
+    func baseline(for anchor: Data, current: Listing, rescanMarker: URL?) throws -> Listing? {
+        // Consume the request before the unchanged-anchor shortcut. Only
+        // working-set change enumeration receives a marker URL.
+        if let rescanMarker {
+            do {
+                try FileManager.default.removeItem(at: rescanMarker)
+                return nil
+            } catch CocoaError.fileNoSuchFile {
+                // No manual refresh pending.
+            }
+        }
+        return anchor == current.anchor ? current : listing(for: anchor)
+    }
+
     mutating func remember(_ listing: Listing) {
         guard listings.first?.anchor != listing.anchor else { return }
         listings = [listing] + Array(listings.prefix(1))

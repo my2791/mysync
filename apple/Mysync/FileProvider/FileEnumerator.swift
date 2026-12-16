@@ -65,8 +65,9 @@ final class FileEnumerator: NSObject, NSFileProviderEnumerator {
         store.run { [self] _, tree in
             let all = try items(tree)
             let current = snapshot(all)
-            let baseline = anchor.rawValue == current.anchor
-                ? current : store.histories[container]?.listing(for: anchor.rawValue)
+            let marker = container == .workingSet ? try FilesDomain.rescanMarker(store.domain) : nil
+            let history = store.histories[container] ?? ListingHistory()
+            let baseline = try history.baseline(for: anchor.rawValue, current: current, rescanMarker: marker)
             guard let baseline else { throw NSFileProviderError(.syncAnchorExpired) }
             let changes = current.changes(since: baseline)
             let deleted = changes.deleted.map { ItemID($0) }
