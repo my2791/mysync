@@ -9,11 +9,14 @@ final class ProviderStore {
     private var tail: Task<Void, Never>?
     private var invalidated = false
     private var cached: (token: String, replica: Replica)?
-    /// Each container's last enumerated snapshot. Only touched inside `run`.
-    var snapshots = [NSFileProviderItemIdentifier: FileEnumerator.Snapshot]()
+    /// Only touched inside `run`.
+    var histories = [NSFileProviderItemIdentifier: ListingHistory]()
 
     init(_ domain: NSFileProviderDomain) {
         self.domain = domain
+        let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("working-set-" + domain.identifier.rawValue + ".plist")
+        histories[.workingSet] = ListingHistory(url: url)
     }
 
     func invalidate() {

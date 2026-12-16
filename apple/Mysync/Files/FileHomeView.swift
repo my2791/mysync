@@ -34,6 +34,7 @@ struct FileHomeView: View {
             let rows = visible
             List {
                 if let status = files.status { Text(status).font(.caption) }
+                if let problem = files.providerProblem { Text(problem).font(.caption) }
                 if let progress = files.folderProgress {
                     importReport(progress)
                 }
@@ -75,7 +76,7 @@ struct FileHomeView: View {
                         } else if files.items.contains(where: { $0.fields.trashed != nil }) {
                             Button("Empty bin", role: .destructive) { emptying = true }
                         }
-                        Button("Sync now") { files.syncSoon(after: 0) }
+                        Button("Sync now") { files.syncNow() }
                         Button("Sign out", role: .destructive) { leaving = true }
                     } label: { Image(systemName: "ellipsis.circle") }
                     .disabled(files.busy)

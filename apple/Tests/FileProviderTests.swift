@@ -5,7 +5,40 @@ import MysyncCore
 /// an Apple ID. Use a disposable registration-enabled server with object storage.
 @main
 struct FileProviderTests {
+    static func checkListingHistory() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let first = Data([1]), second = Data([2])
+        let old = ListingHistory.Listing(anchor: first, versions: [
+            "renamed": first, "moved": first, "removed": first, "same": first
+        ])
+        let new = ListingHistory.Listing(anchor: second, versions: [
+            "renamed": second, "moved": second, "folder": first, "same": first
+        ])
+        var history = ListingHistory(url: url)
+        history.remember(old)
+        // The extension exited. Files may also request a fresh anchor before
+        // asking for changes from the last anchor it actually committed.
+        var restarted = ListingHistory(url: url)
+        restarted.remember(new)
+        restarted.remember(new)
+        let retry = ListingHistory(url: url)
+        guard let baseline = retry.listing(for: first), let current = retry.listing(for: second) else {
+            fatalError("Missing working-set history after restart")
+        }
+        let changes = current.changes(since: baseline)
+        precondition(changes.deleted == ["removed"])
+        precondition(changes.updated == ["renamed", "moved", "folder"])
+        let unchanged = current.changes(since: new)
+        precondition(unchanged.deleted.isEmpty && unchanged.updated.isEmpty)
+        restarted.remember(.init(anchor: Data([3]), versions: [:]))
+        precondition(ListingHistory(url: url).listing(for: first) == nil)
+        try Data([0]).write(to: url)
+        precondition(ListingHistory(url: url).listing(for: second) == nil)
+    }
+
     static func main() async throws {
+        try checkListingHistory()
         guard let server = ProcessInfo.processInfo.environment["MYSYNC_TEST_SERVER"] else {
             fatalError("Set MYSYNC_TEST_SERVER to a test server")
         }
