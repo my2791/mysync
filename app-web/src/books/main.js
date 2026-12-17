@@ -560,6 +560,9 @@ async function openBooks(session) {
       }))
     }
     showReadings()
+    // The readings are written only when they were changed here, so that one
+    // another device added while the form was open is not taken out again.
+    const readingsBefore = JSON.stringify(readings)
     const addReading = h('button', { type: 'button', onclick: () => { readings = [...readings, { id: '', start: '', finish: '', done: true }]; showReadings(); tellUnsent() } }, 'Add a reading')
 
     const message = h('p.message', { role: 'status' })
@@ -573,7 +576,7 @@ async function openBooks(session) {
       tags: splitTags(tags.value),
       rating: Number(rating.value) || null,
       notes: notes.value,
-      ...(book ? { readings } : {}),
+      ...(book && JSON.stringify(readings) !== readingsBefore ? { readings } : {}),
     })
     const before = JSON.stringify([typed(), shelf.value])
     const changed = () => JSON.stringify([typed(), shelf.value]) !== before || cover.kind !== 'keep' || (!book && !!filled)

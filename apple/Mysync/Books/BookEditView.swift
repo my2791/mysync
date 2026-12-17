@@ -1,0 +1,450 @@
+import MysyncCore
+import PhotosUI
+import SwiftUI
+import UIKit
+
+/// One name in the form's list of authors.
+private struct Name: Identifiable, Equatable {
+    let id = UUID()
+    var text = ""
+
+    static func == (a: Name, b: Name) -> Bool { a.text == b.text }
+}
+
+/// One reading in the form: a day is a date and whether it is known.
+private struct Line: Identifiable, Equatable {
+    let id = UUID()
+    /// What the core calls it; empty for one added here.
+    var name = ""
+    var hasStart = false
+    var start = Date()
+    var done = false
+    var hasFinish = false
+    var finish = Date()
+
+    /// One added here: read on days nobody noted, or started today.
+    init(done: Bool) {
+        self.done = done
+        hasStart = !done
+    }
+
+    init(_ reading: BookReading) {
+        name = reading.id
+        done = reading.done
+        if let day = Day.date(reading.start) {
+            hasStart = true
+            start = day
+        }
+        if let day = Day.date(reading.finish) {
+            hasFinish = true
+            finish = day
+        }
+    }
+
+    /// As the core takes it.
+    var reading: BookReading {
+        BookReading(
+            id: name,
+            start: hasStart ? Day.text(start) : "",
+            finish: done && hasFinish ? Day.text(finish) : "",
+            done: done
+        )
+    }
+
+    static func == (a: Line, b: Line) -> Bool { a.reading == b.reading }
+}
+
+/// What is in the form, in a shape the form can hold.
+private struct Draft: Equatable {
+    var title = ""
+    var authors: [Name] = []
+    var publisher = ""
+    var year = ""
+    var pages = ""
+    var isbn = ""
+    /// As typed, with commas between.
+    var tags = ""
+    var rating: UInt8?
+    var notes = ""
+    var readings: [Line] = []
+
+    init() {}
+
+    init(_ book: Book) {
+        title = book.title
+        authors = book.authors.map { Name(text: $0) }
+        (publisher, year, isbn) = (book.publisher, book.year, book.isbn)
+        pages = book.pages.map { String($0) } ?? ""
+        tags = book.tags.joined(separator: ", ")
+        (rating, notes) = (book.rating, book.notes)
+        readings = book.readings.map { Line($0) }
+    }
+
+    /// A book Open Library found, still to be read.
+    init(_ found: FoundBook) {
+        title = found.title
+        authors = found.authors.map { Name(text: $0) }
+        (publisher, year, isbn) = (found.publisher, found.year, found.isbn)
+        pages = found.pages.map { String($0) } ?? ""
+    }
+
+    var tagList: [String] {
+        tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// As the core takes it. Without the readings, the book's stay as they are.
+    func typed(withReadings: Bool) -> TypedBook {
+        TypedBook(
+            title: title,
+            authors: authors.map(\.text),
+            publisher: publisher,
+            year: year,
+            pages: UInt32(pages.trimmingCharacters(in: .whitespaces)),
+            isbn: isbn,
+            tags: tagList,
+            rating: rating,
+            notes: notes,
+            readings: withReadings ? readings.map(\.reading) : nil
+        )
+    }
+}
+
+/// The form a book is changed on, as a sheet of its own.
+struct BookEditView: View {
+    @ObservedObject var books: BooksModel
+    let id: String
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            BookForm(books: books, id: id, found: nil, cancel: "Cancel", leave: { dismiss() }, saved: { _ in dismiss() })
+        }
+    }
+}
+
+/// The form a book is filled in on: a new one, empty or as Open Library
+/// knows it, or one being changed. It stands inside a NavigationStack.
+struct BookForm: View {
+    @ObservedObject var books: BooksModel
+    /// The book being changed; nil for a new one.
+    let id: String?
+    /// What a new book starts from, when it was looked up.
+    let found: FoundBook?
+    /// What the way out without saving is called: "Cancel", or "Back".
+    let cancel: String
+    /// Leaves the form without saving.
+    let leave: () -> Void
+    /// Called with the book's id once it is stored.
+    let saved: (String) -> Void
+
+    @State private var draft = Draft()
+    /// What the form started with, to tell whether anything was typed.
+    @State private var before = Draft()
+    @State private var loaded = false
+    /// What saving does to the cover, and the picture the form shows.
+    @State private var cover = CoverChange.kept
+    @State private var picture: UIImage?
+    /// Whether the user chose or removed a cover here.
+    @State private var coverTouched = false
+    /// The cover of a looked-up book is on its way.
+    @State private var fetching = false
+    @State private var picked: PhotosPickerItem?
+    @State private var problem = ""
+    @State private var confirmingDiscard = false
+
+    private var changed: Bool { draft != before || coverTouched }
+
+    /// A new book can be saved as soon as it has a title; a book being
+    /// changed, once something is different.
+    private var canSave: Bool {
+        id == nil ? !draft.title.trimmingCharacters(in: .whitespaces).isEmpty : changed
+    }
+
+    /// Where a new book stands, which is what its readings say: choosing a
+    /// shelf writes the reading that puts it there.
+    private var shelf: Binding<BookStatus> {
+        Binding(
+            get: {
+                if draft.readings.contains(where: { !$0.done }) { return .reading }
+                return draft.readings.isEmpty ? .want : .read
+            },
+            set: { status in
+                switch status {
+                case .want:
+                    draft.readings = []
+                case .reading:
+                    if !draft.readings.contains(where: { !$0.done }) { draft.readings.append(Line(done: false)) }
+                case .read:
+                    if draft.readings.isEmpty { draft.readings.append(Line(done: true)) }
+                    for at in draft.readings.indices { draft.readings[at].done = true }
+                }
+            }
+        )
+    }
+
+    /// The tags other books carry that this one does not yet.
+    private var offered: [String] {
+        let has = draft.tagList.map { $0.lowercased() }
+        return books.tags.map(\.tag).filter { !has.contains($0) }
+    }
+
+    var body: some View {
+        Form {
+            coverSection
+            Section {
+                TextField("Title", text: $draft.title, axis: .vertical)
+                    .textInputAutocapitalization(.sentences)
+            }
+            if id == nil {
+                Section {
+                    Picker("Shelf", selection: shelf) {
+                        Text(shelfName(.want)).tag(BookStatus.want)
+                        Text(shelfName(.reading)).tag(BookStatus.reading)
+                        Text(shelfName(.read)).tag(BookStatus.read)
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+            authorsSection
+            factsSection
+            tagsSection
+            Section("Rating") {
+                StarPicker(rating: draft.rating) { stars in draft.rating = stars }
+            }
+            Section("Notes") {
+                TextField("Notes", text: $draft.notes, axis: .vertical)
+                    .lineLimit(3...)
+                    .textInputAutocapitalization(.sentences)
+            }
+            readingsSection
+            if !problem.isEmpty {
+                Section { Text(problem).foregroundStyle(.red) }
+            }
+            if let id {
+                Section {
+                    Button("Delete book", role: .destructive) {
+                        books.trash(id)
+                        leave()
+                    }
+                }
+            }
+        }
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .navigationTitle(id == nil ? "New book" : "Edit book")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button(cancel) {
+                    if changed { confirmingDiscard = true } else { leave() }
+                }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save", action: save).disabled(!canSave)
+            }
+        }
+        .confirmationDialog("Discard what you typed?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+            Button("Discard", role: .destructive) { leave() }
+            Button("Keep editing", role: .cancel) {}
+        }
+        // A slip of the finger must not lose what was typed.
+        .interactiveDismissDisabled(changed)
+        .onChange(of: picked) { item in
+            guard let item else { return }
+            Task { await take(item) }
+        }
+        .onAppear(perform: load)
+    }
+
+    /// The cover, and the way to another one.
+    private var coverSection: some View {
+        Section {
+            HStack(spacing: 16) {
+                ZStack {
+                    CoverView(image: picture, width: 60)
+                    if fetching { ProgressView() }
+                }
+                PhotosPicker(selection: $picked, matching: .images) {
+                    Label(picture == nil ? "Choose a cover" : "Choose another cover", systemImage: "photo")
+                }
+            }
+            if picture != nil {
+                Button("Remove the cover", role: .destructive) {
+                    cover = id == nil ? .kept : .removed
+                    picture = nil
+                    coverTouched = true
+                }
+            }
+        } footer: {
+            Text("A cover is kept small, and encrypted like the rest.")
+        }
+    }
+
+    /// Who wrote it, one name a line.
+    private var authorsSection: some View {
+        Section("Authors") {
+            ForEach($draft.authors) { $name in
+                TextField("Name", text: $name.text)
+                    .textContentType(.name)
+                    .textInputAutocapitalization(.words)
+            }
+            .onDelete { draft.authors.remove(atOffsets: $0) }
+            Button { draft.authors.append(Name()) } label: { Label("Add an author", systemImage: "plus.circle.fill") }
+        }
+    }
+
+    /// Who brought it out, when, how long it is and its number.
+    private var factsSection: some View {
+        Section {
+            Field(label: "Publisher", prompt: "", text: $draft.publisher)
+                .textInputAutocapitalization(.words)
+            Field(label: "Year", prompt: "1998", text: $draft.year)
+                .keyboardType(.numberPad)
+            Field(label: "Pages", prompt: "320", text: $draft.pages)
+                .keyboardType(.numberPad)
+            Field(label: "ISBN", prompt: "10 or 13 digits", text: $draft.isbn)
+                .keyboardType(.numbersAndPunctuation)
+        }
+    }
+
+    /// Its tags, typed, and the ones other books carry to tap.
+    private var tagsSection: some View {
+        Section {
+            TextField("Tags", text: $draft.tags, prompt: Text("Tags, with commas between"))
+            if !offered.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(offered, id: \.self) { tag in
+                            Button {
+                                draft.tags = (draft.tagList + [tag]).joined(separator: ", ")
+                            } label: {
+                                TagChip(text: tag, systemImage: "plus")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every time it was read.
+    private var readingsSection: some View {
+        Section {
+            ForEach($draft.readings) { $line in
+                ReadingRow(line: $line)
+            }
+            .onDelete { draft.readings.remove(atOffsets: $0) }
+            Button {
+                // One reading is under way at most: a second one is of the past.
+                draft.readings.append(Line(done: draft.readings.contains(where: { !$0.done })))
+            } label: {
+                Label("Add a reading", systemImage: "plus.circle.fill")
+            }
+        } header: {
+            Text("Readings")
+        } footer: {
+            Text("One for every time you read it. A day you do not remember is left out.")
+        }
+    }
+
+    private func load() {
+        guard !loaded else { return }
+        loaded = true
+        if let id {
+            guard let book = books.book(id) else { return }
+            draft = Draft(book)
+            picture = books.cover(of: book)
+        } else if let found {
+            draft = Draft(found)
+            if !found.coverUrl.isEmpty {
+                fetching = true
+                Task { await fetch(found.coverUrl) }
+            }
+        }
+        before = draft
+    }
+
+    /// Brings the cover Open Library has for the book that was looked up.
+    private func fetch(_ address: String) async {
+        let small = await books.fetchCover(address)
+        fetching = false
+        // Not over a picture chosen in the meantime.
+        guard let small, !coverTouched else { return }
+        cover = .picked(small)
+        picture = UIImage(data: small)
+    }
+
+    /// Makes the picture that was chosen the cover the form shows and will save.
+    private func take(_ item: PhotosPickerItem) async {
+        let chosen = try? await item.loadTransferable(type: Data.self)
+        picked = nil
+        guard let chosen, let small = await smallCover(from: chosen) else {
+            problem = "That picture could not be read."
+            return
+        }
+        problem = ""
+        cover = .picked(small)
+        picture = UIImage(data: small)
+        coverTouched = true
+    }
+
+    private func save() {
+        let pages = draft.pages.trimmingCharacters(in: .whitespaces)
+        if !pages.isEmpty && UInt32(pages) == nil {
+            problem = "How many pages a book has is a number."
+            return
+        }
+        do {
+            // Readings nobody touched here stay as they are, also when
+            // another device has changed them since the form was opened.
+            let typed = draft.typed(withReadings: id == nil || draft.readings != before.readings)
+            let stored = try books.save(id, typed, cover: cover)
+            books.say(id == nil ? "Book added." : "Book saved.")
+            saved(stored)
+        } catch {
+            // What the core will not store, such as a book with no title.
+            problem = sentence(error)
+        }
+    }
+}
+
+/// One line of the form: what it is, and its value at the other end.
+private struct Field: View {
+    let label: String
+    let prompt: String
+    @Binding var text: String
+
+    var body: some View {
+        HStack {
+            Text(label)
+            TextField(prompt, text: $text)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+}
+
+/// One reading in the form: when it was started, whether it was finished,
+/// and when.
+private struct ReadingRow: View {
+    @Binding var line: Line
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Start day known", isOn: $line.hasStart)
+            if line.hasStart {
+                DatePicker("Started", selection: $line.start, displayedComponents: .date)
+            }
+            Toggle("Finished", isOn: $line.done)
+            if line.done {
+                Toggle("Finish day known", isOn: $line.hasFinish)
+                if line.hasFinish {
+                    DatePicker("Finished", selection: $line.finish, displayedComponents: .date)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
