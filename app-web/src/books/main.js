@@ -1,0 +1,729 @@
+import { signIn } from '../account.js'
+import { signInForm } from '../account-forms.js'
+import { h } from '../dom.js'
+import { accountSetting, appMenu } from '../menu.js'
+import { leaveSignedOut, openStored, show, showTakenOver, startApp, statusButton } from '../shell.js'
+import { saveSession, setUnsent } from '../storage.js'
+import { claimTab, releaseTab } from '../tab.js'
+import { dayText, today } from '../tasks/tasks.js'
+import { updateNotice } from '../update.js'
+import { Books, SHELVES, coverOf, coverUrl } from './books.js'
+
+function showSignIn(last, notice = '') {
+  show(signInForm({
+    here: 'books',
+    title: 'mybooks',
+    intro: 'Your books, kept in your mysync account. Sign in with the same server, username and password as for your notes.',
+    last,
+    notice,
+    async enter(server, username, password, code) {
+      const session = await signIn(server, username, password, code)
+      saveSession(session)
+      await openBooks(session)
+    },
+  }))
+}
+
+const shelfName = (shelf) => SHELVES.find(([id]) => id === shelf)?.[1] || 'All books'
+const stars = (n) => '★'.repeat(n) + '☆'.repeat(5 - n)
+const howMany = (n, one = 'book', many = `${one}s`) => `${n} ${n === 1 ? one : many}`
+/** A day as a sentence has it: "today", "yesterday", "Tue 31 Mar". */
+const dayWords = (day) => {
+  const text = dayText(day, today())
+  return /^(Today|Tomorrow|Yesterday)$/.test(text) ? text.toLowerCase() : text
+}
+/** "Page 120 of 500 (24%)", as far as it is known. */
+function progress(book) {
+  if (!book.page) return ''
+  if (!book.pages) return `Page ${book.page}`
+  return `Page ${book.page} of ${book.pages} (${Math.min(100, Math.round((book.page / book.pages) * 100))}%)`
+}
+/** One reading in words. */
+function readingText(reading) {
+  if (!reading.done) return reading.start ? `Reading since ${dayWords(reading.start)}` : 'Reading'
+  if (reading.start && reading.finish) return `${dayText(reading.start, today())} – ${dayText(reading.finish, today())}`
+  if (reading.finish) return `Finished ${dayWords(reading.finish)}`
+  return reading.start ? `Started ${dayWords(reading.start)}, finished some day` : 'Read, some day'
+}
+const splitNames = (text) => text.split(/[,;\n]/).map((name) => name.trim()).filter(Boolean)
+const splitTags = (text) => text.split(/[\s,]+/).filter(Boolean)
+
+async function openBooks(session) {
+  const { records, model: books } = await openStored(Books, session, 'mybooks', 'books')
+
+  /** What the pane lists: a shelf (`{ shelf }`, '' being all books), a tag (`{ tag }`), 'quotes' or 'bin'. */
+  let view = { shelf: 'reading' }
+  /** The id of the book the pane shows in place of the list, if one is open. */
+  let openId = null
+  /** While a book is being written: `{ changed, close }`. */
+  let editing = null
+  books.hasDraft = () => (editing?.changed?.() ?? false) || !!quoteText.value.trim()
+  /** The day the screen was last drawn for; it is drawn again when the day turns. */
+  let drawnOn = today()
+  // A book that is being typed and not yet saved counts as unsent too, so
+  // that signing out elsewhere on the site warns about it.
+  const tellUnsent = () => setUnsent('mybooks', books.unsent + (books.hasDraft() ? 1 : 0))
+
+  const status = statusButton(books)
+  const views = h('ul.views')
+  const toast = h('div.toast.hidden', { role: 'status' })
+  const heading = h('h2')
+  const upButton = h('button.up', { type: 'button', onclick: () => closeBook() })
+  const addButton = h('button.primary', { type: 'button', onclick: () => addBook() }, 'Add a book')
+  const editButton = h('button', { type: 'button', onclick: () => edit(openId) }, 'Edit')
+  const deleteButton = h('button.danger', { type: 'button', onclick: () => trash(openId) }, 'Delete')
+  const emptyBinButton = h('button.danger', { type: 'button', onclick: () => emptyBin() }, 'Empty bin')
+  const find = h('input.find', { type: 'search', name: 'find', placeholder: 'Search', 'aria-label': 'Search', autocomplete: 'off', oninput: () => renderList() })
+  const items = h('ul.books')
+
+  // The open book. What can be typed in stays in place while the rest is
+  // drawn again, so that a sync does not take the words from under the keys.
+  const info = h('div.info')
+  const pageInput = h('input', { type: 'number', name: 'page', min: '0', max: '99999', inputmode: 'numeric', 'aria-label': 'Page read to' })
+  const pageOf = h('span.hint')
+  const pageMessage = h('p.message', { role: 'status' })
+  const pageForm = h('form.page', { onsubmit: (event) => { event.preventDefault(); setPage() } },
+    h('label', {}, 'Page', pageInput), pageOf, h('button', { type: 'submit' }, 'Save page'))
+  const more = h('div.more')
+  const quoteList = h('ul.quotes')
+  const quoteText = h('textarea', { name: 'quote', rows: '3', placeholder: 'A passage worth keeping', 'aria-label': 'Add a quote' })
+  const quotePage = h('input', { type: 'text', name: 'where', placeholder: 'Page', 'aria-label': 'Page of the quote', maxlength: '20', autocomplete: 'off' })
+  const quoteMessage = h('p.message', { role: 'status' })
+  const quoteForm = h('form.quote', { oninput: () => tellUnsent(), onsubmit: (event) => { event.preventDefault(); addQuote() } },
+    quoteText, h('div.row', {}, quotePage, h('span.spacer'), h('button.primary', { type: 'submit' }, 'Add quote')), quoteMessage)
+  const detail = h('div.book', {}, info, pageForm, pageMessage, more, h('h3', {}, 'Quotes'), quoteList, quoteForm)
+
+  const pane = h('main.pane', {},
+    h('header.bar', {},
+      h('button.back', { type: 'button', 'aria-label': 'Back to the shelves', onclick: () => { shell.dataset.open = 'list' } }, '‹ Shelves'),
+      upButton,
+      heading,
+      h('span.spacer'),
+      addButton,
+      editButton,
+      deleteButton,
+      emptyBinButton,
+    ),
+    h('div.sheet', {}, find, items, detail),
+  )
+  const shell = h('div.shell', { 'data-open': 'note' },
+    h('aside.sidebar', {},
+      updateNotice('mybooks', async () => { editing?.close(); await books.writes }),
+      views,
+      appMenu('books'),
+      h('footer.bar', {}, status, h('span.spacer'), h('button.link', { type: 'button', onclick: () => showSettings() }, 'Settings')),
+    ),
+    pane,
+    toast,
+  )
+
+  const sameView = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+  const viewName = () => (view === 'quotes' ? 'Quotes' : view === 'bin' ? 'Bin' : 'tag' in view ? `#${view.tag}` : shelfName(view.shelf))
+
+  function renderViews() {
+    const counts = books.counts()
+    const entry = (target, name, count) =>
+      h('li', { class: sameView(view, target) ? 'selected' : '' },
+        h('button', { type: 'button', onclick: () => open(target) }, h('span.name', {}, name), h('span.count', {}, count || '')))
+    const tags = books.tags()
+    views.replaceChildren(
+      ...SHELVES.map(([shelf, name]) => entry({ shelf }, name, counts[shelf])),
+      entry({ shelf: '' }, 'All books', counts.want + counts.reading + counts.read),
+      entry('quotes', 'Quotes', counts.quotes),
+      ...(tags.length ? [h('li.label', {}, 'Tags')] : []),
+      ...tags.map(({ tag, count }) => entry({ tag }, `#${tag}`, count)),
+      ...(counts.binned ? [entry('bin', 'Bin', counts.binned)] : []),
+    )
+  }
+
+  /** A book's cover, or its first letter where it has none. */
+  function coverOfBook(book) {
+    const url = books.cover(book)
+    return url
+      ? h('img.cover', { src: url, alt: '' })
+      : h('span.cover.none', { 'aria-hidden': 'true' }, (book.title.match(/[\p{L}\p{N}]/u)?.[0] || '?').toUpperCase())
+  }
+
+  /** One book in a list. `where` says whether to name its shelf. */
+  function row(book, { where = false } = {}) {
+    const meta = []
+    if (where) meta.push(shelfName(book.status))
+    if (book.status === 'reading') {
+      if (progress(book)) meta.push(progress(book))
+      if (book.started) meta.push(`Started ${dayWords(book.started)}`)
+    } else if (book.status === 'read') {
+      if (book.finished) meta.push(`Finished ${dayWords(book.finished)}`)
+      if (book.timesRead > 1) meta.push(`Read ${book.timesRead} times`)
+    }
+    if (book.quotes) meta.push(howMany(book.quotes, 'quote'))
+    return h('li', {},
+      h('button.what', { type: 'button', onclick: () => openBook(book.id) },
+        coverOfBook(book),
+        h('span.text', {},
+          h('span.title', {}, book.conflictOf && h('span.badge', {}, 'Conflict copy'), book.title),
+          book.authors.length > 0 && h('span.by', {}, book.authors.join(', ')),
+          h('span.meta', {}, book.unsent && h('span.unsent', { title: 'Not yet on the server' }, '● '), meta.join(' · ')),
+          book.rating && h('span.stars', { role: 'img', 'aria-label': `${book.rating} of 5 stars` }, stars(book.rating)),
+          book.tags.length > 0 && h('span.tags', {}, book.tags.map((tag) => h('span.tag', {}, `#${tag}`))),
+        ),
+      ),
+    )
+  }
+
+  /** A quote as it stands in a list of them. */
+  function quoteRow(quote, { withBook = false } = {}) {
+    const source = [withBook && (quote.bookTitle || 'A book that is gone'), withBook && quote.bookBy, quote.page && `p. ${quote.page}`].filter(Boolean)
+    return h('li', {},
+      h('blockquote', {}, quote.conflictOf && h('span.badge', {}, 'Conflict copy'), quote.text),
+      h('div.row', {},
+        withBook && quote.bookTitle
+          ? h('button.link.source', { type: 'button', onclick: () => openBook(quote.book) }, source.join(' · '))
+          : h('span.source', {}, quote.unsent && h('span.unsent', { title: 'Not yet on the server' }, '● '), source.join(' · ')),
+        h('span.spacer'),
+        h('button', { type: 'button', 'aria-label': `Edit quote: ${quote.text.slice(0, 40)}`, onclick: () => editQuote(quote.id) }, 'Edit'),
+        h('button', { type: 'button', 'aria-label': `Delete quote: ${quote.text.slice(0, 40)}`, onclick: () => trashQuote(quote) }, 'Delete'),
+      ),
+    )
+  }
+
+  // In place of "nothing here" while the books are still on their way to this browser.
+  const fetchingText = 'Fetching your books…'
+
+  function renderList() {
+    const text = find.value
+    let rows
+    if (view === 'bin') {
+      rows = [
+        ...books.bin().map((book) =>
+          h('li.binned', {},
+            h('span.what', {}, coverOfBook(book), h('span.text', {}, h('span.title', {}, book.title), h('span.meta', {}, `Deleted ${new Date(book.trashedAt).toLocaleDateString()}${book.quotes ? ` · with ${howMany(book.quotes, 'quote')}` : ''}`))),
+            h('button', { type: 'button', 'aria-label': `Restore: ${book.title}`, onclick: () => restore(book) }, 'Restore'))),
+        ...books.quoteBin().map((quote) =>
+          h('li.binned', {},
+            h('span.what', {}, h('span.text', {}, h('span.title', {}, `“${quote.text.slice(0, 120)}”`), h('span.meta', {}, `Quote from ${quote.bookTitle || 'a book that is gone'} · deleted ${new Date(quote.trashedAt).toLocaleDateString()}`))),
+            h('button', { type: 'button', 'aria-label': `Restore quote: ${quote.text.slice(0, 40)}`, onclick: () => attempt(() => books.restoreQuote(quote.id)) }, 'Restore'))),
+      ]
+      if (!rows.length) rows.push(h('li.none', {}, 'The bin is empty.'))
+    } else if (view === 'quotes') {
+      rows = books.quotes(text).map((quote) => quoteRow(quote, { withBook: true }))
+      if (!rows.length) rows.push(h('li.none', {}, books.fetching ? fetchingText : text.trim() ? 'No quote with that in it.' : 'No quotes yet. Open a book to keep a passage out of it.'))
+    } else {
+      const found = 'tag' in view ? books.books('', view.tag, text) : books.books(view.shelf, '', text)
+      rows = found.map((book) => row(book, { where: 'tag' in view || !view.shelf }))
+      if (!rows.length) {
+        const nothing = text.trim() ? 'No book with that in it here.'
+          : view.shelf === 'reading' ? 'Nothing is being read. Start a book from “To read”, or add one.'
+          : view.shelf === 'want' ? 'Nothing is waiting to be read.'
+          : view.shelf === 'read' ? 'Nothing has been read yet.'
+          : 'No books yet. Add the first one.'
+        rows.push(h('li.none', {}, books.fetching ? fetchingText : nothing))
+      }
+    }
+    items.className = view === 'quotes' ? 'quotes all' : 'books'
+    items.replaceChildren(...rows)
+  }
+
+  function renderBook() {
+    const book = books.book(openId)
+    if (!book) return
+    const facts = [book.publisher, book.year, book.pages && howMany(book.pages, 'page'), book.isbn && `ISBN ${book.isbn}`].filter(Boolean)
+    let standing
+    let actions
+    if (book.status === 'reading') {
+      standing = book.started ? `Reading since ${dayWords(book.started)}` : 'Reading'
+      actions = [
+        h('button.primary', { type: 'button', onclick: () => finish(book) }, 'Finished'),
+        h('button', { type: 'button', onclick: () => putBack(book) }, 'Put back'),
+      ]
+    } else if (book.status === 'read') {
+      standing = `${book.finished ? `Finished ${dayWords(book.finished)}` : 'Read'}${book.timesRead > 1 ? ` · read ${book.timesRead} times` : ''}`
+      actions = [h('button', { type: 'button', onclick: () => start(book) }, 'Read again')]
+    } else {
+      standing = 'To read'
+      actions = [
+        h('button.primary', { type: 'button', onclick: () => start(book) }, 'Start reading'),
+        h('button', { type: 'button', onclick: () => finish(book, false) }, 'Already read'),
+      ]
+    }
+    info.replaceChildren(
+      coverOfBook(book),
+      h('div.text', {},
+        book.conflictOf && h('p.hint', {}, 'A conflict copy: this book was changed on two devices at once and both versions were kept. Keep the right one and delete the other.'),
+        h('h3.title', {}, book.title),
+        book.authors.length > 0 && h('p.by', {}, book.authors.join(', ')),
+        facts.length > 0 && h('p.facts', {}, facts.join(' · ')),
+        book.tags.length > 0 && h('p.tags', {}, book.tags.map((tag) => h('button.tag', { type: 'button', onclick: () => open({ tag }) }, `#${tag}`))),
+        h('p.standing', {}, book.unsent && h('span.unsent', { title: 'Not yet on the server' }, '● '), standing),
+        h('div.actions', {}, actions),
+        h('div.rate', { role: 'group', 'aria-label': 'Rating' },
+          [1, 2, 3, 4, 5].map((n) =>
+            h('button.star', { type: 'button', 'aria-pressed': String(n <= (book.rating || 0)), 'aria-label': howMany(n, 'star'), onclick: () => attempt(() => books.rate(book.id, n === book.rating ? 0 : n)) },
+              n <= (book.rating || 0) ? '★' : '☆'))),
+      ),
+    )
+    pageForm.classList.toggle('hidden', book.status !== 'reading')
+    pageOf.textContent = book.pages ? `of ${book.pages}` : ''
+    if (document.activeElement !== pageInput) pageInput.value = book.page || ''
+    const past = book.readings.filter((reading) => reading.done)
+    more.replaceChildren(
+      ...(book.notes ? [h('h3', {}, 'Notes'), h('p.notes', {}, book.notes)] : []),
+      ...(past.length ? [h('h3', {}, 'Read'), h('ul.readings', {}, past.map((reading) => h('li', {}, readingText(reading))))] : []),
+    )
+    const quotes = books.quotesOf(book.id)
+    quoteList.replaceChildren(...(quotes.length ? quotes.map((quote) => quoteRow(quote)) : [h('li.none', {}, 'No quotes out of this book yet.')]))
+  }
+
+  function renderPane() {
+    drawnOn = today()
+    const book = openId && books.book(openId)
+    // Deleted for good, here or on another device: back to the list.
+    if (openId && !book) openId = null
+    heading.textContent = book ? book.title : viewName()
+    upButton.textContent = `‹ ${viewName()}`
+    upButton.classList.toggle('hidden', !book)
+    pane.classList.toggle('reading', !!book)
+    addButton.classList.toggle('hidden', !!book || view === 'bin' || view === 'quotes')
+    editButton.classList.toggle('hidden', !book)
+    deleteButton.classList.toggle('hidden', !book)
+    emptyBinButton.classList.toggle('hidden', !!book || view !== 'bin')
+    find.classList.toggle('hidden', !!book || view === 'bin')
+    find.placeholder = view === 'quotes' ? 'Search the quotes' : 'Search title, author, tag, notes'
+    items.classList.toggle('hidden', !!book)
+    detail.classList.toggle('hidden', !book)
+    if (book) renderBook()
+    else renderList()
+  }
+
+  function render() {
+    // A tag no book carries any more: back to all books. An emptied bin likewise.
+    if (typeof view === 'object' && 'tag' in view && !books.tags().some(({ tag }) => tag === view.tag)) view = { shelf: '' }
+    if (view === 'bin' && !books.counts().binned) view = { shelf: '' }
+    renderViews()
+    renderPane()
+  }
+
+  /** Leaves the open book, unless something typed there would be lost. */
+  function leaveBook() {
+    if (openId && quoteText.value.trim() && !confirm('Discard the quote you typed?')) return false
+    openId = null
+    quoteText.value = ''
+    quotePage.value = ''
+    quoteMessage.textContent = ''
+    pageMessage.textContent = ''
+    tellUnsent()
+    return true
+  }
+
+  function open(target) {
+    if (!leaveBook()) return
+    view = target
+    find.value = ''
+    shell.dataset.open = 'note'
+    render()
+  }
+
+  function openBook(id) {
+    if (id === openId || !books.book(id) || !leaveBook()) return
+    openId = id
+    shell.dataset.open = 'note'
+    render()
+    pane.querySelector('.sheet').scrollTop = 0
+  }
+
+  function closeBook() {
+    if (leaveBook()) render()
+  }
+
+  /** Runs something the core may refuse; says why when it does. True when it went through. */
+  function attempt(action, message = null) {
+    try {
+      action()
+      return true
+    } catch (error) {
+      const why = error?.message || String(error)
+      if (message) message.textContent = why
+      else say(why)
+      return false
+    }
+  }
+
+  const undo = (before) => ['Undo', () => attempt(() => books.restoreReadings(before))]
+
+  function start(book) {
+    if (attempt(() => books.startReading(book.id))) say(`Reading “${book.title}”.`, undo(book))
+  }
+
+  function finish(book, dated = true) {
+    if (attempt(() => books.finishReading(book.id, dated))) say(`“${book.title}” is read.`, undo(book))
+  }
+
+  function putBack(book) {
+    if (attempt(() => books.stopReading(book.id))) say(`“${book.title}” is put back.`, undo(book))
+  }
+
+  function setPage() {
+    pageMessage.textContent = ''
+    const page = Number(pageInput.value) || 0
+    if (!Number.isInteger(page) || page < 0) {
+      pageMessage.textContent = 'A page is a whole number.'
+      return
+    }
+    const book = books.book(openId)
+    if (!attempt(() => books.setPage(openId, page), pageMessage)) return
+    pageInput.blur()
+    if (book?.pages && page === book.pages) say('That is the last page.', ['Finished', () => finish(books.book(openId))])
+  }
+
+  function addQuote() {
+    quoteMessage.textContent = ''
+    if (!attempt(() => books.saveQuote(null, openId, quoteText.value, quotePage.value), quoteMessage)) return
+    quoteText.value = ''
+    quotePage.value = ''
+    tellUnsent()
+    quoteText.focus()
+  }
+
+  function trashQuote(quote) {
+    if (attempt(() => books.trashQuote(quote.id))) say('The quote is in the bin.', ['Undo', () => attempt(() => books.restoreQuote(quote.id))])
+  }
+
+  function trash(id) {
+    const book = books.book(id)
+    if (!book || !leaveBook()) return
+    if (attempt(() => books.trashBook(id))) say(`“${book.title}” is in the bin.`, ['Undo', () => attempt(() => books.restoreBook(id))])
+  }
+
+  function restore(book) {
+    if (attempt(() => books.restoreBook(book.id))) say(`“${book.title}” is back under ${shelfName(book.status)}.`)
+  }
+
+  function emptyBin() {
+    const n = books.bin().length
+    const quotes = books.quoteBin().length
+    const what = [n && howMany(n), quotes && howMany(quotes, 'quote')].filter(Boolean).join(' and ')
+    if (!what || !confirm(`Delete ${what} for good?\n\nA book goes with its quotes and its cover. This cannot be undone.`)) return
+    if (attempt(() => books.emptyBin())) say(`${what} deleted for good.`)
+  }
+
+  /** A small dialog in which a quote is changed. */
+  function editQuote(id) {
+    const quote = books.quote(id)
+    if (!quote) return
+    const dialog = h('dialog.settings.task')
+    const close = () => dialog.remove()
+    const text = h('textarea', { name: 'text', rows: '6', 'aria-label': 'Quote' }, quote.text)
+    const page = h('input', { type: 'text', name: 'page', value: quote.page, maxlength: '20', autocomplete: 'off' })
+    const message = h('p.message', { role: 'status' })
+    const onsubmit = (event) => {
+      event.preventDefault()
+      if (attempt(() => books.saveQuote(id, quote.book, text.value, page.value), message)) close()
+    }
+    dialog.append(
+      h('header.bar', {}, h('strong', {}, 'Quote'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')),
+      h('form.body.fields', { onsubmit },
+        quote.conflictOf && h('p.hint', {}, 'A conflict copy: this quote was changed on two devices at once and both versions were kept. Keep the right one and delete the other.'),
+        text, h('label', {}, 'Page', page), message,
+        h('div.actions', {}, h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Cancel'), h('button.primary', { type: 'submit' }, 'Save'))),
+    )
+    shell.append(dialog)
+    dialog.addEventListener('close', close)
+    dialog.showModal()
+    text.focus()
+  }
+
+  /** The way to a new book: looked up at Open Library, or typed in. */
+  function addBook() {
+    editing?.close()
+    const dialog = h('dialog.settings.task.lookup')
+    const close = () => dialog.remove()
+    const typed = h('input', { type: 'search', name: 'lookup', placeholder: 'ISBN, or title and author', 'aria-label': 'ISBN, or title and author', autocomplete: 'off' })
+    const look = h('button.primary', { type: 'submit' }, 'Look up')
+    const message = h('p.message', { role: 'status' })
+    const found = h('ul.found')
+    let asked = 0
+    const onsubmit = async (event) => {
+      event.preventDefault()
+      const mine = ++asked
+      message.textContent = ''
+      look.disabled = true
+      try {
+        found.replaceChildren(h('li.none', {}, 'Asking Open Library…'))
+        const results = await books.lookUp(typed.value)
+        if (mine !== asked || !dialog.isConnected) return
+        found.replaceChildren(...results.map((book) =>
+          h('li', {}, h('button', { type: 'button', onclick: () => { close(); edit(null, book) } },
+            h('span.title', {}, book.title),
+            h('span.hint', {}, [book.authors.join(', '), book.year, book.publisher].filter(Boolean).join(' · ')),
+            book.known && h('span.badge', {}, 'Already in your books')))))
+        if (!results.length) found.replaceChildren(h('li.none', {}, 'Open Library knows no such book. Try other words, or type it in.'))
+      } catch (error) {
+        if (mine !== asked) return
+        found.replaceChildren()
+        message.textContent = error?.message || String(error)
+      } finally {
+        if (mine === asked) look.disabled = false
+      }
+    }
+    dialog.append(
+      h('header.bar', {}, h('strong', {}, 'Add a book'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')),
+      h('form.body.fields', { onsubmit },
+        h('div.row', {}, typed, look),
+        h('p.hint', {}, 'Looking up sends what you type here to openlibrary.org, which is not your server. Nothing of your account or of your other books goes with it.'),
+        message,
+        found,
+        h('hr'),
+        h('button', { type: 'button', onclick: () => { close(); edit(null) } }, 'Type it in instead'),
+      ),
+    )
+    shell.append(dialog)
+    dialog.addEventListener('close', close)
+    dialog.showModal()
+    typed.focus()
+  }
+
+  /**
+   * The form a book is written in: that of the book `id`, or of a new one,
+   * which `filled` (a book Open Library found) fills in.
+   */
+  function edit(id, filled = null) {
+    const book = id ? books.book(id) : null
+    if (id && !book) return
+    editing?.close()
+    const from = book || { title: '', authors: [], publisher: '', year: '', pages: null, isbn: '', tags: [], rating: null, notes: '', ...filled }
+    const dialog = h('dialog.settings.task.bookform')
+    const title = h('input', { type: 'text', name: 'title', value: from.title, maxlength: '500', autocomplete: 'off' })
+    const authors = h('input', { type: 'text', name: 'authors', value: from.authors.join(', '), autocomplete: 'off' })
+    const publisher = h('input', { type: 'text', name: 'publisher', value: from.publisher, autocomplete: 'off' })
+    const year = h('input', { type: 'text', name: 'year', value: from.year, inputmode: 'numeric', maxlength: '4', autocomplete: 'off' })
+    const pages = h('input', { type: 'number', name: 'pages', value: from.pages || '', min: '1', max: '99999', inputmode: 'numeric' })
+    const isbn = h('input', { type: 'text', name: 'isbn', value: from.isbn, autocomplete: 'off' })
+    const tags = h('input', { type: 'text', name: 'tags', value: from.tags.join(' '), autocomplete: 'off', autocapitalize: 'none' })
+    const rating = h('select', { name: 'rating' }, h('option', { value: '0' }, 'Not rated'), [5, 4, 3, 2, 1].map((n) => h('option', { value: String(n), selected: n === from.rating }, stars(n))))
+    const notes = h('textarea', { name: 'notes', rows: '4' }, from.notes)
+    // Only a new book is put on a shelf here: one that is there has its readings below.
+    const shelf = h('select', { name: 'shelf' }, h('option', { value: 'want' }, 'To read'), h('option', { value: 'reading' }, 'Reading, from today'), h('option', { value: 'read' }, 'Read, some day'))
+
+    // The cover: the one it has, another that was chosen, or none.
+    let cover = { kind: 'keep' }
+    /** The cover Open Library has for the book it found, on its way. */
+    let fetching = null
+    const preview = h('span.preview')
+    const choose = h('input', { type: 'file', name: 'cover', accept: 'image/*', hidden: true, 'aria-label': 'Cover picture' })
+    const removeCover = h('button', { type: 'button', onclick: () => { cover = { kind: 'remove' }; fetching = null; showCover(); tellUnsent() } }, 'Remove')
+    const coverHint = h('span.hint')
+    const showCover = () => {
+      const url = cover.kind === 'set' ? coverUrl(cover.bytes) : cover.kind === 'keep' && book ? books.cover(book) : null
+      preview.replaceChildren(url ? h('img.cover', { src: url, alt: 'Cover' }) : h('span.cover.none', {}, '—'))
+      removeCover.classList.toggle('hidden', !url)
+    }
+    choose.addEventListener('change', async () => {
+      const file = choose.files[0]
+      choose.value = ''
+      if (!file) return
+      coverHint.textContent = ''
+      try {
+        const bytes = await coverOf(file)
+        fetching = null
+        cover = { kind: 'set', bytes }
+        showCover()
+        tellUnsent()
+      } catch (error) {
+        coverHint.textContent = error?.message || String(error)
+      }
+    })
+    if (!book && filled?.coverUrl) {
+      coverHint.textContent = 'Fetching the cover…'
+      const mine = (fetching = books.fetchCover(filled.coverUrl))
+      mine.then((bytes) => {
+        if (fetching !== mine) return
+        coverHint.textContent = bytes ? '' : 'The cover could not be fetched.'
+        if (!bytes || !dialog.isConnected) return
+        fetching = null
+        cover = { kind: 'set', bytes }
+        showCover()
+      })
+    }
+    showCover()
+
+    // Every time it was read, each with its days.
+    let readings = (book?.readings || []).map((reading) => ({ ...reading }))
+    const readingRows = h('ul.readings')
+    const showReadings = () => {
+      readingRows.replaceChildren(...readings.map((reading, at) => {
+        const finish = h('input', { type: 'date', value: reading.finish, disabled: !reading.done, 'aria-label': `Finished, reading ${at + 1}`, onchange: () => { reading.finish = finish.value } })
+        const start = h('input', { type: 'date', value: reading.start, 'aria-label': `Started, reading ${at + 1}`, onchange: () => { reading.start = start.value } })
+        const done = h('input', { type: 'checkbox', checked: reading.done, onchange: () => { reading.done = done.checked; if (!done.checked) reading.finish = ''; showReadings(); tellUnsent() } })
+        return h('li', {},
+          h('span.days', {}, start, h('span', { 'aria-hidden': 'true' }, '–'), finish),
+          h('label.check', {}, done, 'Finished'),
+          h('button', { type: 'button', 'aria-label': `Remove reading ${at + 1}`, onclick: () => { readings = readings.filter((each) => each !== reading); showReadings(); tellUnsent() } }, 'Remove'))
+      }))
+    }
+    showReadings()
+    const addReading = h('button', { type: 'button', onclick: () => { readings = [...readings, { id: '', start: '', finish: '', done: true }]; showReadings(); tellUnsent() } }, 'Add a reading')
+
+    const message = h('p.message', { role: 'status' })
+    const typed = () => ({
+      title: title.value,
+      authors: splitNames(authors.value),
+      publisher: publisher.value,
+      year: year.value,
+      pages: Number(pages.value) || null,
+      isbn: isbn.value,
+      tags: splitTags(tags.value),
+      rating: Number(rating.value) || null,
+      notes: notes.value,
+      ...(book ? { readings } : {}),
+    })
+    const before = JSON.stringify([typed(), shelf.value])
+    const changed = () => JSON.stringify([typed(), shelf.value]) !== before || cover.kind !== 'keep' || (!book && !!filled)
+    const close = () => {
+      if (editing?.dialog === dialog) editing = null
+      dialog.remove()
+      tellUnsent()
+    }
+    const cancel = () => {
+      if (changed() && !confirm('Discard what you typed?')) return
+      close()
+    }
+    /** Writes the book, its shelf if it is new, and its cover. Gives the book's id, or nothing when the core refuses. */
+    const save = () => {
+      let saved = null
+      if (!attempt(() => { saved = books.saveBook(id, typed()) }, message)) return null
+      if (!book && shelf.value === 'reading') attempt(() => books.startReading(saved))
+      if (!book && shelf.value === 'read') attempt(() => books.finishReading(saved, false))
+      if (cover.kind === 'set') attempt(() => books.setCover(saved, cover.bytes))
+      if (cover.kind === 'remove' && book) attempt(() => books.removeCover(saved))
+      // A cover still on its way is the book's when it arrives.
+      fetching?.then((bytes) => bytes && books.book(saved) && !books.book(saved).cover && attempt(() => books.setCover(saved, bytes)))
+      return saved
+    }
+    const onsubmit = (event) => {
+      event.preventDefault()
+      if (book && !changed()) return close()
+      const saved = save()
+      if (!saved) return
+      close()
+      if (!book) {
+        say(`“${books.book(saved)?.title}” is added.`)
+        openBook(saved)
+      }
+    }
+    editing = {
+      dialog,
+      changed,
+      // Leaves the form without the user's say (the page closes, the site
+      // is signed out): what was typed is kept if the core will take it.
+      close: () => {
+        if (changed()) save()
+        close()
+      },
+    }
+    dialog.append(
+      h('header.bar', {}, h('strong', {}, book ? 'Book' : 'New book'), h('span.spacer'), h('button', { type: 'button', onclick: cancel }, 'Close')),
+      h('form.body.fields', { onsubmit, oninput: tellUnsent },
+        filled?.known && h('p.hint', {}, 'A book like this one is in your books already.'),
+        h('label', {}, 'Title', title),
+        h('label', {}, 'Authors', authors, h('span.hint', {}, 'Several: with a comma between them.')),
+        h('div.cols', {}, h('label', {}, 'Publisher', publisher), h('label.narrow', {}, 'Year', year), h('label.narrow', {}, 'Pages', pages)),
+        h('label', {}, 'ISBN', isbn),
+        h('label', {}, 'Tags', tags, h('span.hint', {}, 'Several: with a space between them.')),
+        !book && h('label', {}, 'Shelf', shelf),
+        h('label', {}, 'Rating', rating),
+        h('label', {}, 'Notes', notes),
+        h('div.coverfield', { role: 'group', 'aria-label': 'Cover' },
+          preview,
+          h('span.buttons', {}, h('button', { type: 'button', onclick: () => choose.click() }, 'Choose a picture…'), removeCover, choose, coverHint)),
+        book && h('div.readingsfield', { role: 'group', 'aria-label': 'Readings' }, h('span', {}, 'Readings'), readingRows, addReading),
+        message,
+        h('div.actions', {}, h('span.spacer'), h('button', { type: 'button', onclick: cancel }, 'Cancel'), h('button.primary', { type: 'submit' }, book ? 'Save' : 'Add the book')),
+      ),
+    )
+    shell.append(dialog)
+    // Escape asks before it throws away what was typed.
+    dialog.addEventListener('cancel', (event) => { event.preventDefault(); cancel() })
+    dialog.showModal()
+    title.focus()
+  }
+
+  function showSettings() {
+    const dialog = h('dialog.settings')
+    const close = () => dialog.remove()
+    dialog.append(
+      h('header.bar', {}, h('strong', {}, 'Settings'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')),
+      h('div.body', {},
+        h('div.option', {}, h('span', {}, h('strong', {}, 'Export all books'), h('span.hint', {}, 'A .json file with every book, its readings and its quotes, readable without mysync; covers are left out. Keep one somewhere that is not this browser or your server.'))),
+        h('button', { type: 'button', onclick: () => { close(); exportBooks() } }, 'Export…'),
+        h('hr'),
+        accountSetting(),
+        h('hr'),
+        h('p.hint', {}, 'Signed in as ', h('strong', {}, session.username), ' on ', new URL(session.server).host),
+      ),
+    )
+    shell.append(dialog)
+    dialog.addEventListener('close', close)
+    dialog.showModal()
+  }
+
+  function exportBooks() {
+    const json = books.exportJson()
+    const n = JSON.parse(json).books.length
+    const link = h('a', { href: URL.createObjectURL(new Blob([json], { type: 'application/json' })), download: `mybooks-${new Date().toISOString().slice(0, 10)}.json` })
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000)
+    say(`Exported ${howMany(n)}. The file is not encrypted: keep it somewhere safe.`)
+  }
+
+  let toastTimer = null
+  /** Says something for a while; `action` is `[name, run]`, a button to go with it. */
+  function say(text, action = null) {
+    toast.replaceChildren(text)
+    if (action) toast.append(h('button.link', { type: 'button', onclick: () => { toast.classList.add('hidden'); action[1]() } }, action[0]))
+    toast.classList.remove('hidden')
+    clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => toast.classList.add('hidden'), 8000)
+  }
+
+  /** Stops the work on the books and waits until all of it is stored. */
+  async function shut() {
+    editing?.close()
+    clearInterval(dayTimer)
+    books.stop()
+    releaseTab()
+    await books.writes
+    records.close()
+  }
+
+  books.addEventListener('change', () => { render(); tellUnsent() })
+  books.addEventListener('status', () => tellUnsent())
+  books.addEventListener('fetching', () => render())
+  books.addEventListener('synced', ({ detail: outcome }) => {
+    render()
+    if (outcome.book_notice) say(outcome.book_notice)
+  })
+  books.addEventListener('signedout', async () => {
+    // The session ended on the server, as it does when the password is
+    // changed. The books stay in this browser, unsent changes included,
+    // and sync again after signing in.
+    await shut()
+    leaveSignedOut('mybooks', session)
+  })
+  window.addEventListener('pagehide', () => editing?.close())
+  // "Started yesterday" is another thing tomorrow.
+  const newDay = () => document.visibilityState === 'visible' && drawnOn !== today() && render()
+  document.addEventListener('visibilitychange', newDay)
+  const dayTimer = setInterval(newDay, 60 * 1000)
+
+  claimTab(session, async () => {
+    await shut()
+    showTakenOver('mybooks')
+  }, 'mybooks')
+
+  show(shell)
+  render()
+  books.start()
+  // For tests and for debugging in the console.
+  window.mybooks = { books }
+}
+
+startApp({ app: 'mybooks', open: openBooks, signIn: showSignIn })

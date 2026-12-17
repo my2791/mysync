@@ -1,0 +1,417 @@
+// End-to-end test of the books: the notes app and the books as two
+// folders of one site, and a real server on an origin of its own, as in
+// production.
+//
+//   cargo build -p mysync-server && sh scripts/build-web.sh
+//   node app-web/test/books-e2e.mjs
+//
+// Open Library is played by the test: nothing here leaves the machine.
+// Set SHOTS to a folder to keep screenshots.
+import { spawn } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { extname, join, normalize } from 'node:path'
+import assert from 'node:assert/strict'
+import { chromium } from 'playwright'
+
+const root = new URL('../..', import.meta.url).pathname
+const port = 19000 + Math.floor(Math.random() * 900)
+const api = `http://127.0.0.1:${port}`
+const site = `http://localhost:${port + 1000}`
+const notesOrigin = `${site}/notes/`
+const booksOrigin = `${site}/books/`
+const dir = mkdtempSync(join(tmpdir(), 'mysync-books-e2e-'))
+const shots = process.env.SHOTS
+const binary = process.env.MYSYNC_BIN || join(root, 'target/debug/mysync')
+
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json' }
+// Set to cut the web apps' hosts off, as when there is no connection.
+let webDown = false
+const serve = (folder, origin) =>
+  createServer((request, response) => {
+    if (webDown) return request.socket.destroy()
+    const path = normalize(new URL(request.url, origin).pathname).replace(/\/$/, '/index.html')
+    try {
+      const body = readFileSync(join(root, 'app-web', folder, path))
+      response.writeHead(200, { 'content-type': types[extname(path)] || 'application/octet-stream' }).end(body)
+    } catch {
+      response.writeHead(404).end()
+    }
+  }).listen(Number(new URL(origin).port), '127.0.0.1')
+const webs = [serve('dist', site)]
+
+const server = spawn(binary, [], {
+  env: { ...process.env, MYSYNC_LISTEN: `127.0.0.1:${port}`, MYSYNC_DATA: join(dir, 'db.sqlite'), MYSYNC_ORIGINS: site, MYSYNC_REGISTRATION: 'first' },
+  stdio: ['ignore', 'inherit', 'inherit'],
+})
+for (let i = 0; ; i++) {
+  try {
+    if ((await fetch(`${api}/v1/health`)).ok) break
+  } catch {}
+  if (i > 100) throw new Error('the server did not start')
+  await new Promise((r) => setTimeout(r, 100))
+}
+
+const browser = await chromium.launch()
+// What Open Library was asked, and what it answers.
+const asked = []
+let libraryDown = false
+const picture = readFileSync(join(root, 'app-web/src/books/icon-192.png'))
+const pride = '9780141439518'
+const byIsbn = {
+  [`ISBN:${pride}`]: {
+    [`ISBN:${pride}`]: {
+      title: 'Pride and Prejudice',
+      authors: [{ name: 'Jane Austen' }],
+      publishers: [{ name: 'Penguin Classics' }],
+      publish_date: 'December 31, 2002',
+      number_of_pages: 480,
+      cover: { large: 'https://covers.openlibrary.org/b/id/8739161-L.jpg' },
+    },
+  },
+}
+const byWords = {
+  'middlemarch eliot': [
+    { title: 'Middlemarch', author_name: ['George Eliot'], first_publish_year: 1871, number_of_pages_median: 880, editions: { docs: [{ title: 'Middlemarch', isbn: ['0141439548', '9780141439549'], publisher: ['Penguin'] }] } },
+    { title: 'Middlemarch in the Twenty-First Century', author_name: ['Karen Chase'], first_publish_year: 2006 },
+  ],
+}
+const password = 'correct horse battery'
+const eventually = async (check, what) => {
+  let last
+  for (let i = 0; i < 100; i++) {
+    try {
+      return await check()
+    } catch (error) {
+      last = error
+      await new Promise((r) => setTimeout(r, 100))
+    }
+  }
+  throw new Error(`${what}: ${last?.message}`)
+}
+
+async function device(name, origin) {
+  const context = await browser.newContext({ viewport: { width: 1100, height: 700 } })
+  // Open Library, as far as the books ask it.
+  await context.route('https://openlibrary.org/**', (route) => {
+    const request = route.request()
+    asked.push({ url: request.url(), headers: request.headers() })
+    const url = new URL(request.url())
+    const body = libraryDown ? null : url.pathname === '/api/books' ? byIsbn[url.searchParams.get('bibkeys')] || {} : url.pathname === '/search.json' ? { docs: byWords[url.searchParams.get('q')] || [] } : null
+    if (!body) return route.fulfill({ status: 503, headers: { 'access-control-allow-origin': '*' }, body: 'down' })
+    return route.fulfill({ status: 200, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(body) })
+  })
+  await context.route('https://covers.openlibrary.org/**', (route) => {
+    asked.push({ url: route.request().url(), headers: route.request().headers() })
+    return route.fulfill({ status: 200, contentType: 'image/png', headers: { 'access-control-allow-origin': '*' }, body: picture })
+  })
+  const page = await context.newPage()
+  page.on('pageerror', (error) => { throw new Error(`${name}: ${error.message}`) })
+  page.on('console', (m) => m.type() === 'error' && !/Failed to load resource|ERR_INTERNET_DISCONNECTED/.test(m.text()) && console.error(`${name} console:`, m.text()))
+  page.on('dialog', (dialog) => dialog.accept())
+  await page.goto(origin)
+  return { context, page }
+}
+const signIn = async (page) => {
+  await page.getByLabel('Server').fill(api)
+  await page.getByLabel('Username').fill('davide')
+  await page.getByLabel('Password').fill(password)
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  await page.locator('.sidebar').waitFor()
+}
+// Waits until the server has everything this device changed.
+const saved = async (page, app = 'mybooks', store = 'books') => {
+  await page.evaluate(async ([app, store]) => {
+    const records = window[app][store]
+    for (let i = 0; i < 100 && (records.unsent || records.syncing); i++) {
+      await records.syncNow()
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    if (records.unsent) throw new Error('changes were not sent')
+  }, [app, store])
+}
+const sync = (page) => page.evaluate(() => window.mybooks.books.syncNow())
+const model = (page, call, ...args) => page.evaluate(([call, args]) => window.mybooks.books[call](...args), [call, args])
+const titles = (page) => page.locator('.books .title').allInnerTexts()
+const view = (page, name) => page.locator('.views button', { hasText: name }).click()
+// What the sidebar says is where: `{ Reading: '1', 'To read': '' }`.
+const counts = (page) =>
+  page.locator('.views li:not(.label) button').evaluateAll((buttons) =>
+    Object.fromEntries(buttons.map((button) => [button.querySelector('.name').textContent, button.querySelector('.count').textContent])))
+const field = (page, name) => page.locator(`dialog.bookform [name=${name}]`)
+const lookUp = async (page, typed) => {
+  await page.getByLabel('ISBN, or title and author').fill(typed)
+  await page.getByRole('button', { name: 'Look up' }).click()
+}
+// Where the open book stands, without the mark of what is not yet sent.
+const standing = async (page) => (await page.locator('.book .standing').innerText()).replace(/^● /, '')
+const shot = async (page, name) => shots && page.screenshot({ path: join(shots, `books-${name}.png`) })
+
+try {
+  // The account is made in the notes app, which also writes a note.
+  const notes = await device('notes', notesOrigin)
+  await notes.page.getByLabel('Server').fill(api)
+  await notes.page.getByLabel('Server').blur()
+  await notes.page.getByRole('button', { name: 'Create an account' }).click()
+  await notes.page.getByLabel('Username').fill('davide')
+  await notes.page.getByLabel('Password', { exact: true }).fill(password)
+  await notes.page.getByLabel('Repeat password').fill(password)
+  await notes.page.getByRole('button', { name: 'Create account' }).click()
+  await notes.page.getByRole('button', { name: 'New note' }).first().click()
+  await notes.page.locator('.cm-content').click()
+  await notes.page.keyboard.type('a note, not a book')
+  await saved(notes.page, 'mysync', 'notes')
+  // The menu leads from the notes to the books.
+  assert.equal(await notes.page.locator('nav.apps a', { hasText: 'Books' }).getAttribute('href'), '../books/')
+
+  // The same account opens the books: no book, and the note is none.
+  const a = await device('a', booksOrigin)
+  assert.equal(await a.page.title(), 'mybooks')
+  await signIn(a.page)
+  assert.equal(await a.page.locator('nav.apps a[aria-current]').innerText(), 'Books')
+  await a.page.locator('.books .none', { hasText: 'Nothing is being read' }).waitFor()
+  assert.deepEqual(await counts(a.page), { Reading: '', 'To read': '', Read: '', 'All books': '', Quotes: '' })
+
+  // A book is looked up by its ISBN. Open Library hears the number and
+  // nothing of the account: no session, no cookie, not where it came from.
+  await a.page.getByRole('button', { name: 'Add a book' }).click()
+  await lookUp(a.page, '978-0-14-143951-9')
+  await a.page.locator('dialog.lookup .message', { hasText: 'is no ISBN' }).waitFor()
+  assert.equal(asked.length, 0)
+  await lookUp(a.page, '978-0-14-143951-8')
+  await a.page.locator('.found button', { hasText: 'Pride and Prejudice' }).click()
+  assert.equal(asked.length >= 1, true)
+  assert.equal(asked[0].url, `https://openlibrary.org/api/books?bibkeys=ISBN:${pride}&format=json&jscmd=data`)
+  for (const header of ['authorization', 'cookie', 'referer']) assert.equal(asked[0].headers[header], undefined, header)
+  assert.equal(await field(a.page, 'title').inputValue(), 'Pride and Prejudice')
+  assert.equal(await field(a.page, 'authors').inputValue(), 'Jane Austen')
+  assert.equal(await field(a.page, 'publisher').inputValue(), 'Penguin Classics')
+  assert.equal(await field(a.page, 'year').inputValue(), '2002')
+  assert.equal(await field(a.page, 'pages').inputValue(), '480')
+  assert.equal(await field(a.page, 'isbn').inputValue(), pride)
+  // Its cover is fetched, and made small in the browser.
+  await a.page.locator('dialog.bookform .preview img.cover').waitFor()
+  assert.equal(asked.at(-1).url, 'https://covers.openlibrary.org/b/id/8739161-L.jpg')
+  assert.equal(asked.at(-1).headers.referer, undefined)
+  await field(a.page, 'tags').fill('classics english')
+  await shot(a.page, 'form')
+  await a.page.getByRole('button', { name: 'Add the book' }).click()
+  // The new book is open, with what was looked up.
+  assert.equal(await a.page.locator('.book .info .title').innerText(), 'Pride and Prejudice')
+  assert.equal(await standing(a.page), 'To read')
+  assert.match(await a.page.locator('.book .facts').innerText(), /Penguin Classics · 2002 · 480 pages · ISBN 9780141439518/)
+  assert.match(await a.page.locator('.book .info img.cover').getAttribute('src'), /^data:image\/jpeg;base64,/)
+  const [book] = await model(a.page, 'books', '', '', '')
+  assert.deepEqual([book.title, book.status, book.tags, book.pages], ['Pride and Prejudice', 'want', ['classics', 'english'], 480])
+  assert.deepEqual(await counts(a.page), { Reading: '', 'To read': '1', Read: '', 'All books': '1', Quotes: '', '#classics': '1', '#english': '1' })
+
+  // Reading it: the day it began, the page it is at, and a passage out of it.
+  await a.page.getByRole('button', { name: 'Start reading' }).click()
+  assert.equal(await standing(a.page), 'Reading since today')
+  assert.equal((await counts(a.page)).Reading, '1')
+  await a.page.getByLabel('Page read to').fill('500')
+  await a.page.getByRole('button', { name: 'Save page' }).click()
+  await a.page.locator('.book > .message', { hasText: 'the book has 480 pages' }).waitFor()
+  await a.page.getByLabel('Page read to').fill('120')
+  await a.page.getByRole('button', { name: 'Save page' }).click()
+  await eventually(async () => assert.equal((await model(a.page, 'book', book.id)).page, 120), 'the page is kept')
+  await a.page.getByRole('button', { name: 'Add quote' }).click()
+  await a.page.locator('form.quote .message', { hasText: 'a quote needs some words' }).waitFor()
+  await a.page.getByLabel('Add a quote').fill('It is a truth universally acknowledged, that a single man in possession of a good fortune, must be in want of a wife.')
+  await a.page.getByLabel('Page of the quote').fill('3')
+  await a.page.getByRole('button', { name: 'Add quote' }).click()
+  await a.page.locator('.book .quotes blockquote', { hasText: 'a truth universally acknowledged' }).waitFor()
+  assert.match(await a.page.locator('.book .quotes .source').innerText(), /p\. 3$/)
+  await a.page.getByRole('button', { name: '4 stars' }).click()
+  assert.equal(await a.page.getByRole('button', { name: '4 stars' }).getAttribute('aria-pressed'), 'true')
+  assert.equal(await a.page.getByRole('button', { name: '5 stars' }).getAttribute('aria-pressed'), 'false')
+  await shot(a.page, 'book')
+  // Back in the list, the book says where it stands.
+  await a.page.locator('button.up').click()
+  assert.deepEqual(await titles(a.page), ['Pride and Prejudice'])
+  assert.match(await a.page.locator('.books .meta').innerText(), /Page 120 of 480 \(25%\) · Started today · 1 quote/)
+  assert.equal(await a.page.locator('.books .stars').getAttribute('aria-label'), '4 of 5 stars')
+
+  // Another is found by some words of its title, and a book that is here
+  // already is said to be.
+  await view(a.page, 'To read')
+  await a.page.getByRole('button', { name: 'Add a book' }).click()
+  await lookUp(a.page, pride)
+  await a.page.locator('.found .badge', { hasText: 'Already in your books' }).waitFor()
+  await lookUp(a.page, 'middlemarch  eliot')
+  await a.page.locator('.found button', { hasText: 'Middlemarch in the Twenty-First Century' }).waitFor()
+  assert.equal(new URL(asked.at(-1).url).searchParams.get('q'), 'middlemarch eliot')
+  await a.page.locator('.found button', { hasText: 'George Eliot' }).click()
+  assert.deepEqual([await field(a.page, 'year').inputValue(), await field(a.page, 'pages').inputValue(), await field(a.page, 'isbn').inputValue()], ['1871', '880', '9780141439549'])
+  await a.page.getByRole('button', { name: 'Add the book' }).click()
+  await a.page.locator('.book .info .title', { hasText: 'Middlemarch' }).waitFor()
+  assert.equal(await a.page.locator('.book .info .cover.none').innerText(), 'M')
+  // Open Library out of reach: the book is typed in, onto the shelf it belongs on.
+  await a.page.locator('button.up').click()
+  libraryDown = true
+  await a.page.getByRole('button', { name: 'Add a book' }).click()
+  await lookUp(a.page, 'emma')
+  await a.page.locator('dialog.lookup .message', { hasText: 'Open Library answered with an error (503).' }).waitFor()
+  libraryDown = false
+  await a.page.getByRole('button', { name: 'Type it in instead' }).click()
+  await a.page.getByRole('button', { name: 'Add the book' }).click()
+  await a.page.locator('dialog.bookform .message', { hasText: 'a book needs a title' }).waitFor()
+  await field(a.page, 'title').fill('Emma')
+  await field(a.page, 'authors').fill('Jane Austen')
+  await field(a.page, 'shelf').selectOption('read')
+  await a.page.getByRole('button', { name: 'Add the book' }).click()
+  await a.page.locator('.book .info .title', { hasText: 'Emma' }).waitFor()
+  assert.equal(await standing(a.page), 'Read')
+  await a.page.locator('button.up').click()
+  assert.deepEqual(await counts(a.page), { Reading: '1', 'To read': '1', Read: '1', 'All books': '3', Quotes: '1', '#classics': '1', '#english': '1' })
+  await view(a.page, 'All books')
+  assert.deepEqual(await titles(a.page), ['Emma', 'Middlemarch', 'Pride and Prejudice'])
+  await a.page.getByLabel('Search').fill('austen')
+  assert.deepEqual(await titles(a.page), ['Emma', 'Pride and Prejudice'])
+  await a.page.getByLabel('Search').fill('')
+  await shot(a.page, 'all')
+  await saved(a.page)
+
+  // A second device has it all, the cover too. The server has only ciphertext.
+  const b = await device('b', booksOrigin)
+  await signIn(b.page)
+  await eventually(async () => assert.deepEqual(await titles(b.page), ['Pride and Prejudice']), 'the other device has the book being read')
+  await b.page.locator('.books img.cover').waitFor()
+  await b.page.locator('.books button.what').click()
+  await b.page.locator('.book .quotes blockquote', { hasText: 'a truth universally acknowledged' }).waitFor()
+  assert.equal(await b.page.getByLabel('Page read to').inputValue(), '120')
+
+  // The book is finished on one device while a quote is added on the
+  // other: both hold, with no conflict copy.
+  await a.context.setOffline(true)
+  await view(a.page, 'Reading')
+  await a.page.locator('.books button.what').click()
+  await a.page.getByRole('button', { name: 'Finished' }).click()
+  assert.equal(await standing(a.page), 'Finished today')
+  await b.page.getByLabel('Add a quote').fill('Till this moment I never knew myself.')
+  await b.page.getByRole('button', { name: 'Add quote' }).click()
+  await b.page.locator('.book .quotes blockquote', { hasText: 'knew myself' }).waitFor()
+  await saved(b.page)
+  await a.context.setOffline(false)
+  await saved(a.page)
+  await sync(b.page)
+  for (const { page } of [a, b]) {
+    await eventually(async () => {
+      const merged = await model(page, 'book', book.id)
+      assert.deepEqual([merged.status, merged.quotes, merged.timesRead, merged.conflictOf], ['read', 2, 1, null])
+    }, 'both changes hold')
+    assert.equal((await model(page, 'books', '', '', '')).length, 3)
+  }
+  await eventually(async () => assert.equal(await standing(b.page), 'Finished today'), 'the other device shows it read')
+
+  // Read again, and finished again: each time is kept. What was done to
+  // the readings can be undone.
+  await a.page.getByRole('button', { name: 'Read again' }).click()
+  assert.equal(await standing(a.page), 'Reading since today')
+  assert.equal(await a.page.getByLabel('Page read to').inputValue(), '')
+  await a.page.getByRole('button', { name: 'Finished' }).click()
+  assert.equal(await standing(a.page), 'Finished today · read 2 times')
+  await a.page.locator('.toast').getByRole('button', { name: 'Undo' }).click()
+  assert.equal(await standing(a.page), 'Reading since today')
+  await a.page.getByRole('button', { name: 'Put back' }).click()
+  assert.equal(await standing(a.page), 'Finished today')
+  await a.page.getByRole('button', { name: 'Read again' }).click()
+  await a.page.getByRole('button', { name: 'Finished' }).click()
+  assert.equal((await model(a.page, 'book', book.id)).timesRead, 2)
+  // The form has every reading with its days; one is taken out there, and
+  // the other is given the day it began.
+  await a.page.getByRole('button', { name: 'Edit', exact: true }).click()
+  assert.equal(await a.page.locator('.readingsfield li').count(), 2)
+  await a.page.getByRole('button', { name: 'Remove reading 2' }).click()
+  await a.page.getByLabel('Started, reading 1').fill('2020-02-01')
+  await a.page.getByLabel('Finished, reading 1').fill('2020-03-15')
+  await field(a.page, 'notes').fill('Better every time.')
+  await a.page.getByRole('button', { name: 'Save', exact: true }).click()
+  await eventually(async () => {
+    const edited = await model(a.page, 'book', book.id)
+    assert.deepEqual([edited.timesRead, edited.readings.map((reading) => [reading.start, reading.finish, reading.done]), edited.finished, edited.notes], [1, [['2020-02-01', '2020-03-15', true]], '2020-03-15', 'Better every time.'])
+  }, 'the readings are as the form had them')
+  assert.equal(await a.page.locator('.book .notes').innerText(), 'Better every time.')
+
+  // The quotes of every book are in one place, and can be searched.
+  await view(a.page, 'Quotes')
+  assert.equal(await a.page.locator('.quotes.all blockquote').count(), 2)
+  await a.page.getByLabel('Search').fill('knew myself')
+  assert.deepEqual(await a.page.locator('.quotes.all blockquote').allInnerTexts(), ['Till this moment I never knew myself.'])
+  await a.page.locator('.quotes.all button.source').click()
+  assert.equal(await a.page.locator('.book .info .title').innerText(), 'Pride and Prejudice')
+  // A quote is changed, and one is deleted and brought back.
+  await a.page.getByRole('button', { name: 'Edit quote: Till this moment' }).click()
+  await a.page.getByLabel('Quote', { exact: true }).fill('Till this moment I never knew myself!')
+  await a.page.getByRole('button', { name: 'Save', exact: true }).click()
+  await a.page.locator('.book .quotes blockquote', { hasText: 'knew myself!' }).waitFor()
+  await a.page.getByRole('button', { name: 'Delete quote: Till this moment' }).click()
+  assert.equal(await a.page.locator('.book .quotes blockquote').count(), 1)
+  await a.page.locator('.toast').getByRole('button', { name: 'Undo' }).click()
+  assert.equal(await a.page.locator('.book .quotes blockquote').count(), 2)
+
+  // A tag lists its books.
+  await a.page.locator('.book button.tag', { hasText: '#classics' }).click()
+  assert.deepEqual(await titles(a.page), ['Pride and Prejudice'])
+  assert.equal(await a.page.locator('.views li.selected .name').innerText(), '#classics')
+  assert.match(await a.page.locator('.books .meta').innerText(), /Read · Finished /)
+
+  // Deleted, a book waits in the bin with its quotes, and comes back with them.
+  await a.page.locator('.books button.what').click()
+  await a.page.getByRole('button', { name: 'Delete', exact: true }).click()
+  await eventually(async () => assert.equal((await counts(a.page)).Bin, '1'), 'the book is in the bin')
+  assert.equal((await counts(a.page)).Quotes, '')
+  await view(a.page, 'Bin')
+  await a.page.getByRole('button', { name: 'Restore: Pride and Prejudice' }).click()
+  await eventually(async () => assert.deepEqual([(await counts(a.page)).Bin, (await counts(a.page)).Quotes], [undefined, '2']), 'the book is back')
+  // Emptying the bin takes the book, its quotes and its cover for good, on every device.
+  await model(a.page, 'trashBook', book.id)
+  await view(a.page, 'Bin')
+  await a.page.getByRole('button', { name: 'Empty bin' }).click()
+  await saved(a.page)
+  await sync(b.page)
+  for (const { page } of [a, b]) {
+    await eventually(async () => {
+      assert.deepEqual((await model(page, 'books', '', '', '')).map((each) => each.title), ['Emma', 'Middlemarch'])
+      assert.deepEqual([(await model(page, 'quotes', '')).length, (await model(page, 'bin')).length, (await model(page, 'quoteBin')).length], [0, 0, 0])
+    }, 'the book is gone for good')
+  }
+
+  // The export has every book, readable without mysync.
+  const exported = JSON.parse(await model(a.page, 'exportJson'))
+  assert.deepEqual([exported.format, exported.version, exported.books.map((each) => [each.title, each.status])], ['mybooks', 1, [['Emma', 'read'], ['Middlemarch', 'want']]])
+
+  // A narrow screen shows the shelves or the books, one at a time.
+  await b.page.setViewportSize({ width: 390, height: 780 })
+  await b.page.getByRole('button', { name: 'Back to the shelves' }).click()
+  await view(b.page, 'All books')
+  assert.deepEqual(await titles(b.page), ['Emma', 'Middlemarch'])
+  await shot(b.page, 'narrow')
+  await b.page.setViewportSize({ width: 1100, height: 700 })
+
+  // Signing out says first what the server has not got, and leaves nothing
+  // of the account's data in the browser.
+  const leaving = await b.context.newPage()
+  let question = ''
+  leaving.on('dialog', (dialog) => { question = dialog.message(); dialog.accept() })
+  await leaving.goto(`${site}/account/`)
+  const signOut = leaving.getByRole('button', { name: 'Sign out', exact: true })
+  await signOut.waitFor()
+  await b.context.setOffline(true)
+  await model(b.page, 'saveBook', null, { title: 'Not sent', authors: [], publisher: '', year: '', pages: null, isbn: '', tags: [], rating: null, notes: '' })
+  await eventually(async () => assert.equal(await b.page.evaluate(() => window.mybooks.books.unsent), 1), 'one change waits')
+  await signOut.click()
+  await b.page.getByRole('button', { name: 'Sign in' }).waitFor()
+  assert.match(question, /1 change to your books/)
+  await b.context.setOffline(false)
+  await leaving.close()
+  await eventually(async () => assert.deepEqual(await b.page.evaluate(async () => [(await indexedDB.databases()).length, Object.keys(JSON.parse(localStorage.getItem('mysync.session'))).sort()]), [0, ['server', 'username']]), 'nothing of the account is left')
+
+  console.log('books e2e: all checks passed')
+} finally {
+  await browser.close()
+  server.kill()
+  for (const web of webs) web.close()
+  rmSync(dir, { recursive: true, force: true })
+}

@@ -24,7 +24,7 @@ function takeNotice(app) {
 }
 
 /**
- * Starts the app called `app` ("mysync", "myvault", "mytasks", "mycontacts", "myrepos"): `open(session)` when
+ * Starts the app called `app` ("mysync", "myvault", "mytasks", "mycontacts", "mybooks", "myrepos"): `open(session)` when
  * the site is signed in, `signIn(last, notice)` when it is not. `before`
  * runs once the core is loaded.
  */
