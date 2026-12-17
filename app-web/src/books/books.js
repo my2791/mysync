@@ -1,0 +1,243 @@
+// The books on this device: the same replica and sync as the notes app
+// (notes.js), with what the core knows about books on top. A book can be
+// looked up at Open Library, straight from this browser and only when the
+// user asks: the core writes the question and reads the answer.
+
+import { book_cover_limit, book_cover_side, book_lookup_request } from '../core/mysync_core.js'
+import { core } from '../api.js'
+import { Synced } from '../sync.js'
+import { today } from '../tasks/tasks.js'
+
+/** Where covers are fetched from, and nowhere else. */
+const COVERS = 'https://covers.openlibrary.org/'
+
+/** The shelves, as the core names them and as the screen does. */
+export const SHELVES = [['reading', 'Reading'], ['want', 'To read'], ['read', 'Read']]
+
+/**
+ * Makes a picture a cover: no longer than the core's side, a JPEG light
+ * enough for it. `picture` is a Blob. Fails when it is no picture this
+ * browser can read.
+ */
+export async function coverOf(picture) {
+  let bitmap
+  try {
+    bitmap = await createImageBitmap(picture)
+  } catch {
+    throw new Error('That file is not a picture this browser can read.')
+  }
+  const scale = Math.min(1, book_cover_side() / Math.max(bitmap.width, bitmap.height))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+  const context = canvas.getContext('2d')
+  // A JPEG has no see-through parts: what was, is white.
+  context.fillStyle = '#fff'
+  context.fillRect(0, 0, canvas.width, canvas.height)
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+  bitmap.close?.()
+  for (const quality of [0.82, 0.7, 0.55, 0.4, 0.25]) {
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality))
+    if (blob && blob.size <= book_cover_limit()) return new Uint8Array(await blob.arrayBuffer())
+  }
+  throw new Error('That picture cannot be made small enough for a cover.')
+}
+
+/** A cover's bytes as an address a page can show. */
+export function coverUrl(bytes) {
+  let binary = ''
+  for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000))
+  return `data:image/jpeg;base64,${btoa(binary)}`
+}
+
+export class Books extends Synced {
+  constructor(options) {
+    super(options)
+    /** The covers shown so far, by the name the core gives each (`book.cover`). */
+    this.covers = new Map()
+  }
+
+  book(id) {
+    const book = id && this.replica.book(id)
+    return book ? JSON.parse(book) : null
+  }
+
+  /**
+   * The books that are not in the bin: those of a shelf ('want', 'reading',
+   * 'read'), or all of them for ''; with `tag`, those that carry it; with
+   * `text`, those a search finds.
+   */
+  books(shelf = '', tag = '', text = '') {
+    return JSON.parse(this.replica.books(shelf, tag, text))
+  }
+
+  bin() {
+    return JSON.parse(this.replica.book_bin())
+  }
+
+  /** How many books stand where: `{ want, reading, read, quotes, binned }`. */
+  counts() {
+    return JSON.parse(this.replica.book_counts())
+  }
+
+  /** The tags the books carry, by name: `[{ tag, count }]`. */
+  tags() {
+    return JSON.parse(this.replica.book_tags())
+  }
+
+  /**
+   * Writes a book, a new one without `id`; `typed` is `{ title, authors,
+   * publisher, year, pages, isbn, tags, rating, notes, readings }`, and
+   * without `readings` they stay as they are. Says which book it is.
+   */
+  saveBook(id, typed) {
+    const saved = core(() => this.replica.save_book(id || '', JSON.stringify(typed), Date.now()))
+    this.changed()
+    return saved
+  }
+
+  startReading(id) {
+    core(() => this.replica.start_reading(id, today(), Date.now()))
+    this.changed()
+  }
+
+  /** The book was read to the end: today, or on a day nobody remembers. */
+  finishReading(id, dated = true) {
+    core(() => this.replica.finish_reading(id, dated ? today() : '', Date.now()))
+    this.changed()
+  }
+
+  /** Puts a book that is being read back where it was. */
+  stopReading(id) {
+    core(() => this.replica.stop_reading(id, Date.now()))
+    this.changed()
+  }
+
+  /** The way back from starting, finishing or putting back; `before` is the book as it was. */
+  restoreReadings(before) {
+    core(() => this.replica.restore_readings(before.id, JSON.stringify(before.readings), before.page || 0, Date.now()))
+    this.changed()
+  }
+
+  /** Says which page a book has been read to; 0 for none. */
+  setPage(id, page) {
+    core(() => this.replica.set_book_page(id, page, Date.now()))
+    this.changed()
+  }
+
+  /** Gives a book one to five stars; 0 takes them away. */
+  rate(id, stars) {
+    core(() => this.replica.rate_book(id, stars, Date.now()))
+    this.changed()
+  }
+
+  trashBook(id) {
+    this.replica.trash_book(id, Date.now())
+    this.changed()
+  }
+
+  restoreBook(id) {
+    this.replica.restore_book(id, Date.now())
+    this.changed()
+  }
+
+  /** Deletes what is in the bin for good. Returns how many books and quotes went. */
+  emptyBin() {
+    const gone = this.replica.empty_book_bin(Date.now())
+    this.changed()
+    return gone
+  }
+
+  quote(id) {
+    const quote = id && this.replica.quote(id)
+    return quote ? JSON.parse(quote) : null
+  }
+
+  /** The quotes kept out of a book, in the order they were written down. */
+  quotesOf(book) {
+    return JSON.parse(this.replica.quotes_of(book))
+  }
+
+  /** Every quote, the latest first; with `text`, those a search finds. */
+  quotes(text = '') {
+    return JSON.parse(this.replica.quotes(text))
+  }
+
+  /** The quotes that are in the bin on their own. */
+  quoteBin() {
+    return JSON.parse(this.replica.quote_bin())
+  }
+
+  /** Writes a quote: a new one out of `book` without `id`, else that one changed. */
+  saveQuote(id, book, text, page) {
+    const saved = core(() => this.replica.save_quote(id || '', book, text, page, Date.now()))
+    this.changed()
+    return saved
+  }
+
+  trashQuote(id) {
+    this.replica.trash_quote(id, Date.now())
+    this.changed()
+  }
+
+  restoreQuote(id) {
+    this.replica.restore_quote(id, Date.now())
+    this.changed()
+  }
+
+  /** A book's cover as an address a page can show; nothing when it has none. */
+  cover(book) {
+    if (!book.cover) return null
+    if (!this.covers.has(book.cover)) {
+      // One cover a book: the one it had before is not asked for again.
+      for (const name of this.covers.keys()) if (name.split('.')[0] === book.cover.split('.')[0]) this.covers.delete(name)
+      this.covers.set(book.cover, this.replica.book_cover(book.id) || null)
+    }
+    return this.covers.get(book.cover)
+  }
+
+  /** Gives a book a cover; `bytes` is what `coverOf` made. */
+  setCover(id, bytes) {
+    core(() => this.replica.set_book_cover(id, bytes, Date.now()))
+    this.changed()
+  }
+
+  removeCover(id) {
+    this.replica.remove_book_cover(id, Date.now())
+    this.changed()
+  }
+
+  /**
+   * Asks Open Library for what was typed, an ISBN or some words of a
+   * title: `[{ title, authors, publisher, year, pages, isbn, coverUrl,
+   * known }]`, `known` being the id of a book here that is the same one.
+   * Fails with the reason in words.
+   */
+  async lookUp(typed) {
+    const request = JSON.parse(core(() => book_lookup_request(typed)))
+    // Open Library is told what was typed and no more: no cookie, and not the page this came from.
+    let answer = { status: 0, body: '' }
+    try {
+      const response = await fetch(request.url, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' })
+      answer = { status: response.status, body: await response.text() }
+    } catch {}
+    return JSON.parse(core(() => this.replica.read_book_lookup(JSON.stringify(answer))))
+  }
+
+  /** Fetches the cover Open Library has for a book it found, made small; nothing when it cannot be had. */
+  async fetchCover(url) {
+    if (!url.startsWith(COVERS)) return null
+    try {
+      const response = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' })
+      if (!response.ok) return null
+      return await coverOf(await response.blob())
+    } catch {
+      return null
+    }
+  }
+
+  /** Every book that is not in the bin, as JSON. Nothing in it is encrypted. */
+  exportJson() {
+    return this.replica.export_books_json()
+  }
+}

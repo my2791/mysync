@@ -45,9 +45,9 @@ jobs:
           (cd apple/MysyncCore && swift test)
           sh scripts/test-file-provider.sh
 
-      - name: Build the six iOS apps for the simulator, unsigned (Mycontacts, Myvault and Myfiles with their extensions)
+      - name: Build the seven iOS apps for the simulator, unsigned (Mycontacts, Myvault and Myfiles with their extensions)
         run: |
-          for app in Mysync Myvault Mytasks Mycontacts Myrepos Myfiles; do
+          for app in Mysync Myvault Mytasks Mycontacts Myrepos Myfiles Mybooks; do
             xcodebuild build -project apple/Mysync/Mysync.xcodeproj -scheme "$app" \
               -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
           done

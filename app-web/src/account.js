@@ -102,7 +102,7 @@ export async function endDevice(link, id) {
 const endSession = (link) => send(link.logout_request())
 
 // Signing out is of the whole site: every app's records go with it.
-const APPS = { mysync: 'notes', myvault: 'logins', mytasks: 'tasks', mycontacts: 'contacts', myrepos: 'repository accounts', myfiles: 'files' }
+const APPS = { mysync: 'notes', myvault: 'logins', mytasks: 'tasks', mycontacts: 'contacts', mybooks: 'books', myrepos: 'repository accounts', myfiles: 'files' }
 
 /** Asks before signing out when changes would be lost with it; false when the answer is no. */
 export function maySignOut() {

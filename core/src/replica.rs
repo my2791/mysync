@@ -204,6 +204,8 @@ pub struct SyncOutcome {
     pub task_notice: String,
     /// The same for the contacts.
     pub contact_notice: String,
+    /// The same for the books.
+    pub book_notice: String,
 }
 
 /// A record for the device's own storage. `value: None` means remove it.
@@ -897,6 +899,17 @@ impl Replica {
     }
 }
 
+/// The fields of an item of this kind of which the later value is the right
+/// one when both sides changed it. Each app says which are its own.
+fn later(kind: &str) -> &'static [&'static str] {
+    let tasks = crate::tasks::later(kind);
+    if tasks.is_empty() {
+        crate::books::later(kind)
+    } else {
+        tasks
+    }
+}
+
 /// Both sides edited: combine them if that takes no choosing.
 fn merged(ours: &Entry, theirs: &Content) -> Option<Content> {
     let base = ours.base.as_ref()?;
@@ -909,12 +922,7 @@ fn merged(ours: &Entry, theirs: &Content) -> Option<Content> {
         updated_at: ours.content.updated_at.max(theirs.updated_at),
         conflict_of: theirs.conflict_of.clone(),
         version: ours.content.version.max(theirs.version) + 1,
-        fields: merge_fields_later(
-            &base.fields,
-            &ours.content.fields,
-            &theirs.fields,
-            crate::tasks::later(&theirs.kind),
-        )?,
+        fields: merge_fields_later(&base.fields, &ours.content.fields, &theirs.fields, later(&theirs.kind))?,
     })
 }
 

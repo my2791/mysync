@@ -4,6 +4,7 @@
 //! unchanged by the browser (as WebAssembly), by native apps and by the
 //! server's tests. The server itself only ever sees opaque encrypted blobs.
 
+pub mod books;
 pub mod client;
 pub mod contacts;
 pub mod crypto;

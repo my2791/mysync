@@ -1,6 +1,6 @@
 // Bundles the web apps into dist/, one site ready for any static host. Each
 // app's source is in its own folder of src/ and lands in the folder of the same
-// name: the notes in notes/, the password vault in vault/, the tasks in tasks/, the contacts in contacts/, the repositories in repos/ and the
+// name: the notes in notes/, the password vault in vault/, the tasks in tasks/, the contacts in contacts/, the books in books/, the repositories in repos/ and the
 // account page in account/; the address alone leads to the account page. The Rust core must have
 // been compiled to src/core first (scripts/build-web.sh does both).
 //
@@ -95,6 +95,7 @@ await app('src/notes', 'notes')
 await app('src/vault', 'vault')
 await app('src/tasks', 'tasks')
 await app('src/contacts', 'contacts')
+await app('src/books', 'books')
 await app('src/repos', 'repos')
 await app('src/files', 'files')
 await page('src/account', 'account')

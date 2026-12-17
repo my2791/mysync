@@ -1,0 +1,156 @@
+import MysyncCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// A copy of all books, and the way to the account.
+struct BookSettingsView: View {
+    @ObservedObject var books: BooksModel
+    let signOut: () -> Void
+
+    /// What was just done.
+    @State private var done = ""
+    /// The copy of all books about to be saved, while the system asks where.
+    @State private var export: JsonFile?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if !done.isEmpty {
+                    Section {
+                        Label(done, systemImage: "checkmark.circle.fill").foregroundStyle(Color.mysync)
+                    }
+                }
+                Section {
+                    Button {
+                        export = JsonFile(data: books.exportJson())
+                    } label: {
+                        Label("Export all books", systemImage: "square.and.arrow.up")
+                    }
+                } header: {
+                    Text("Backup")
+                } footer: {
+                    Text("The export is a .json file with every book, its readings and its quotes, readable without mysync. Covers are left out, and the file is not encrypted; keep one somewhere that is not this device or your server.")
+                }
+                Section {
+                    NavigationLink {
+                        AccountView(
+                            account: books.account,
+                            info: books.info,
+                            warning: signOutWarning(unsent: books.unsent, kept: "books"),
+                            signOut: signOut
+                        )
+                    } label: {
+                        Label("Account", systemImage: "person.crop.circle")
+                    }
+                } footer: {
+                    Text("Password, two-step sign-in and signing out, for all the mysync apps alike.")
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .fileExporter(
+                isPresented: Binding(get: { export != nil }, set: { if !$0 { export = nil } }),
+                document: export,
+                contentType: .json,
+                defaultFilename: "mybooks-\(Date().formatted(.iso8601.year().month().day()))"
+            ) { result in
+                switch result {
+                case .success: finished("Exported \(howManyBooks(books.exportCount)). The file is not encrypted: keep it somewhere safe.")
+                case let .failure(error) where (error as? CocoaError)?.code == .userCancelled: break
+                case let .failure(error): finished("The export could not be saved (\(error.localizedDescription)).")
+                }
+            }
+        }
+    }
+
+    private func finished(_ text: String) {
+        withAnimation { done = text }
+    }
+}
+
+/// The deleted books, and the quotes that were deleted on their own. They
+/// stay until the bin is emptied, which is the only thing in the app that
+/// deletes for good.
+struct BookBinView: View {
+    @ObservedObject var books: BooksModel
+    @State private var confirming = false
+    @Environment(\.dismiss) private var dismiss
+
+    private var empty: Bool { books.bin.isEmpty && books.quoteBin.isEmpty }
+
+    /// "2 books and 1 quote", for the question before they go.
+    private var holds: String {
+        var parts: [String] = []
+        if !books.bin.isEmpty { parts.append(howManyBooks(books.bin.count)) }
+        if !books.quoteBin.isEmpty { parts.append(howManyQuotes(books.quoteBin.count)) }
+        return parts.joined(separator: " and ")
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !books.bin.isEmpty {
+                    Section("Books") {
+                        ForEach(books.bin, id: \.id) { book in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(book.title)
+                                    if !book.authors.isEmpty {
+                                        Text(byline(book.authors)).font(.subheadline).foregroundStyle(.secondary)
+                                    }
+                                    if book.quotes > 0 {
+                                        Text("With \(howManyQuotes(book.quotes))").font(.footnote).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Button("Restore") { books.restore(book.id) }
+                                    .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                }
+                if !books.quoteBin.isEmpty {
+                    Section("Quotes") {
+                        ForEach(books.quoteBin, id: \.id) { quote in
+                            HStack {
+                                QuoteText(quote: quote, source: true)
+                                Spacer()
+                                Button("Restore") { books.restoreQuote(quote.id) }
+                                    .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                }
+                Section {
+                } footer: {
+                    Text(empty ? "The bin is empty." : "Books and quotes stay here until you empty the bin. A book comes back with its quotes and its cover.")
+                }
+            }
+            .navigationTitle("Bin")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .destructiveAction) {
+                    Button("Empty bin", role: .destructive) { confirming = true }
+                        .disabled(empty)
+                }
+            }
+            .confirmationDialog("Delete \(holds) for good?", isPresented: $confirming, titleVisibility: .visible) {
+                Button("Empty bin", role: .destructive) {
+                    books.emptyBin()
+                    dismiss()
+                }
+            } message: {
+                Text("This cannot be undone.")
+            }
+        }
+    }
+}

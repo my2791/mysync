@@ -1,0 +1,116 @@
+@import '../style.css';
+
+select, textarea { font: inherit; color: inherit; border: 1px solid var(--line); background: var(--bg); border-radius: 8px; padding: 0.5rem 0.7rem; min-width: 0; }
+textarea { resize: vertical; }
+.sidebar footer .link { text-decoration: none; }
+blockquote, .notes, .book .title, .book .by, .book .facts { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
+
+.views { list-style: none; margin: 0; padding: 0.5rem 0.4rem; overflow-y: auto; flex: 1; }
+.views button { display: flex; justify-content: space-between; gap: 0.75rem; width: 100%; border: 0; border-radius: 8px; padding: 0.45rem 0.6rem; text-align: left; }
+.views .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.views .count { color: var(--muted); font-variant-numeric: tabular-nums; }
+.views li.selected button { background: color-mix(in srgb, var(--accent) 18%, transparent); font-weight: 600; }
+.views .label { padding: 0.9rem 0.6rem 0.1rem; font-size: 0.7rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+
+.pane .bar h2 { margin: 0; font-size: 1.15rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane .bar button { flex-shrink: 0; padding: 0.3rem 0.7rem; font-size: 0.85rem; }
+.pane .bar .up { border: 0; padding-left: 0; color: var(--accent); }
+/* A book is open: the way back is to its list, and its name is on the page itself. */
+.pane.reading .back, .pane.reading .bar h2 { display: none; }
+.sheet { flex: 1; min-height: 0; overflow-y: auto; }
+.sheet > * { width: 100%; max-width: 44rem; margin: 0 auto; padding: 0 1rem; }
+.sheet > .find { display: block; width: calc(100% - 2rem); max-width: 42rem; margin: 1rem auto 0.4rem; padding: 0.5rem 0.7rem; }
+
+/* A cover, and what stands in for one. */
+.cover { flex-shrink: 0; width: 3rem; height: 4.5rem; border-radius: 4px; object-fit: cover; background: var(--panel); box-shadow: 0 1px 3px rgb(0 0 0 / 0.25); }
+.cover.none { display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 1.3rem; font-weight: 600; box-shadow: inset 0 0 0 1px var(--line); }
+
+.books { list-style: none; padding-bottom: 5rem; }
+.books li { display: flex; align-items: center; gap: 0.5rem; border-bottom: 1px solid var(--line); }
+.books .what { flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: 0.8rem; border: 0; border-radius: 8px; padding: 0.6rem 0.4rem; text-align: left; }
+.books button.what:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.books .text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.1rem; }
+.books .title { font-weight: 600; overflow-wrap: anywhere; }
+.books .by { overflow-wrap: anywhere; }
+.books .meta { font-size: 0.8rem; color: var(--muted); }
+.books .meta:empty { display: none; }
+.stars { color: var(--accent); letter-spacing: 0.05em; font-size: 0.9rem; }
+.tags { display: flex; flex-wrap: wrap; gap: 0.3rem; }
+.tag { font-size: 0.75rem; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border: 0; border-radius: 999px; padding: 0.05rem 0.5rem; }
+.books li.binned button { flex-shrink: 0; padding: 0.3rem 0.7rem; font-size: 0.85rem; }
+.books .none, .quotes .none { padding: 1.2rem 0.4rem; color: var(--muted); border-bottom: 0; }
+
+/* The open book. */
+.book { padding-top: 1.2rem; padding-bottom: 5rem; }
+.book .info { display: flex; align-items: flex-start; gap: 1.2rem; }
+.book .info .cover { width: 8rem; height: 12rem; border-radius: 6px; font-size: 3rem; }
+.book .info .text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.35rem; }
+.book .info p { margin: 0; }
+.book .info .title { margin: 0; font-size: 1.4rem; font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }
+.book .facts { font-size: 0.85rem; color: var(--muted); }
+.book .tags button.tag { cursor: pointer; }
+.book .standing { margin-top: 0.4rem; font-weight: 600; }
+.book .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.book .rate { display: flex; gap: 0.1rem; margin-left: -0.3rem; }
+.book .star { border: 0; padding: 0 0.25rem; font-size: 1.5rem; line-height: 1.2; color: var(--accent); }
+.book form.page { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-top: 1rem; }
+.book form.page label { display: flex; align-items: center; gap: 0.5rem; font-size: 0.9rem; color: var(--muted); }
+.book form.page input { width: 6rem; color: var(--text); }
+.book > .message:empty { display: none; }
+.book > h3, .book .more h3 { margin: 1.6rem 0 0.4rem; font-size: 0.75rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.book .notes { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.book .readings { margin: 0; padding-left: 1.2rem; }
+
+.quotes { list-style: none; margin: 0; }
+.book .quotes { padding: 0; }
+.quotes.all { padding-bottom: 5rem; }
+.quotes li { padding: 0.7rem 0; border-bottom: 1px solid var(--line); }
+.quotes blockquote { margin: 0 0 0.4rem; padding-left: 0.8rem; border-left: 3px solid color-mix(in srgb, var(--accent) 45%, transparent); white-space: pre-wrap; overflow-wrap: anywhere; }
+.quotes .row, form.quote .row { display: flex; align-items: center; gap: 0.5rem; }
+.quotes .source { min-width: 0; font-size: 0.8rem; color: var(--muted); text-align: left; overflow-wrap: anywhere; }
+.quotes button.source { color: var(--accent); text-decoration: none; }
+.quotes .row button:not(.link) { flex-shrink: 0; padding: 0.2rem 0.6rem; font-size: 0.8rem; }
+form.quote { display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.8rem; }
+form.quote input { width: 7rem; }
+form.quote .message:empty { display: none; }
+
+dialog.task { width: min(32rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); }
+dialog.settings .fields textarea, dialog.settings .fields select { font-size: 1rem; color: var(--text); }
+dialog.settings .fields .row { display: flex; gap: 0.5rem; }
+dialog.settings .fields .row input { flex: 1; }
+dialog.settings .fields .row button, dialog.settings .fields .actions button { align-self: auto; }
+dialog.settings .fields .actions { display: flex; align-items: center; gap: 0.5rem; }
+dialog.settings .fields .cols { display: flex; gap: 0.6rem; }
+dialog.settings .fields .cols label { flex: 1; min-width: 0; }
+dialog.settings .fields .cols label.narrow { flex: 0 0 5.5rem; }
+dialog.settings .fields .hint { font-size: 0.8rem; }
+dialog.lookup .found { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden auto; max-height: 45dvh; }
+dialog.lookup .found:empty { display: none; }
+dialog.lookup .found li + li { border-top: 1px solid var(--line); }
+dialog.lookup .found button { display: flex; flex-direction: column; align-items: flex-start; gap: 0.1rem; width: 100%; border: 0; border-radius: 0; padding: 0.5rem 0.7rem; text-align: left; }
+dialog.lookup .found button:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+dialog.lookup .found .title { font-weight: 600; overflow-wrap: anywhere; }
+dialog.lookup .found .none { padding: 0.5rem 0.7rem; color: var(--muted); font-size: 0.9rem; }
+.coverfield { display: flex; align-items: center; gap: 0.9rem; }
+.coverfield .buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.coverfield .preview { display: flex; }
+.readingsfield { display: flex; flex-direction: column; gap: 0.4rem; }
+.readingsfield > span { font-size: 0.9rem; color: var(--muted); }
+.readingsfield ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.4rem; }
+.readingsfield ul:empty { display: none; }
+.readingsfield li { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.readingsfield .days { display: flex; align-items: center; gap: 0.3rem; }
+.readingsfield input[type=date] { padding: 0.3rem 0.4rem; font-size: 0.9rem; }
+dialog.settings .fields .readingsfield label.check { flex-direction: row; align-items: center; gap: 0.3rem; }
+.readingsfield li button { padding: 0.2rem 0.6rem; font-size: 0.8rem; }
+.readingsfield input[type=checkbox] { width: 1.05rem; height: 1.05rem; accent-color: var(--accent); }
+
+.toast { display: flex; align-items: baseline; gap: 0.9rem; }
+.toast .link { color: inherit; font-weight: 600; flex-shrink: 0; }
+
+@media (max-width: 720px) {
+  .pane.reading .back { display: none; }
+  .book .info .cover { width: 6rem; height: 9rem; }
+  dialog.settings .fields .cols { flex-wrap: wrap; }
+  dialog.settings .fields .cols label:first-child { flex-basis: 100%; }
+}

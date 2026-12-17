@@ -1,7 +1,7 @@
 # mysync
 
 Self-hosted, end-to-end-encrypted sync for personal data: notes, passwords,
-tasks, contacts and an overview of your git repositories. A calendar is meant to follow on the same foundation.
+tasks, contacts, books and an overview of your git repositories. A calendar is meant to follow on the same foundation.
 
 The server stores only encrypted blobs and cannot read them. The rule that
 shapes everything else: **an edit is never silently lost.**
@@ -12,9 +12,9 @@ shapes everything else: **an edit is never silently lost.**
 | --- | --- |
 | `core/` | Rust. The data model, the encryption and the sync rules. Used unchanged by the browser (as WebAssembly), by the iOS apps and by the server's tests. |
 | `server/` | Rust. Accounts and an append-only store of encrypted items (SQLite), in one binary. Runs on your own machine. |
-| `app-web/` | The browser apps: thin JavaScript interfaces over `core`. Each app has its own folder: the notes, with a Markdown editor (CodeMirror), in `app-web/src/notes`, the password vault in `app-web/src/vault`, the tasks in `app-web/src/tasks`, the contacts in `app-web/src/contacts`, the repositories in `app-web/src/repos` and the account page in `app-web/src/account`; what they share (sign-in, storage, sync, the shell, the base styles) is directly in `app-web/src`. Static files, hosted anywhere (GitHub Pages, for one). |
+| `app-web/` | The browser apps: thin JavaScript interfaces over `core`. Each app has its own folder: the notes, with a Markdown editor (CodeMirror), in `app-web/src/notes`, the password vault in `app-web/src/vault`, the tasks in `app-web/src/tasks`, the contacts in `app-web/src/contacts`, the books in `app-web/src/books`, the repositories in `app-web/src/repos` and the account page in `app-web/src/account`; what they share (sign-in, storage, sync, the shell, the base styles) is directly in `app-web/src`. Static files, hosted anywhere (GitHub Pages, for one). |
 | `native/` | Rust. The core's interface for Swift, from which `scripts/build-apple.sh` makes the Swift package. |
-| `apple/` | The Swift package and iOS apps for notes, passwords, tasks, contacts, repositories and files. See `apple/README.md`. |
+| `apple/` | The Swift package and iOS apps for notes, passwords, tasks, contacts, books, repositories and files. See `apple/README.md`. |
 
 ## How it works
 
@@ -25,7 +25,7 @@ Every item is sealed with XChaCha20-Poly1305 under the master key, bound to its
 own id. If the password is forgotten, the data cannot be recovered.
 
 **Items.** Everything is an item: an id and an encrypted payload. The type
-("note", "login", "task", "contact"; later "event") is inside the payload, so the server does
+("note", "login", "task", "contact", "book"; later "event") is inside the payload, so the server does
 not even know what kind of thing it is storing.
 
 **Sync.** Each account has a counter; every accepted change gets the next
@@ -101,10 +101,10 @@ MYSYNC_SERVER=https://sync.example.org sh scripts/build-web.sh   # -> app-web/di
 
 `MYSYNC_SERVER` is optional; it is the server address the sign-in screens
 start with. `app-web/dist` is one site: the notes at `notes/`, the password
-vault at `vault/`, the tasks at `tasks/`, the contacts at `contacts/`, the repositories at `repos/`, the account page at `account/`; the
+vault at `vault/`, the tasks at `tasks/`, the contacts at `contacts/`, the books at `books/`, the repositories at `repos/`, the account page at `account/`; the
 address alone leads to the account page. It must be served over HTTPS, or from
-localhost. All of them show one menu (Notes, Passwords, Tasks, Contacts, Repos, Account;
-`app-web/src/menu.js`). The notes, the vault, the tasks and the contacts share what is under
+localhost. All of them show one menu (Notes, Passwords, Tasks, Contacts, Books, Repos, Files, Account;
+`app-web/src/menu.js`). The notes, the vault, the tasks, the contacts and the books share what is under
 their screens: the sync (`sync.js`) and the
 starting up, status line and leaving (`shell.js`).
 
@@ -120,6 +120,8 @@ is gone. They cover current entries outside the bin and omit history.
   sign in requires compatible software. CSV still omits passkeys.
 - Tasks writes JSON with lists, dependencies and completed tasks.
 - Contacts writes vCard with IDs, dates and a marker for the Me card.
+- Books writes JSON with every book, its readings and its quotes. Covers
+  are left out.
 - Repositories writes JSON with provider accounts, hosts and access tokens.
   Back up the Git repositories separately.
 
@@ -184,6 +186,31 @@ nothing. Photos are left out of contact imports. The iOS app
 **Mycontacts** is the same on a phone, and on iOS 18 or later it can hand
 the contacts to the iPhone's own Contacts app, read-only, through a Contact
 Provider extension; see `apple/README.md`.
+
+**Books.** `books/` is a reading log (`core/src/books.rs`): the books you
+want to read, are reading and have read. A book has a title, authors,
+publisher, year, pages and ISBN, tags, a rating of one to five stars, notes,
+and a cover. Which of the three shelves it is on is not stored: it follows
+from its readings. Every time a book is read is kept, with the day it began
+and the day it was finished, so reading it again adds to the list; started
+on two devices at once it is being read once, and finished on one device
+while the other adds a quote, both hold. While a book is being read it has
+the page you are at, and of two pages set at once the further one stays. Quotes
+are entries of their own, each with its page, listed with the book and all
+together. A deleted book waits in the bin with its quotes; emptying the bin
+takes them and the cover for good.
+
+A book is added by its ISBN or by some words of its title, looked up at
+[Open Library](https://openlibrary.org), or typed in. The lookup goes
+straight from your device to openlibrary.org, which is not your server: it
+is sent what you typed in the lookup field and, as with any website, sees
+your network address; a browser also names the site the request comes from.
+Nothing of your account or of your other books goes with it, and nothing is
+asked of Open Library unless you look a book up. Its cover is fetched once,
+made small on the device (480 pixels and 120 KB at most) and kept as an
+encrypted item like the rest, so covers show without a network. As items,
+they are fetched by every mysync app on a device when it first syncs. The
+iOS app **Mybooks** is the same on a phone.
 
 **Repositories.** `repos/` is a fifth web app: one overview of the git
 repositories kept with GitHub and GitLab (`core/src/repos.rs`). Add as many
@@ -250,6 +277,7 @@ node app-web/test/e2e.mjs             # two browsers, web app and server on sepa
 node app-web/test/vault-e2e.mjs       # the password vault, beside the notes app
 node app-web/test/tasks-e2e.mjs       # the tasks, beside the notes app
 node app-web/test/contacts-e2e.mjs    # the contacts, beside the notes app
+node app-web/test/books-e2e.mjs       # the books, with Open Library played by the test
 node app-web/test/repos-e2e.mjs       # the repositories, with GitHub and GitLab played by the test
 node app-web/test/account-e2e.mjs     # the account page, and the apps as one site
 ```

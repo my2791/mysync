@@ -1,6 +1,6 @@
 // What every app keeps on this device: the core's replica, stored as the
 // core asks to have it stored, and the sync. The notes (notes.js) and the
-// logins (vault/vault.js) the tasks (tasks/tasks.js), the contacts (contacts/contacts.js) and the repositories (repos/repos.js) are each a layer of their own on top of this.
+// logins (vault/vault.js) the tasks (tasks/tasks.js), the contacts (contacts/contacts.js), the books (books/books.js) and the repositories (repos/repos.js) are each a layer of their own on top of this.
 
 import { Replica, Session, sync_status } from './core/mysync_core.js'
 import { core, send } from './api.js'
@@ -14,7 +14,7 @@ export class Synced extends EventTarget {
   constructor({ session, records, stored, app }) {
     super()
     this.session = session
-    /** What the app is called in what the browser keeps: "mysync", "myvault", "mytasks", "mycontacts", "myrepos". */
+    /** What the app is called in what the browser keeps: "mysync", "myvault", "mytasks", "mycontacts", "mybooks", "myrepos". */
     this.app = app
     this.records = records
     /** The session as the core holds it: writes the requests and reads the answers. */

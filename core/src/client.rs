@@ -206,7 +206,7 @@ fn tidy_username(text: &str) -> String {
     text.trim().to_lowercase()
 }
 
-fn percent_encode(text: &str) -> String {
+pub(crate) fn percent_encode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
@@ -527,6 +527,7 @@ impl Session {
                 outcome.login_notice = replica.login_sync_notice(&outcome);
                 outcome.task_notice = replica.task_sync_notice(&outcome);
                 outcome.contact_notice = replica.contact_sync_notice(&outcome);
+                outcome.book_notice = replica.book_sync_notice(&outcome);
                 Ok(outcome)
             }
             Err(failure) => {
