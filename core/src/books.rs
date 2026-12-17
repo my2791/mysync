@@ -1,0 +1,2001 @@
+//! Books: what is to be read, what is being read and what has been read.
+//!
+//! A book, a quote out of one and a book's cover are encrypted items like a
+//! note, each of its own kind, so the other apps never see one. What a book
+//! is, where it stands and what two devices reading in it at once come to
+//! are decided here, once.
+//!
+//! Where a book stands is not stored: it is worked out from its readings.
+//! A book holds one reading for every time it was read, each with the day
+//! it was started and the day it was finished. A book with a reading under
+//! way is being read; one with a finished reading and none under way has
+//! been read; any other is still to be read. Readings are a list, and lists
+//! merge entry by entry: started on one device and tagged on another, a
+//! book is both after a sync.
+//!
+//! A quote is an item of its own that names its book, so that one written
+//! down on the phone and one on the laptop are both there. A cover is an
+//! item of its own too: it is large beside a book, and a book that is
+//! edited a hundred times should not be stored a hundred times with its
+//! picture.
+//!
+//! A book can be looked up by its ISBN or its title: the core writes the
+//! question for Open Library and reads the answer, and the app carries
+//! both. Nothing is looked up unless the user asks.
+//!
+//! A day is written `2026-03-31`. The core has no clock and no time zone:
+//! the app says what today is where the user is.
+
+use crate::client::{self, Request, Response};
+use crate::merge::Fields;
+use crate::notes::{clean_tag, TRASHED};
+use crate::replica::Content;
+use crate::repos::failure;
+use crate::tasks::is_day;
+use crate::{Error, Replica, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+
+const BOOK: &str = "book";
+const QUOTE: &str = "quote";
+const COVER: &str = "cover";
+const READINGS: &str = "readings";
+/// The page a book that is being read has been read to.
+const PAGE: &str = "page";
+/// On a quote and on a cover: the id of the book it belongs to.
+const OF: &str = "book";
+
+/// The most a cover may weigh. The apps make a picture small before they
+/// hand it over: a cover is shown small, and every device of the account
+/// keeps every cover.
+pub const COVER_LIMIT: usize = 120 * 1024;
+/// The longer side of a cover as the apps store it, in pixels.
+pub const COVER_SIDE: u32 = 480;
+
+/// Whether an item of this kind is the books app's.
+pub(crate) fn is_theirs(kind: &str) -> bool {
+    kind == BOOK || kind == QUOTE || kind == COVER
+}
+
+/// The fields of which the later value is the right one when two devices
+/// changed them at once: read to page 80 here and to page 120 there, the
+/// book is at page 120.
+pub(crate) fn later(kind: &str) -> &'static [&'static str] {
+    if kind == BOOK {
+        &[PAGE]
+    } else {
+        &[]
+    }
+}
+
+/// Where a book stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// Still to be read.
+    Want,
+    Reading,
+    Read,
+}
+
+/// One time a book was read, or is being read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reading {
+    /// Tells it from the book's other readings.
+    pub id: String,
+    /// The day it was started; empty when that is not known.
+    pub start: String,
+    /// The day it was finished; empty while it is under way, and when that
+    /// is not known.
+    pub finish: String,
+    /// Read to the end. A reading that is not is the one under way.
+    pub done: bool,
+}
+
+impl Reading {
+    /// As it is stored: a day that is none is no day.
+    fn sound(mut self) -> Reading {
+        if !is_day(&self.start) {
+            self.start.clear();
+        }
+        if !is_day(&self.finish) || !self.done {
+            self.finish.clear();
+        }
+        self
+    }
+
+    /// The day it counts for: the day it was finished, else the day it was started.
+    fn day(&self) -> &str {
+        if self.finish.is_empty() {
+            &self.start
+        } else {
+            &self.finish
+        }
+    }
+}
+
+/// The readings a book's fields hold, as they are shown: each once, one
+/// under way at most, the earliest first and the one under way last.
+///
+/// Two devices can leave more than the list should hold: both finishing
+/// the same reading on different days leaves it twice, and then it was
+/// finished on the later day; both starting the book leaves two under way,
+/// and then it was started on the earlier day.
+fn readings_of(fields: &Fields) -> Vec<Reading> {
+    let stored = fields.get(READINGS).and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut readings: Vec<Reading> = Vec::new();
+    for entry in stored.into_iter().filter_map(|entry| serde_json::from_value::<Reading>(entry).ok()) {
+        let entry = entry.sound();
+        match readings.iter_mut().find(|known| known.id == entry.id) {
+            Some(known) => {
+                if (entry.done, &entry.finish) > (known.done, &known.finish) {
+                    *known = entry;
+                }
+            }
+            None => readings.push(entry),
+        }
+    }
+    // A day sorts before no day here: a reading with a day it started is
+    // more of one than a reading without.
+    let begun = |reading: &Reading| (reading.start.is_empty(), reading.start.clone(), reading.id.clone());
+    if let Some(first) = readings.iter().filter(|reading| !reading.done).min_by_key(|reading| begun(reading)).cloned() {
+        readings.retain(|reading| reading.done || *reading == first);
+    }
+    readings.sort_by_cached_key(|reading| (!reading.done, reading.day().to_string(), reading.id.clone()));
+    readings
+}
+
+fn stored_readings(readings: &[Reading]) -> Value {
+    // Plain structs of strings: there is nothing in them JSON cannot say.
+    serde_json::to_value(readings).unwrap_or_else(|_| Value::Array(Vec::new()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Book {
+    pub id: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub publisher: String,
+    /// The year it came out; empty when not known.
+    pub year: String,
+    /// How many pages it has, if that is known.
+    pub pages: Option<u32>,
+    /// Thirteen digits, or the ten of an older book; empty for none.
+    pub isbn: String,
+    pub tags: Vec<String>,
+    /// Where it stands, worked out from its readings.
+    pub status: Status,
+    /// One to five stars, if it was rated.
+    pub rating: Option<u8>,
+    pub notes: String,
+    /// The page it has been read to, while it is being read.
+    pub page: Option<u32>,
+    /// Every time it was read, the earliest first; the reading under way last.
+    pub readings: Vec<Reading>,
+    /// The day the reading under way was started, if one is and the day is known.
+    pub started: Option<String>,
+    /// The day it was last finished, if it was and the day is known.
+    pub finished: Option<String>,
+    /// How many times it was read to the end.
+    pub times_read: usize,
+    /// Names its cover as it is now, empty when it has none: another cover
+    /// has another name, so an app can keep the picture it has shown.
+    pub cover: String,
+    /// How many quotes are kept out of it.
+    pub quotes: usize,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// Set on a conflict copy: the id of the book it collided with.
+    pub conflict_of: Option<String>,
+    /// Not yet on the server.
+    pub unsent: bool,
+    /// Set while the book is in the bin: when it was put there.
+    pub trashed_at: Option<i64>,
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strings(fields: &Fields, name: &str) -> Vec<String> {
+    let entries = fields.get(name).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    entries.iter().filter_map(Value::as_str).map(String::from).collect()
+}
+
+fn number(fields: &Fields, name: &str) -> Option<u32> {
+    fields.get(name).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
+}
+
+impl Book {
+    fn read(id: &str, content: &Content, unsent: bool, cover: String, quotes: usize) -> Book {
+        let fields = &content.fields;
+        let string = |name: &str| fields.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+        let readings = readings_of(fields);
+        let under_way = readings.iter().find(|reading| !reading.done);
+        let times_read = readings.iter().filter(|reading| reading.done).count();
+        let status = match (under_way, times_read) {
+            (Some(_), _) => Status::Reading,
+            (None, 0) => Status::Want,
+            (None, _) => Status::Read,
+        };
+        Book {
+            id: id.into(),
+            title: string("title"),
+            authors: strings(fields, "authors"),
+            publisher: string("publisher"),
+            year: string("year"),
+            pages: number(fields, "pages"),
+            isbn: string("isbn"),
+            tags: strings(fields, "tags"),
+            status,
+            rating: number(fields, "rating").and_then(|n| u8::try_from(n).ok()).filter(|n| *n <= 5),
+            notes: string("notes"),
+            page: number(fields, PAGE).filter(|_| status == Status::Reading),
+            started: under_way.map(|reading| reading.start.clone()).filter(|day| !day.is_empty()),
+            finished: readings.iter().map(|reading| reading.finish.clone()).filter(|day| !day.is_empty()).max(),
+            times_read,
+            readings,
+            cover,
+            quotes,
+            created_at: content.created_at,
+            updated_at: content.updated_at,
+            conflict_of: content.conflict_of.clone(),
+            unsent,
+            trashed_at: fields.get(TRASHED).and_then(Value::as_i64),
+        }
+    }
+
+    /// What was filled in for it.
+    pub fn typed(&self) -> Typed {
+        Typed {
+            title: self.title.clone(),
+            authors: self.authors.clone(),
+            publisher: self.publisher.clone(),
+            year: self.year.clone(),
+            pages: self.pages,
+            isbn: self.isbn.clone(),
+            tags: self.tags.clone(),
+            rating: self.rating,
+            notes: self.notes.clone(),
+            readings: Some(self.readings.clone()),
+        }
+    }
+
+    /// Whether every word of a search is somewhere in the book.
+    fn has(&self, words: &[String]) -> bool {
+        let mut all = vec![&self.title, &self.publisher, &self.year, &self.isbn, &self.notes];
+        all.extend(&self.authors);
+        all.extend(&self.tags);
+        let all = all.into_iter().map(|text| text.to_lowercase()).collect::<Vec<_>>().join("\n");
+        words.iter().all(|word| all.contains(word))
+    }
+
+    /// "Ursula K. Le Guin", "Neil Gaiman, Terry Pratchett".
+    fn by(&self) -> String {
+        self.authors.join(", ")
+    }
+}
+
+/// What a person fills in for a book.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Typed {
+    pub title: String,
+    pub authors: Vec<String>,
+    pub publisher: String,
+    /// The year it came out, or empty.
+    pub year: String,
+    pub pages: Option<u32>,
+    pub isbn: String,
+    pub tags: Vec<String>,
+    /// One to five stars; none, or 0, for no rating.
+    pub rating: Option<u8>,
+    pub notes: String,
+    /// Every time it was read. Without them they stay as they are, so a
+    /// form that does not show them does not lose them.
+    pub readings: Option<Vec<Reading>>,
+}
+
+/// The digits of an ISBN as typed, hyphens and spaces left out: ten of
+/// them, the last of which may be an X, or thirteen.
+fn isbn_of(text: &str) -> Option<String> {
+    let isbn: String = text.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_uppercase();
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    let shaped = match isbn.len() {
+        10 => digits(&isbn[..9]) && (digits(&isbn[9..]) || isbn.ends_with('X')),
+        13 => digits(&isbn),
+        _ => false,
+    };
+    shaped.then_some(isbn)
+}
+
+/// Whether the last digit of an ISBN is the one its other digits call for.
+fn isbn_checks(isbn: &str) -> bool {
+    let value = |b: u8| if b == b'X' { 10 } else { u32::from(b - b'0') };
+    let bytes = isbn.as_bytes();
+    if bytes.len() == 10 {
+        bytes.iter().enumerate().map(|(at, b)| (10 - at as u32) * value(*b)).sum::<u32>() % 11 == 0
+    } else {
+        bytes.iter().enumerate().map(|(at, b)| if at % 2 == 0 { value(*b) } else { 3 * value(*b) }).sum::<u32>() % 10
+            == 0
+    }
+}
+
+/// An ISBN of ten digits as the thirteen it became.
+fn isbn13(isbn: &str) -> String {
+    if isbn.len() != 10 {
+        return isbn.into();
+    }
+    let mut long = format!("978{}", &isbn[..9]);
+    let sum: u32 = long.bytes().enumerate().map(|(at, b)| u32::from(b - b'0') * if at % 2 == 0 { 1 } else { 3 }).sum();
+    long.push(char::from(b'0' + ((10 - sum % 10) % 10) as u8));
+    long
+}
+
+/// The readings as typed, checked: every day a day, none finished before
+/// it was started, one under way at most.
+fn tidy_readings(typed: &[Reading]) -> Result<Vec<Reading>> {
+    let mut readings: Vec<Reading> = Vec::new();
+    for (at, reading) in typed.iter().enumerate() {
+        let (start, finish) = (reading.start.trim(), reading.finish.trim());
+        for day in [start, finish] {
+            if !day.is_empty() && !is_day(day) {
+                return Err(Error::Refused(format!("“{day}” is not a day; one is written like 2026-03-31")));
+            }
+        }
+        if !reading.done && !finish.is_empty() {
+            return Err(Error::Refused("a reading that is not finished has no day it was finished".into()));
+        }
+        if !start.is_empty() && !finish.is_empty() && finish < start {
+            return Err(Error::Refused("a book cannot be finished before it was started".into()));
+        }
+        let mut id = one_line(&reading.id);
+        if id.is_empty() || readings.iter().any(|known| known.id == id) {
+            id = format!("r{at}-{}", readings.len());
+        }
+        readings.push(Reading { id, start: start.into(), finish: finish.into(), done: reading.done });
+    }
+    if readings.iter().filter(|reading| !reading.done).count() > 1 {
+        return Err(Error::Refused(
+            "a book is read one time at a time: finish one reading before starting another".into(),
+        ));
+    }
+    Ok(readings)
+}
+
+impl Typed {
+    /// Tidied, as it is stored: no spaces around, no empty entries, nothing twice.
+    fn tidy(&self) -> Result<Typed> {
+        let title = one_line(&self.title);
+        if title.is_empty() {
+            return Err(Error::Refused("a book needs a title".into()));
+        }
+        let mut authors: Vec<String> = Vec::new();
+        for author in self.authors.iter().map(|author| one_line(author)).filter(|author| !author.is_empty()) {
+            if !authors.contains(&author) {
+                authors.push(author);
+            }
+        }
+        let mut tags: Vec<String> = Vec::new();
+        for tag in self.tags.iter().map(|tag| clean_tag(tag)).filter(|tag| !tag.is_empty()) {
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        let year = self.year.trim();
+        if !(year.len() <= 4 && year.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(Error::Refused("the year a book came out is written like 1998".into()));
+        }
+        let pages = self.pages.filter(|pages| *pages > 0);
+        if pages.is_some_and(|pages| pages > 99_999) {
+            return Err(Error::Refused("a book has fewer than 100,000 pages".into()));
+        }
+        let isbn = if self.isbn.trim().is_empty() {
+            String::new()
+        } else {
+            isbn_of(&self.isbn).ok_or_else(|| Error::Refused("an ISBN has 10 or 13 digits".into()))?
+        };
+        let rating = self.rating.filter(|stars| *stars > 0);
+        if rating.is_some_and(|stars| stars > 5) {
+            return Err(Error::Refused("a book is given one to five stars".into()));
+        }
+        Ok(Typed {
+            title,
+            authors,
+            publisher: one_line(&self.publisher),
+            year: year.into(),
+            pages,
+            isbn,
+            tags,
+            rating,
+            notes: self.notes.trim_end().into(),
+            readings: self.readings.as_deref().map(tidy_readings).transpose()?,
+        })
+    }
+
+    fn write(&self, fields: &mut Fields) {
+        for (name, value) in
+            [("title", &self.title), ("publisher", &self.publisher), ("year", &self.year), ("isbn", &self.isbn)]
+        {
+            fields.insert(name.into(), value.clone().into());
+        }
+        fields.insert("notes".into(), self.notes.clone().into());
+        // Once there, a list stays, empty or not: two devices changing it
+        // at once then merge entry by entry.
+        fields.insert("authors".into(), self.authors.clone().into());
+        fields.insert("tags".into(), self.tags.clone().into());
+        for (name, value) in [("pages", self.pages), ("rating", self.rating.map(u32::from))] {
+            match value {
+                Some(value) => fields.insert(name.into(), value.into()),
+                None => fields.remove(name),
+            };
+        }
+        if let Some(readings) = &self.readings {
+            fields.insert(READINGS.into(), stored_readings(readings));
+        }
+    }
+}
+
+/// A passage kept out of a book.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Quote {
+    pub id: String,
+    /// The id of the book it is from.
+    pub book: String,
+    /// What that book is called; empty when the book is gone.
+    pub book_title: String,
+    /// Who wrote that book.
+    pub book_by: String,
+    pub text: String,
+    /// Where in the book it is, as typed: "214", "xii", "ch. 3". Empty for nowhere.
+    pub page: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// Set on a conflict copy: the id of the quote it collided with.
+    pub conflict_of: Option<String>,
+    /// Not yet on the server.
+    pub unsent: bool,
+    /// Set while the quote is in the bin: when it was put there.
+    pub trashed_at: Option<i64>,
+}
+
+/// A book's cover: a small picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cover {
+    /// "image/jpeg", "image/png" or "image/webp".
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+impl Cover {
+    /// The picture as an address a page can show: `data:image/jpeg;base64,…`.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime, BASE64.encode(&self.bytes))
+    }
+}
+
+/// What kind of picture the bytes are, by how they begin; none when they
+/// are no picture a cover can be.
+fn picture(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.len() > 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// How many books stand where, and what else there is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Counts {
+    pub want: usize,
+    pub reading: usize,
+    pub read: usize,
+    /// The quotes that are not in the bin, whose book is not either.
+    pub quotes: usize,
+    /// The books in the bin, and the quotes that are there on their own.
+    pub binned: usize,
+}
+
+/// A tag, and how many books carry it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TagCount {
+    pub tag: String,
+    pub count: usize,
+}
+
+#[derive(Serialize)]
+struct ExportedReading {
+    start: Option<String>,
+    finish: Option<String>,
+    done: bool,
+}
+
+#[derive(Serialize)]
+struct ExportedQuote {
+    id: String,
+    text: String,
+    page: String,
+    created: String,
+    updated: String,
+}
+
+/// A book as a copy of all books holds it: what a person can read, and
+/// what it takes to make the same book again.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportedBook {
+    id: String,
+    title: String,
+    authors: Vec<String>,
+    publisher: String,
+    year: String,
+    pages: Option<u32>,
+    isbn: String,
+    tags: Vec<String>,
+    status: Status,
+    rating: Option<u8>,
+    notes: String,
+    /// The page it has been read to, while it is being read.
+    page: Option<u32>,
+    readings: Vec<ExportedReading>,
+    quotes: Vec<ExportedQuote>,
+    created: String,
+    updated: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Exported {
+    format: &'static str,
+    version: u32,
+    books: Vec<ExportedBook>,
+    /// Quotes out of books that are no longer there.
+    quotes_without_book: Vec<ExportedQuote>,
+}
+
+fn exported_quote(quote: Quote) -> ExportedQuote {
+    ExportedQuote {
+        id: quote.id,
+        text: quote.text,
+        page: quote.page,
+        created: crate::export::iso(quote.created_at),
+        updated: crate::export::iso(quote.updated_at),
+    }
+}
+
+/// The books of a shelf in the order they are looked at: what is being
+/// read by the day it was started, the latest first; what is to be read
+/// by when it was added, the latest first; what has been read by the day
+/// it was finished, the latest first and those without a day last. All of
+/// them together go by title.
+fn in_order(mut books: Vec<Book>, shelf: Option<Status>) -> Vec<Book> {
+    use std::cmp::Reverse;
+    let title = |book: &Book| (book.title.to_lowercase(), book.id.clone());
+    match shelf {
+        Some(Status::Reading) => books.sort_by_cached_key(|book| (Reverse(book.started.clone()), title(book))),
+        Some(Status::Want) => books.sort_by_cached_key(|book| (Reverse(book.created_at), title(book))),
+        Some(Status::Read) => books.sort_by_cached_key(|book| (Reverse(book.finished.clone()), title(book))),
+        None => books.sort_by_cached_key(title),
+    }
+    books
+}
+
+impl Replica {
+    /// All of them, the bin's too, each with the name of its cover and how
+    /// many quotes are kept out of it. The covers themselves are not read:
+    /// they are large, and a list of books is asked for often.
+    fn every_book(&self) -> Vec<Book> {
+        let mut covers: HashMap<&str, (i64, &str, u64)> = HashMap::new();
+        let mut quotes: HashMap<&str, usize> = HashMap::new();
+        for (id, content, _) in self.live_items() {
+            let Some(book) = content.fields.get(OF).and_then(Value::as_str) else { continue };
+            if content.kind == COVER {
+                let cover = (content.updated_at, id, content.version);
+                let known = covers.entry(book).or_insert(cover);
+                if (cover.0, cover.1) > (known.0, known.1) {
+                    *known = cover;
+                }
+            } else if content.kind == QUOTE && !content.fields.contains_key(TRASHED) {
+                *quotes.entry(book).or_default() += 1;
+            }
+        }
+        self.live_items()
+            .filter(|(_, content, _)| content.kind == BOOK)
+            .map(|(id, content, unsent)| {
+                let cover = covers.get(id).map(|(_, cover, version)| format!("{cover}.{version}")).unwrap_or_default();
+                Book::read(id, content, unsent, cover, quotes.get(id).copied().unwrap_or(0))
+            })
+            .collect()
+    }
+
+    fn book_fields(&self, id: &str) -> Result<Fields> {
+        let item = self.live_items().find(|(other, content, _)| *other == id && content.kind == BOOK);
+        item.map(|(_, content, _)| content.fields.clone()).ok_or(Error::NotFound(id.into()))
+    }
+
+    pub fn book(&self, id: &str) -> Option<Book> {
+        self.every_book().into_iter().find(|book| book.id == id)
+    }
+
+    /// The books that are not in the bin: those of a shelf, or all of them
+    /// without one; with `tag`, those that carry it; with `text`, those
+    /// with every word of it somewhere in them. In the order of the shelf.
+    pub fn books(&self, shelf: Option<Status>, tag: &str, text: &str) -> Vec<Book> {
+        let tag = clean_tag(tag);
+        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+        let fits = |book: &Book| {
+            book.trashed_at.is_none()
+                && shelf.is_none_or(|shelf| book.status == shelf)
+                && (tag.is_empty() || book.tags.contains(&tag))
+                && book.has(&words)
+        };
+        in_order(self.every_book().into_iter().filter(fits).collect(), shelf)
+    }
+
+    /// The books in the bin, the most recently binned first.
+    pub fn book_bin(&self) -> Vec<Book> {
+        let mut bin: Vec<Book> = self.every_book().into_iter().filter(|book| book.trashed_at.is_some()).collect();
+        bin.sort_by_key(|book| std::cmp::Reverse(book.trashed_at));
+        bin
+    }
+
+    /// How many books stand where, how many quotes there are and how much
+    /// is in the bin.
+    pub fn book_counts(&self) -> Counts {
+        let mut counts = Counts::default();
+        for book in self.every_book() {
+            match (book.trashed_at, book.status) {
+                (Some(_), _) => counts.binned += 1,
+                (None, Status::Want) => counts.want += 1,
+                (None, Status::Reading) => counts.reading += 1,
+                (None, Status::Read) => counts.read += 1,
+            }
+        }
+        counts.quotes = self.quotes("").len();
+        counts.binned += self.quote_bin().len();
+        counts
+    }
+
+    /// The tags the books that are not in the bin carry, by name, each
+    /// with how many carry it.
+    pub fn book_tags(&self) -> Vec<TagCount> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for book in self.every_book().into_iter().filter(|book| book.trashed_at.is_none()) {
+            for tag in book.tags {
+                *counts.entry(tag).or_default() += 1;
+            }
+        }
+        counts.into_iter().map(|(tag, count)| TagCount { tag, count }).collect()
+    }
+
+    /// Writes a book: a new one without `id`, else that one changed.
+    /// Fields a later version of an app may have added are kept. Says
+    /// which book it is.
+    pub fn save_book(&mut self, id: Option<&str>, typed: &Typed, now: i64) -> Result<String> {
+        let mut fields = match id {
+            Some(id) => self.book_fields(id)?,
+            None => Fields::new(),
+        };
+        typed.tidy()?.write(&mut fields);
+        match id {
+            Some(id) => self.update(id, fields, now).map(|_| id.to_string()),
+            None => self.create(BOOK, fields, now),
+        }
+    }
+
+    /// Starts reading a book on `today`: it is being read from then on.
+    /// One that is being read already stays as it is; one that was read
+    /// before is read once more, and its earlier readings stay.
+    pub fn start_reading(&mut self, id: &str, today: &str, now: i64) -> Result<()> {
+        let today = a_day(today)?;
+        let mut fields = self.book_fields(id)?;
+        let mut readings = readings_of(&fields);
+        if readings.iter().any(|reading| !reading.done) {
+            return Ok(());
+        }
+        // Named after the moment it was started: two devices starting the
+        // book name theirs apart, and are one reading all the same (`readings_of`).
+        let mut name = format!("{now:x}");
+        while readings.iter().any(|reading| reading.id == name) {
+            name.push('+');
+        }
+        readings.push(Reading { id: name, start: today.into(), finish: String::new(), done: false });
+        fields.insert(READINGS.into(), stored_readings(&readings));
+        fields.remove(PAGE);
+        self.update(id, fields, now).map(|_| ())
+    }
+
+    /// The book was read to the end on `day`, or some day nobody remembers
+    /// when `day` is empty. The reading under way is the one finished; a
+    /// book that was not being read gets a reading with that day alone.
+    pub fn finish_reading(&mut self, id: &str, day: &str, now: i64) -> Result<()> {
+        let day = if day.trim().is_empty() { "" } else { a_day(day)? };
+        let mut fields = self.book_fields(id)?;
+        let mut readings = readings_of(&fields);
+        match readings.iter_mut().find(|reading| !reading.done) {
+            Some(reading) => {
+                reading.done = true;
+                // Finished the day it was started at the earliest.
+                reading.finish = if day.is_empty() { String::new() } else { day.max(reading.start.as_str()).into() };
+            }
+            None => {
+                let mut name = format!("{now:x}");
+                while readings.iter().any(|reading| reading.id == name) {
+                    name.push('+');
+                }
+                readings.push(Reading { id: name, start: String::new(), finish: day.into(), done: true });
+            }
+        }
+        fields.insert(READINGS.into(), stored_readings(&readings));
+        fields.remove(PAGE);
+        self.update(id, fields, now).map(|_| ())
+    }
+
+    /// Puts a book that is being read back: the reading under way is
+    /// dropped, and the book is to be read again, or read, as it was before.
+    pub fn stop_reading(&mut self, id: &str, now: i64) -> Result<()> {
+        let mut fields = self.book_fields(id)?;
+        let mut readings = readings_of(&fields);
+        readings.retain(|reading| reading.done);
+        fields.insert(READINGS.into(), stored_readings(&readings));
+        fields.remove(PAGE);
+        self.update(id, fields, now).map(|_| ())
+    }
+
+    /// Makes a book's readings and the page it was read to what they were
+    /// before: the way back from starting, finishing or putting back.
+    pub fn restore_readings(&mut self, id: &str, readings: &[Reading], page: Option<u32>, now: i64) -> Result<()> {
+        let mut fields = self.book_fields(id)?;
+        fields.insert(READINGS.into(), stored_readings(&tidy_readings(readings)?));
+        match page.filter(|page| *page > 0) {
+            Some(page) => fields.insert(PAGE.into(), page.into()),
+            None => fields.remove(PAGE),
+        };
+        self.update(id, fields, now).map(|_| ())
+    }
+
+    /// Says which page a book that is being read has been read to; none,
+    /// or 0, for no page.
+    pub fn set_book_page(&mut self, id: &str, page: Option<u32>, now: i64) -> Result<()> {
+        let mut fields = self.book_fields(id)?;
+        match page.filter(|page| *page > 0) {
+            Some(page) => {
+                if let Some(pages) = number(&fields, "pages").filter(|pages| page > *pages) {
+                    return Err(Error::Refused(format!("the book has {pages} pages")));
+                }
+                if page > 99_999 {
+                    return Err(Error::Refused("a book has fewer than 100,000 pages".into()));
+                }
+                fields.insert(PAGE.into(), page.into())
+            }
+            None => fields.remove(PAGE),
+        };
+        self.update(id, fields, now).map(|_| ())
+    }
+
+    /// Gives a book one to five stars; none, or 0, takes them away.
+    pub fn rate_book(&mut self, id: &str, stars: Option<u8>, now: i64) -> Result<()> {
+        let mut fields = self.book_fields(id)?;
+        match stars.filter(|stars| *stars > 0) {
+            Some(stars) if stars > 5 => return Err(Error::Refused("a book is given one to five stars".into())),
+            Some(stars) => fields.insert("rating".into(), stars.into()),
+            None => fields.remove("rating"),
+        };
+        self.update(id, fields, now).map(|_| ())
+    }
+
+    /// Deleting a book puts it in the bin, on every device; it stays there
+    /// until it is restored or the bin is emptied. Its quotes and its cover
+    /// go where it goes.
+    pub fn trash_book(&mut self, id: &str, now: i64) -> Result<()> {
+        let mut fields = self.book_fields(id)?;
+        fields.insert(TRASHED.into(), now.into());
+        self.update(id, fields, now).map(|_| ())
+    }
+
+    /// Takes a book back out of the bin.
+    pub fn restore_book(&mut self, id: &str, now: i64) -> Result<()> {
+        let mut fields = self.book_fields(id)?;
+        fields.remove(TRASHED);
+        self.update(id, fields, now).map(|_| ())
+    }
+
+    /// The ids of the items of a kind that belong to a book.
+    fn belonging(&self, kind: &str, book: &str) -> Vec<String> {
+        let theirs =
+            |content: &Content| content.kind == kind && content.fields.get(OF).and_then(Value::as_str) == Some(book);
+        self.live_items().filter(|(_, content, _)| theirs(content)).map(|(id, _, _)| id.to_string()).collect()
+    }
+
+    /// Deletes for good what is in the bin: the books, with their quotes
+    /// and covers, and the quotes that are there on their own. Says how
+    /// many books and quotes went. The other apps' bins are not touched.
+    pub fn empty_book_bin(&mut self, now: i64) -> Result<usize> {
+        let (books, quotes) = (self.book_bin(), self.quote_bin());
+        for book in &books {
+            for kind in [QUOTE, COVER] {
+                for id in self.belonging(kind, &book.id) {
+                    self.delete(&id, now)?;
+                }
+            }
+            self.delete(&book.id, now)?;
+        }
+        for quote in &quotes {
+            self.delete(&quote.id, now)?;
+        }
+        // A cover whose book was deleted for good on another device, while
+        // the cover was set on this one, shows nowhere: it goes too.
+        let here: Vec<String> = self.every_book().into_iter().map(|book| book.id).collect();
+        let lost: Vec<String> = self
+            .live_items()
+            .filter(|(_, content, _)| content.kind == COVER)
+            .filter(|(_, content, _)| {
+                !content.fields.get(OF).and_then(Value::as_str).is_some_and(|book| here.iter().any(|id| id == book))
+            })
+            .map(|(id, _, _)| id.to_string())
+            .collect();
+        for id in lost {
+            self.delete(&id, now)?;
+        }
+        Ok(books.len() + quotes.len())
+    }
+
+    // ---- quotes ----
+
+    /// All of them, the bin's too, each with what its book is called.
+    fn every_quote(&self) -> Vec<Quote> {
+        let books: HashMap<String, Book> = self.every_book().into_iter().map(|book| (book.id.clone(), book)).collect();
+        self.live_items()
+            .filter(|(_, content, _)| content.kind == QUOTE)
+            .map(|(id, content, unsent)| {
+                let string =
+                    |name: &str| content.fields.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+                let book = books.get(&string(OF));
+                Quote {
+                    id: id.into(),
+                    book: string(OF),
+                    book_title: book.map(|book| book.title.clone()).unwrap_or_default(),
+                    book_by: book.map(Book::by).unwrap_or_default(),
+                    text: string("text"),
+                    page: string("page"),
+                    created_at: content.created_at,
+                    updated_at: content.updated_at,
+                    conflict_of: content.conflict_of.clone(),
+                    unsent,
+                    trashed_at: content.fields.get(TRASHED).and_then(Value::as_i64),
+                }
+            })
+            .collect()
+    }
+
+    /// Whether a book is in the bin. One that is gone is not.
+    fn book_binned(&self, id: &str) -> bool {
+        self.book_fields(id).is_ok_and(|fields| fields.contains_key(TRASHED))
+    }
+
+    pub fn quote(&self, id: &str) -> Option<Quote> {
+        self.every_quote().into_iter().find(|quote| quote.id == id)
+    }
+
+    /// The quotes kept out of a book, in the order they were written down.
+    pub fn quotes_of(&self, book: &str) -> Vec<Quote> {
+        let mut quotes: Vec<Quote> =
+            self.every_quote().into_iter().filter(|quote| quote.book == book && quote.trashed_at.is_none()).collect();
+        quotes.sort_by_cached_key(|quote| (quote.created_at, quote.id.clone()));
+        quotes
+    }
+
+    /// Every quote that is not in the bin, and whose book is not either,
+    /// the latest first; with `text`, those with every word of it in them
+    /// or in what their book is called and who wrote it. A quote whose
+    /// book is gone for good is still one.
+    pub fn quotes(&self, text: &str) -> Vec<Quote> {
+        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+        let has = |quote: &Quote| {
+            let all = format!("{}\n{}\n{}", quote.text, quote.book_title, quote.book_by).to_lowercase();
+            words.iter().all(|word| all.contains(word))
+        };
+        let mut quotes: Vec<Quote> = self
+            .every_quote()
+            .into_iter()
+            .filter(|quote| quote.trashed_at.is_none() && !self.book_binned(&quote.book) && has(quote))
+            .collect();
+        quotes.sort_by_cached_key(|quote| (std::cmp::Reverse(quote.created_at), quote.id.clone()));
+        quotes
+    }
+
+    /// The quotes that are in the bin on their own, the most recently
+    /// binned first. One whose book is in the bin is there with its book.
+    pub fn quote_bin(&self) -> Vec<Quote> {
+        let mut bin: Vec<Quote> = self
+            .every_quote()
+            .into_iter()
+            .filter(|quote| quote.trashed_at.is_some() && !self.book_binned(&quote.book))
+            .collect();
+        bin.sort_by_key(|quote| std::cmp::Reverse(quote.trashed_at));
+        bin
+    }
+
+    fn quote_fields(&self, id: &str) -> Result<Fields> {
+        let item = self.live_items().find(|(other, content, _)| *other == id && content.kind == QUOTE);
+        item.map(|(_, content, _)| content.fields.clone()).ok_or(Error::NotFound(id.into()))
+    }
+
+    /// Writes a quote: a new one out of `book` without `id`, else that one
+    /// changed, which stays with the book it is from. `page` is where in
+    /// the book it is, as typed. Says which quote it is.
+    pub fn save_quote(&mut self, id: Option<&str>, book: &str, text: &str, page: &str, now: i64) -> Result<String> {
+        let mut fields = match id {
+            Some(id) => self.quote_fields(id)?,
+            None => {
+                self.book_fields(book)?;
+                json!({ OF: book }).as_object().cloned().unwrap_or_default()
+            }
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(Error::Refused("a quote needs some words".into()));
+        }
+        let page = one_line(page);
+        if page.chars().count() > 20 {
+            return Err(Error::Refused("where a quote is in its book takes 20 letters at most".into()));
+        }
+        fields.insert("text".into(), text.into());
+        fields.insert("page".into(), page.into());
+        match id {
+            Some(id) => self.update(id, fields, now).map(|_| id.to_string()),
+            None => self.create(QUOTE, fields, now),
+        }
+    }
+
+    /// Deleting a quote puts it in the bin, where it stays until it is
+    /// restored or the bin is emptied.
+    pub fn trash_quote(&mut self, id: &str, now: i64) -> Result<()> {
+        let mut fields = self.quote_fields(id)?;
+        fields.insert(TRASHED.into(), now.into());
+        self.update(id, fields, now).map(|_| ())
+    }
+
+    pub fn restore_quote(&mut self, id: &str, now: i64) -> Result<()> {
+        let mut fields = self.quote_fields(id)?;
+        fields.remove(TRASHED);
+        self.update(id, fields, now).map(|_| ())
+    }
+
+    // ---- covers ----
+
+    /// The covers kept for a book, the one that counts first: the one set last.
+    fn covers_of(&self, book: &str) -> Vec<String> {
+        let theirs =
+            |content: &Content| content.kind == COVER && content.fields.get(OF).and_then(Value::as_str) == Some(book);
+        let mut covers: Vec<(i64, &str)> = self
+            .live_items()
+            .filter(|(_, content, _)| theirs(content))
+            .map(|(id, content, _)| (content.updated_at, id))
+            .collect();
+        covers.sort_by(|a, b| b.cmp(a));
+        covers.into_iter().map(|(_, id)| id.to_string()).collect()
+    }
+
+    /// A book's cover, if it has one.
+    pub fn book_cover(&self, book: &str) -> Option<Cover> {
+        let id = self.covers_of(book).into_iter().next()?;
+        let (_, content, _) = self.live_items().find(|(other, _, _)| *other == id)?;
+        let bytes = BASE64.decode(content.fields.get("data").and_then(Value::as_str)?).ok()?;
+        Some(Cover { mime: picture(&bytes)?, bytes })
+    }
+
+    /// Gives a book a cover, in place of the one it had: a JPEG, PNG or
+    /// WebP picture, which the app has made small (`COVER_SIDE`).
+    pub fn set_book_cover(&mut self, book: &str, picture_bytes: &[u8], now: i64) -> Result<()> {
+        self.book_fields(book)?;
+        let mime =
+            picture(picture_bytes).ok_or_else(|| Error::Refused("a cover is a JPEG, PNG or WebP picture".into()))?;
+        if picture_bytes.len() > COVER_LIMIT {
+            return Err(Error::Refused(format!("a cover takes {} KB at most", COVER_LIMIT / 1024)));
+        }
+        let mut covers = self.covers_of(book).into_iter();
+        let data = BASE64.encode(picture_bytes);
+        match covers.next() {
+            Some(id) => {
+                let (_, content, _) =
+                    self.live_items().find(|(other, _, _)| *other == id).ok_or(Error::NotFound(id.clone()))?;
+                let mut fields = content.fields.clone();
+                fields.insert("mime".into(), mime.into());
+                fields.insert("data".into(), data.into());
+                self.update(&id, fields, now)?;
+            }
+            None => {
+                let fields = json!({ OF: book, "mime": mime, "data": data });
+                self.create(COVER, fields.as_object().cloned().unwrap_or_default(), now)?;
+            }
+        }
+        // Two devices can each have given the book a cover: one is enough.
+        for spare in covers {
+            self.delete(&spare, now)?;
+        }
+        Ok(())
+    }
+
+    /// Takes a book's cover away.
+    pub fn remove_book_cover(&mut self, book: &str, now: i64) -> Result<()> {
+        self.book_fields(book)?;
+        for id in self.covers_of(book) {
+            self.delete(&id, now)?;
+        }
+        Ok(())
+    }
+
+    // ---- looking a book up ----
+
+    /// Reads Open Library's answer to [`lookup_request`]: the books it
+    /// found, the likeliest first; none when it knows of none. Each says
+    /// whether a book like it is here already.
+    pub fn read_book_lookup(&self, response: &Response) -> client::Result<Vec<Found>> {
+        let mut found = read_lookup(response)?;
+        let here: Vec<Book> = self.every_book().into_iter().filter(|book| book.trashed_at.is_none()).collect();
+        for book in &mut found {
+            let same = |known: &&Book| {
+                let same_isbn = !book.isbn.is_empty() && isbn13(&known.isbn) == book.isbn;
+                let same_name = known.title.to_lowercase() == book.title.to_lowercase()
+                    && known.authors.first().map(|author| author.to_lowercase())
+                        == book.authors.first().map(|author| author.to_lowercase());
+                same_isbn || same_name
+            };
+            book.known = here.iter().find(same).map(|known| known.id.clone());
+        }
+        Ok(found)
+    }
+
+    // ---- a copy of everything, and what a sync did ----
+
+    /// Every book that is not in the bin as JSON, by title, each with its
+    /// readings and its quotes. Covers are left out. Nothing in it is encrypted.
+    pub fn export_books_json(&self) -> String {
+        let quote_of = |book: &str| self.quotes_of(book).into_iter().map(exported_quote).collect();
+        let day = |text: &String| Some(text.clone()).filter(|day| !day.is_empty());
+        let books: Vec<ExportedBook> = self
+            .books(None, "", "")
+            .into_iter()
+            .map(|book| ExportedBook {
+                quotes: quote_of(&book.id),
+                readings: book
+                    .readings
+                    .iter()
+                    .map(|reading| ExportedReading {
+                        start: day(&reading.start),
+                        finish: day(&reading.finish),
+                        done: reading.done,
+                    })
+                    .collect(),
+                id: book.id,
+                title: book.title,
+                authors: book.authors,
+                publisher: book.publisher,
+                year: book.year,
+                pages: book.pages,
+                isbn: book.isbn,
+                tags: book.tags,
+                status: book.status,
+                rating: book.rating,
+                notes: book.notes,
+                page: book.page,
+                created: crate::export::iso(book.created_at),
+                updated: crate::export::iso(book.updated_at),
+            })
+            .collect();
+        let quotes_without_book =
+            self.quotes("").into_iter().filter(|quote| quote.book_title.is_empty()).map(exported_quote).collect();
+        let exported = Exported { format: "mybooks", version: 1, books, quotes_without_book };
+        // Plain structs of strings and numbers: there is nothing in them JSON cannot say.
+        serde_json::to_string_pretty(&exported).unwrap_or_default() + "\n"
+    }
+
+    /// What to tell the user of the books about a sync; empty when nothing.
+    /// Only what touched a book or a quote is theirs to say. Two covers
+    /// set at once are no news: the later one is the cover.
+    pub fn book_sync_notice(&self, outcome: &crate::SyncOutcome) -> String {
+        let kind =
+            |id: &String| self.live_items().find(|(other, _, _)| other == id).map(|(_, content, _)| &content.kind);
+        let shown = |id: &String| kind(id).is_some_and(|kind| kind == BOOK || kind == QUOTE);
+        let ours = |id: &String| kind(id).is_some_and(|kind| is_theirs(kind));
+        if outcome.conflicts.iter().any(|c| shown(&c.id) || shown(&c.copy_id)) {
+            "A book or a quote was changed on two devices at once. Both versions were kept; look for “Conflict copy”."
+                .into()
+        } else if outcome.refused.iter().any(ours) {
+            "The server offered a deletion or an older version of a book that did not come from your devices. Your version was kept.".into()
+        } else {
+            crate::notes::rolled_back_notice(outcome)
+        }
+    }
+}
+
+fn a_day(text: &str) -> Result<&str> {
+    let text = text.trim();
+    if is_day(text) {
+        Ok(text)
+    } else {
+        Err(Error::Refused(format!("“{text}” is not a day; one is written like 2026-03-31")))
+    }
+}
+
+// ---- Open Library ----
+
+const OPEN_LIBRARY: &str = "https://openlibrary.org";
+const COVERS: &str = "https://covers.openlibrary.org/";
+/// What a search by words asks of every book it finds, and of the edition
+/// of it that fits the words best.
+const SEARCHED: &str = "key,title,author_name,first_publish_year,number_of_pages_median,cover_i,editions,\
+editions.title,editions.isbn,editions.publisher,editions.cover_i";
+/// How many books a search by words brings.
+const FOUND_AT_MOST: usize = 12;
+
+/// A book as Open Library knows it: what a looked-up book is filled in from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Found {
+    pub title: String,
+    pub authors: Vec<String>,
+    pub publisher: String,
+    /// The year it came out; of a book found by its ISBN, the year that
+    /// edition did.
+    pub year: String,
+    pub pages: Option<u32>,
+    /// Thirteen digits, or empty.
+    pub isbn: String,
+    /// Where its cover is, on Open Library's own server; empty when it has none.
+    pub cover_url: String,
+    /// The id of a book here that is the same one: the same ISBN, or the
+    /// same title by the same first author.
+    pub known: Option<String>,
+}
+
+impl Found {
+    /// The form of a new book, filled in.
+    pub fn typed(&self) -> Typed {
+        Typed {
+            title: self.title.clone(),
+            authors: self.authors.clone(),
+            publisher: self.publisher.clone(),
+            year: self.year.clone(),
+            pages: self.pages,
+            isbn: self.isbn.clone(),
+            ..Typed::default()
+        }
+    }
+}
+
+/// The question to send to Open Library for what was typed: an ISBN asks
+/// for that very book, anything else searches titles and authors. Only
+/// what was typed is in it; nothing says who asks.
+pub fn lookup_request(typed: &str) -> Result<Request> {
+    let typed = one_line(typed);
+    if typed.is_empty() {
+        return Err(Error::Refused("type an ISBN, or some words of the title".into()));
+    }
+    let url = match isbn_of(&typed) {
+        Some(isbn) if isbn_checks(&isbn) => {
+            format!("{OPEN_LIBRARY}/api/books?bibkeys=ISBN:{isbn}&format=json&jscmd=data")
+        }
+        Some(_) => return Err(Error::Refused(format!("“{typed}” is no ISBN: one of its digits is wrong"))),
+        None => format!(
+            "{OPEN_LIBRARY}/search.json?q={}&limit={FOUND_AT_MOST}&fields={SEARCHED}",
+            client::percent_encode(&typed)
+        ),
+    };
+    Ok(Request { method: "GET", url, token: None, body: None })
+}
+
+/// The first run of four digits: the year in "March 1, 2003".
+fn year_in(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let found = (0..bytes.len().saturating_sub(3)).find(|at| {
+        bytes[*at..*at + 4].iter().all(u8::is_ascii_digit)
+            && !bytes.get(*at + 4).is_some_and(u8::is_ascii_digit)
+            && (*at == 0 || !bytes[*at - 1].is_ascii_digit())
+    });
+    found.map(|at| text[at..at + 4].to_string()).unwrap_or_default()
+}
+
+fn pages_in(value: Option<&Value>) -> Option<u32> {
+    value.and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|n| (1..=99_999).contains(n))
+}
+
+/// The ISBN of thirteen digits among those listed, else the first of ten as thirteen.
+fn isbn_in(value: Option<&Value>) -> String {
+    let listed: Vec<String> = value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(isbn_of)
+        .filter(|isbn| isbn_checks(isbn))
+        .collect();
+    listed.iter().find(|isbn| isbn.len() == 13).or(listed.first()).map(|isbn| isbn13(isbn)).unwrap_or_default()
+}
+
+fn text_in(value: Option<&Value>) -> String {
+    one_line(value.and_then(Value::as_str).unwrap_or_default())
+}
+
+/// A book Open Library gave for an ISBN.
+fn found_by_isbn(asked: &str, said: &Value) -> Option<Found> {
+    let names = |name: &str| -> Vec<String> {
+        let listed = said.get(name).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        listed.iter().map(|entry| text_in(entry.get("name"))).filter(|name| !name.is_empty()).collect()
+    };
+    let mut title = text_in(said.get("title"));
+    let subtitle = text_in(said.get("subtitle"));
+    if !title.is_empty() && !subtitle.is_empty() {
+        title = format!("{title}: {subtitle}");
+    }
+    let cover = said.pointer("/cover/large").and_then(Value::as_str).unwrap_or_default();
+    (!title.is_empty()).then(|| Found {
+        title,
+        authors: names("authors"),
+        publisher: names("publishers").into_iter().next().unwrap_or_default(),
+        year: year_in(said.get("publish_date").and_then(Value::as_str).unwrap_or_default()),
+        pages: pages_in(said.get("number_of_pages")),
+        isbn: isbn_of(asked.trim_start_matches("ISBN:")).map(|isbn| isbn13(&isbn)).unwrap_or_default(),
+        // Only a picture on Open Library's own server is fetched.
+        cover_url: Some(cover).filter(|cover| cover.starts_with(COVERS)).unwrap_or_default().to_string(),
+        known: None,
+    })
+}
+
+/// A book Open Library found for some words: the work, as the edition
+/// that fits the words best names it.
+fn found_by_words(doc: &Value) -> Option<Found> {
+    let edition = doc.pointer("/editions/docs/0");
+    let of_edition = |name: &str| edition.and_then(|edition| edition.get(name));
+    let title =
+        [text_in(of_edition("title")), text_in(doc.get("title"))].into_iter().find(|title| !title.is_empty())?;
+    let authors = doc.get("author_name").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let mut names: Vec<String> = Vec::new();
+    for name in authors.iter().map(|name| text_in(Some(name))).filter(|name| !name.is_empty()) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let cover = of_edition("cover_i").and_then(Value::as_u64).or(doc.get("cover_i").and_then(Value::as_u64));
+    Some(Found {
+        title,
+        authors: names,
+        publisher: text_in(of_edition("publisher").and_then(|listed| listed.get(0))),
+        year: doc.get("first_publish_year").and_then(Value::as_u64).map(|year| year.to_string()).unwrap_or_default(),
+        pages: pages_in(doc.get("number_of_pages_median")),
+        isbn: isbn_in(of_edition("isbn")),
+        cover_url: cover.map(|cover| format!("{COVERS}b/id/{cover}-L.jpg")).unwrap_or_default(),
+        known: None,
+    })
+}
+
+fn read_lookup(response: &Response) -> client::Result<Vec<Found>> {
+    if response.status == 0 {
+        return Err(failure(0, "Open Library cannot be reached. Try again later, or type the book in.".into()));
+    }
+    if !(200..300).contains(&response.status) {
+        let message = format!("Open Library answered with an error ({}).", response.status);
+        return Err(failure(response.status, message));
+    }
+    let unread = || failure(response.status, "Open Library’s answer could not be read.".into());
+    let said: Value = serde_json::from_str(&response.body).map_err(|_| unread())?;
+    let said = said.as_object().ok_or_else(unread)?;
+    Ok(match said.get("docs") {
+        Some(docs) => docs.as_array().ok_or_else(unread)?.iter().filter_map(found_by_words).collect(),
+        None => said.iter().filter_map(|(asked, book)| found_by_isbn(asked, book)).collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto;
+    use crate::replica::testing::MemoryServer;
+
+    const KEY: crypto::Key = [7; 32];
+    /// The smallest things that begin as a JPEG and as a PNG do.
+    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9];
+
+    fn replica() -> Replica {
+        Replica::load(crypto::generate_key().unwrap(), std::iter::empty()).unwrap()
+    }
+
+    fn typed(title: &str) -> Typed {
+        Typed { title: title.into(), ..Typed::default() }
+    }
+
+    fn titles(books: &[Book]) -> Vec<&str> {
+        books.iter().map(|book| book.title.as_str()).collect()
+    }
+
+    /// Syncs until nothing more is to send or to fetch; the outcome has the
+    /// conflicts of every round.
+    fn sync(replica: &mut Replica, server: &mut MemoryServer) -> crate::SyncOutcome {
+        let mut conflicts = Vec::new();
+        loop {
+            let request = replica.begin_sync().unwrap();
+            let mut outcome = replica.finish_sync(&server.sync(&request)).unwrap();
+            conflicts.append(&mut outcome.conflicts);
+            if !outcome.more {
+                return crate::SyncOutcome { conflicts, ..outcome };
+            }
+        }
+    }
+
+    fn refused<T: std::fmt::Debug>(result: Result<T>) -> String {
+        match result {
+            Err(Error::Refused(why)) => why,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_book_is_written_and_read() {
+        let mut replica = replica();
+        let filled = Typed {
+            title: "  The   Dispossessed ".into(),
+            authors: vec![" Ursula K.  Le Guin".into(), "".into(), "Ursula K. Le Guin".into()],
+            publisher: " Harper & Row ".into(),
+            year: " 1974 ".into(),
+            pages: Some(341),
+            isbn: "0-06-012563-2".into(),
+            tags: vec!["#SciFi".into(), "scifi".into(), "to lend".into()],
+            rating: Some(5),
+            notes: "Anarres and Urras.\n\n".into(),
+            readings: None,
+        };
+        let id = replica.save_book(None, &filled, 10).unwrap();
+        let book = replica.book(&id).unwrap();
+        assert_eq!(book.title, "The Dispossessed");
+        assert_eq!(book.authors, ["Ursula K. Le Guin"]);
+        assert_eq!((book.publisher.as_str(), book.year.as_str(), book.pages), ("Harper & Row", "1974", Some(341)));
+        assert_eq!(book.isbn, "0060125632");
+        assert_eq!(book.tags, ["scifi", "to-lend"]);
+        assert_eq!((book.rating, book.notes.as_str()), (Some(5), "Anarres and Urras."));
+        assert_eq!((book.status, book.times_read, book.unsent), (Status::Want, 0, true));
+        assert_eq!((book.created_at, book.updated_at, book.cover.as_str(), book.quotes), (10, 10, "", 0));
+
+        // What is saved as it was read back changes nothing, and a field a
+        // later version of an app added is kept.
+        let mut fields = replica.book_fields(&id).unwrap();
+        fields.insert("shelf".into(), "attic".into());
+        replica.update(&id, fields, 11).unwrap();
+        replica.save_book(Some(&id), &Typed { rating: None, pages: Some(0), ..book.typed() }, 12).unwrap();
+        let book = replica.book(&id).unwrap();
+        assert_eq!((book.rating, book.pages), (None, None));
+        assert_eq!(replica.book_fields(&id).unwrap()["shelf"], "attic");
+
+        assert_eq!(refused(replica.save_book(None, &typed("  "), 1)), "a book needs a title");
+        for (wrong, why) in [
+            (Typed { year: "74 AD".into(), ..typed("x") }, "the year a book came out is written like 1998"),
+            (Typed { isbn: "12345".into(), ..typed("x") }, "an ISBN has 10 or 13 digits"),
+            (Typed { rating: Some(6), ..typed("x") }, "a book is given one to five stars"),
+            (Typed { pages: Some(100_000), ..typed("x") }, "a book has fewer than 100,000 pages"),
+        ] {
+            assert_eq!(refused(replica.save_book(None, &wrong, 1)), why);
+        }
+        assert!(matches!(replica.save_book(Some("nothing"), &typed("x"), 1), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn where_a_book_stands_follows_its_readings() {
+        let mut replica = replica();
+        let id = replica.save_book(None, &Typed { pages: Some(300), ..typed("Middlemarch") }, 1).unwrap();
+        assert_eq!(replica.book(&id).unwrap().status, Status::Want);
+
+        replica.start_reading(&id, "2026-03-01", 2).unwrap();
+        let book = replica.book(&id).unwrap();
+        assert_eq!(
+            (book.status, book.started.as_deref(), book.finished.as_deref()),
+            (Status::Reading, Some("2026-03-01"), None)
+        );
+        // Starting what is being read starts nothing more.
+        replica.start_reading(&id, "2026-03-05", 3).unwrap();
+        assert_eq!(replica.book(&id).unwrap().readings.len(), 1);
+
+        replica.set_book_page(&id, Some(120), 4).unwrap();
+        assert_eq!(replica.book(&id).unwrap().page, Some(120));
+        assert_eq!(refused(replica.set_book_page(&id, Some(301), 5)), "the book has 300 pages");
+
+        replica.finish_reading(&id, "2026-03-20", 6).unwrap();
+        let book = replica.book(&id).unwrap();
+        assert_eq!((book.status, book.times_read, book.page), (Status::Read, 1, None));
+        assert_eq!((book.started.as_deref(), book.finished.as_deref()), (None, Some("2026-03-20")));
+        assert_eq!(
+            book.readings[0],
+            Reading { id: "2".into(), start: "2026-03-01".into(), finish: "2026-03-20".into(), done: true }
+        );
+
+        // Read again: the first time stays.
+        replica.start_reading(&id, "2027-01-02", 7).unwrap();
+        let book = replica.book(&id).unwrap();
+        assert_eq!((book.status, book.times_read, book.readings.len()), (Status::Reading, 1, 2));
+        assert_eq!((book.started.as_deref(), book.finished.as_deref()), (Some("2027-01-02"), Some("2026-03-20")));
+        // Put back: it is read, as before.
+        replica.set_book_page(&id, Some(10), 8).unwrap();
+        replica.stop_reading(&id, 9).unwrap();
+        let book = replica.book(&id).unwrap();
+        assert_eq!((book.status, book.times_read, book.readings.len(), book.page), (Status::Read, 1, 1, None));
+
+        // Read some day nobody remembers, without ever being started.
+        let old = replica.save_book(None, &typed("Emma"), 10).unwrap();
+        replica.finish_reading(&old, "", 11).unwrap();
+        let book = replica.book(&old).unwrap();
+        assert_eq!((book.status, book.times_read, book.finished.as_deref()), (Status::Read, 1, None));
+        // A reading cannot end before it began: it ends the day it began.
+        replica.start_reading(&old, "2026-05-05", 12).unwrap();
+        replica.finish_reading(&old, "2026-05-01", 13).unwrap();
+        assert_eq!(replica.book(&old).unwrap().finished.as_deref(), Some("2026-05-05"));
+
+        // The way back from any of these.
+        let before = replica.book(&id).unwrap();
+        replica.start_reading(&id, "2027-02-02", 14).unwrap();
+        replica.restore_readings(&id, &before.readings, before.page, 15).unwrap();
+        assert_eq!(replica.book(&id).unwrap().readings, before.readings);
+
+        assert!(refused(replica.start_reading(&id, "tomorrow", 16)).contains("is not a day"));
+        assert!(matches!(replica.start_reading("nothing", "2026-01-01", 16), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn readings_are_changed_in_the_form_and_checked() {
+        let mut replica = replica();
+        let id = replica.save_book(None, &typed("Ulysses"), 1).unwrap();
+        let reading = |id: &str, start: &str, finish: &str, done: bool| Reading {
+            id: id.into(),
+            start: start.into(),
+            finish: finish.into(),
+            done,
+        };
+        let with = |readings: Vec<Reading>| Typed { readings: Some(readings), ..typed("Ulysses") };
+        replica
+            .save_book(
+                Some(&id),
+                &with(vec![
+                    reading("", "2020-06-16", "", false),
+                    reading("", "", "", true),
+                    reading("b", "2010-01-01", "2010-02-01", true),
+                ]),
+                2,
+            )
+            .unwrap();
+        let book = replica.book(&id).unwrap();
+        // The one without a day first, the one under way last.
+        let days: Vec<(&str, &str, bool)> =
+            book.readings.iter().map(|r| (r.start.as_str(), r.finish.as_str(), r.done)).collect();
+        assert_eq!(days, [("", "", true), ("2010-01-01", "2010-02-01", true), ("2020-06-16", "", false)]);
+        assert_eq!((book.status, book.times_read), (Status::Reading, 2));
+        let mut ids: Vec<&str> = book.readings.iter().map(|r| r.id.as_str()).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "each has a name of its own");
+
+        // Without readings in the form they stay as they are.
+        replica.save_book(Some(&id), &Typed { notes: "yes".into(), ..typed("Ulysses") }, 3).unwrap();
+        assert_eq!(replica.book(&id).unwrap().readings.len(), 3);
+
+        for (wrong, why) in [
+            (vec![reading("", "2020-02-30", "", false)], "“2020-02-30” is not a day; one is written like 2026-03-31"),
+            (vec![reading("", "", "2020-01-01", false)], "a reading that is not finished has no day it was finished"),
+            (vec![reading("", "2020-02-02", "2020-02-01", true)], "a book cannot be finished before it was started"),
+            (
+                vec![reading("", "2020-02-02", "", false), reading("", "", "", false)],
+                "a book is read one time at a time: finish one reading before starting another",
+            ),
+        ] {
+            assert_eq!(refused(replica.save_book(Some(&id), &with(wrong), 4)), why);
+        }
+    }
+
+    #[test]
+    fn books_are_shown_by_shelf_tag_and_search() {
+        let mut replica = replica();
+        let book = |title: &str, author: &str, tags: &[&str]| Typed {
+            authors: vec![author.into()],
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            ..typed(title)
+        };
+        let emma = replica.save_book(None, &book("Emma", "Jane Austen", &["classic"]), 1).unwrap();
+        let dune = replica.save_book(None, &book("Dune", "Frank Herbert", &["scifi", "classic"]), 2).unwrap();
+        let solaris = replica.save_book(None, &book("Solaris", "Stanisław Lem", &["scifi"]), 3).unwrap();
+        let ubik = replica.save_book(None, &book("Ubik", "Philip K. Dick", &["scifi"]), 4).unwrap();
+        let bleak = replica.save_book(None, &book("Bleak House", "Charles Dickens", &[]), 5).unwrap();
+        replica.start_reading(&emma, "2026-02-01", 6).unwrap();
+        replica.start_reading(&dune, "2026-03-01", 6).unwrap();
+        replica.finish_reading(&solaris, "2025-12-24", 6).unwrap();
+        replica.finish_reading(&ubik, "", 6).unwrap();
+
+        // The latest started first; the latest added first; the latest
+        // finished first, and what has no day last.
+        assert_eq!(titles(&replica.books(Some(Status::Reading), "", "")), ["Dune", "Emma"]);
+        assert_eq!(titles(&replica.books(Some(Status::Want), "", "")), ["Bleak House"]);
+        assert_eq!(titles(&replica.books(Some(Status::Read), "", "")), ["Solaris", "Ubik"]);
+        assert_eq!(titles(&replica.books(None, "", "")), ["Bleak House", "Dune", "Emma", "Solaris", "Ubik"]);
+
+        assert_eq!(titles(&replica.books(None, "#SciFi", "")), ["Dune", "Solaris", "Ubik"]);
+        assert_eq!(titles(&replica.books(Some(Status::Reading), "classic", "")), ["Dune", "Emma"]);
+        assert_eq!(titles(&replica.books(None, "", "dick")), ["Bleak House", "Ubik"]);
+        assert_eq!(titles(&replica.books(None, "", "LEM solar")), ["Solaris"]);
+        assert_eq!(titles(&replica.books(None, "scifi", "herbert")), ["Dune"]);
+        let tags: Vec<(String, usize)> = replica.book_tags().into_iter().map(|t| (t.tag, t.count)).collect();
+        assert_eq!(tags, [("classic".to_string(), 2), ("scifi".to_string(), 3)]);
+        assert_eq!(replica.book_counts(), Counts { want: 1, reading: 2, read: 2, quotes: 0, binned: 0 });
+
+        // The bin: out of every shelf, tag and count, and back again.
+        replica.trash_book(&dune, 7).unwrap();
+        replica.trash_book(&bleak, 8).unwrap();
+        assert_eq!(titles(&replica.books(None, "", "")), ["Emma", "Solaris", "Ubik"]);
+        assert_eq!(titles(&replica.book_bin()), ["Bleak House", "Dune"]);
+        assert_eq!(replica.book_counts(), Counts { want: 0, reading: 1, read: 2, quotes: 0, binned: 2 });
+        assert_eq!(replica.book_tags().len(), 2);
+        replica.restore_book(&dune, 9).unwrap();
+        assert_eq!(titles(&replica.books(Some(Status::Reading), "", "")), ["Dune", "Emma"]);
+        assert_eq!(replica.empty_book_bin(10).unwrap(), 1);
+        assert!(replica.book(&bleak).is_none() && replica.book_bin().is_empty());
+
+        replica.rate_book(&emma, Some(4), 11).unwrap();
+        assert_eq!(replica.book(&emma).unwrap().rating, Some(4));
+        replica.rate_book(&emma, Some(0), 12).unwrap();
+        assert_eq!(replica.book(&emma).unwrap().rating, None);
+        assert_eq!(refused(replica.rate_book(&emma, Some(9), 13)), "a book is given one to five stars");
+    }
+
+    #[test]
+    fn quotes_are_kept_with_their_book() {
+        let mut replica = replica();
+        let book = replica
+            .save_book(None, &Typed { authors: vec!["Italo Calvino".into()], ..typed("Invisible Cities") }, 1)
+            .unwrap();
+        let other = replica.save_book(None, &typed("Other"), 1).unwrap();
+        let first = replica
+            .save_quote(None, &book, "  Cities, like dreams,\nare made of desires and fears. ", " 44 ", 2)
+            .unwrap();
+        let second = replica.save_quote(None, &book, "Memory is redundant.", "", 3).unwrap();
+        let third = replica.save_quote(None, &other, "Something else.", "ch. 2", 4).unwrap();
+
+        let quote = replica.quote(&first).unwrap();
+        assert_eq!(
+            (quote.text.as_str(), quote.page.as_str()),
+            ("Cities, like dreams,\nare made of desires and fears.", "44")
+        );
+        assert_eq!(
+            (quote.book.as_str(), quote.book_title.as_str(), quote.book_by.as_str()),
+            (book.as_str(), "Invisible Cities", "Italo Calvino")
+        );
+        let ids = |quotes: Vec<Quote>| quotes.into_iter().map(|quote| quote.id).collect::<Vec<_>>();
+        assert_eq!(ids(replica.quotes_of(&book)), [first.as_str(), second.as_str()]);
+        assert_eq!(ids(replica.quotes("")), [third.as_str(), second.as_str(), first.as_str()]);
+        assert_eq!(ids(replica.quotes("calvino DREAMS")), [first.as_str()]);
+        assert_eq!((replica.book(&book).unwrap().quotes, replica.book_counts().quotes), (2, 3));
+
+        // A quote stays with its book whatever is said when it is changed.
+        replica.save_quote(Some(&second), &other, "Memory is redundant: it repeats signs.", "19", 5).unwrap();
+        assert_eq!(replica.quote(&second).unwrap().book, book);
+        assert_eq!(refused(replica.save_quote(None, &book, " \n", "", 6)), "a quote needs some words");
+        assert!(
+            refused(replica.save_quote(None, &book, "x", "somewhere in the middle of it", 6)).contains("20 letters")
+        );
+        assert!(matches!(replica.save_quote(None, "nothing", "x", "", 6), Err(Error::NotFound(_))));
+        assert!(matches!(replica.save_quote(None, &first, "x", "", 6), Err(Error::NotFound(_))));
+
+        // A quote in the bin on its own, and one that is there with its book.
+        replica.trash_quote(&first, 7).unwrap();
+        assert_eq!(ids(replica.quotes_of(&book)), [second.as_str()]);
+        assert_eq!(ids(replica.quote_bin()), [first.as_str()]);
+        replica.restore_quote(&first, 8).unwrap();
+        assert_eq!(replica.quotes_of(&book).len(), 2);
+        replica.trash_quote(&first, 9).unwrap();
+        replica.trash_book(&other, 10).unwrap();
+        assert_eq!(ids(replica.quotes("")), [second.as_str()]);
+        assert_eq!(ids(replica.quote_bin()), [first.as_str()]);
+        assert_eq!(replica.book_counts(), Counts { want: 1, reading: 0, read: 0, quotes: 1, binned: 2 });
+
+        // Emptying the bin takes the book with its quote, and the lone quote.
+        assert_eq!(replica.empty_book_bin(11).unwrap(), 2);
+        assert!(replica.quote(&third).is_none() && replica.quote(&first).is_none() && replica.book(&other).is_none());
+        assert_eq!(ids(replica.quotes("")), [second.as_str()]);
+    }
+
+    #[test]
+    fn a_cover_is_a_small_picture_of_its_own() {
+        let mut replica = replica();
+        let id = replica.save_book(None, &typed("Dune"), 1).unwrap();
+        assert!(replica.book_cover(&id).is_none());
+        replica.set_book_cover(&id, JPEG, 2).unwrap();
+        let first = replica.book(&id).unwrap().cover;
+        assert!(!first.is_empty());
+        let cover = replica.book_cover(&id).unwrap();
+        assert_eq!((cover.mime, cover.bytes.as_slice()), ("image/jpeg", JPEG));
+        assert_eq!(cover.data_url(), format!("data:image/jpeg;base64,{}", BASE64.encode(JPEG)));
+
+        // Another cover takes its place, under another name; the book is not touched.
+        let before = replica.book(&id).unwrap().updated_at;
+        replica.set_book_cover(&id, PNG, 3).unwrap();
+        let book = replica.book(&id).unwrap();
+        assert!(book.cover != first && book.updated_at == before);
+        assert_eq!(replica.book_cover(&id).unwrap().mime, "image/png");
+        assert_eq!(replica.belonging(COVER, &id).len(), 1);
+
+        assert_eq!(refused(replica.set_book_cover(&id, b"<svg/>", 4)), "a cover is a JPEG, PNG or WebP picture");
+        let mut heavy = JPEG.to_vec();
+        heavy.resize(COVER_LIMIT + 1, 0);
+        assert_eq!(refused(replica.set_book_cover(&id, &heavy, 4)), "a cover takes 120 KB at most");
+        assert!(matches!(replica.set_book_cover("nothing", JPEG, 4), Err(Error::NotFound(_))));
+
+        replica.remove_book_cover(&id, 5).unwrap();
+        assert!(replica.book_cover(&id).is_none() && replica.book(&id).unwrap().cover.is_empty());
+
+        // A cover goes with its book when the bin is emptied, and not before.
+        replica.set_book_cover(&id, JPEG, 6).unwrap();
+        replica.trash_book(&id, 7).unwrap();
+        assert!(replica.book_cover(&id).is_some());
+        replica.empty_book_bin(8).unwrap();
+        assert!(replica.live_items().next().is_none());
+    }
+
+    #[test]
+    fn two_devices_reading_in_a_book_at_once_merge() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.save_book(None, &Typed { pages: Some(500), ..typed("Anna Karenina") }, 1).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+
+        // Started on both, a day apart, tagged here and noted there.
+        a.start_reading(&id, "2026-03-02", 10).unwrap();
+        b.start_reading(&id, "2026-03-01", 11).unwrap();
+        a.save_book(
+            Some(&id),
+            &Typed { tags: vec!["russian".into()], readings: None, ..a.book(&id).unwrap().typed() },
+            12,
+        )
+        .unwrap();
+        b.save_book(
+            Some(&id),
+            &Typed { notes: "Happy families.".into(), readings: None, ..b.book(&id).unwrap().typed() },
+            13,
+        )
+        .unwrap();
+        sync(&mut a, &mut server);
+        let outcome = sync(&mut b, &mut server);
+        assert!(outcome.conflicts.is_empty() && b.book_sync_notice(&outcome).is_empty());
+        sync(&mut a, &mut server);
+        for replica in [&a, &b] {
+            let book = replica.book(&id).unwrap();
+            assert_eq!(
+                (book.status, book.readings.len()),
+                (Status::Reading, 1),
+                "one reading, begun on the earlier day"
+            );
+            assert_eq!(book.started.as_deref(), Some("2026-03-01"));
+            assert_eq!(
+                (book.tags.as_slice(), book.notes.as_str()),
+                (["russian".to_string()].as_slice(), "Happy families.")
+            );
+        }
+
+        // Read on in both: the page is the later one.
+        a.set_book_page(&id, Some(80), 20).unwrap();
+        b.set_book_page(&id, Some(120), 21).unwrap();
+        sync(&mut a, &mut server);
+        assert!(sync(&mut b, &mut server).conflicts.is_empty());
+        sync(&mut a, &mut server);
+        assert_eq!((a.book(&id).unwrap().page, b.book(&id).unwrap().page), (Some(120), Some(120)));
+
+        // Finished on both, a day apart: read once, on the later day.
+        a.finish_reading(&id, "2026-04-01", 30).unwrap();
+        b.finish_reading(&id, "2026-04-02", 31).unwrap();
+        sync(&mut a, &mut server);
+        assert!(sync(&mut b, &mut server).conflicts.is_empty());
+        sync(&mut a, &mut server);
+        for replica in [&a, &b] {
+            let book = replica.book(&id).unwrap();
+            assert_eq!((book.status, book.times_read, book.finished.as_deref()), (Status::Read, 1, Some("2026-04-02")));
+        }
+
+        // A quote on each, and a cover on each: both quotes, one cover.
+        a.save_quote(None, &id, "All happy families are alike.", "1", 40).unwrap();
+        b.save_quote(None, &id, "Vengeance is mine.", "", 41).unwrap();
+        a.set_book_cover(&id, JPEG, 42).unwrap();
+        b.set_book_cover(&id, PNG, 43).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+        sync(&mut a, &mut server);
+        for replica in [&a, &b] {
+            assert_eq!(replica.quotes_of(&id).len(), 2);
+            assert_eq!(replica.book_cover(&id).unwrap().mime, "image/png", "the one set last");
+        }
+        assert_eq!(a.book(&id).unwrap().cover, b.book(&id).unwrap().cover);
+        // Setting it once more leaves one item.
+        a.set_book_cover(&id, JPEG, 50).unwrap();
+        assert_eq!(a.belonging(COVER, &id).len(), 1);
+
+        // Rated differently on both: that takes choosing, so both are kept.
+        a.rate_book(&id, Some(5), 60).unwrap();
+        b.rate_book(&id, Some(3), 61).unwrap();
+        sync(&mut a, &mut server);
+        let outcome = sync(&mut b, &mut server);
+        assert_eq!(outcome.conflicts.len(), 1);
+        assert!(b.book_sync_notice(&outcome).starts_with("A book or a quote was changed on two devices"));
+        assert_eq!(b.books(None, "", "").len(), 2);
+    }
+
+    #[test]
+    fn a_book_deleted_elsewhere_leaves_what_was_added_meanwhile() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.save_book(None, &typed("Lost"), 1).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+        a.trash_book(&id, 2).unwrap();
+        a.empty_book_bin(3).unwrap();
+        let quote = b.save_quote(None, &id, "Kept all the same.", "", 4).unwrap();
+        b.set_book_cover(&id, JPEG, 5).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+        sync(&mut a, &mut server);
+        for replica in [&a, &b] {
+            assert!(replica.book(&id).is_none());
+            // The quote is still a quote, of a book that is gone.
+            let kept = replica.quotes("");
+            assert_eq!((kept.len(), kept[0].id.as_str(), kept[0].book_title.as_str()), (1, quote.as_str(), ""));
+        }
+        assert!(a.export_books_json().contains("\"quotesWithoutBook\": [\n    {"));
+        // The cover shows nowhere, and goes when the bin is next emptied.
+        a.empty_book_bin(6).unwrap();
+        assert!(a.live_items().all(|(_, content, _)| content.kind != COVER));
+        assert_eq!(a.quotes("").len(), 1);
+    }
+
+    #[test]
+    fn a_book_is_looked_up_by_isbn_or_by_words() {
+        let request = lookup_request(" 978-0-14-044913-6 ").unwrap();
+        assert_eq!(
+            (request.method, request.url.as_str(), request.token, request.body),
+            ("GET", "https://openlibrary.org/api/books?bibkeys=ISBN:9780140449136&format=json&jscmd=data", None, None)
+        );
+        assert!(lookup_request("0-14-044913-2").unwrap().url.contains("ISBN:0140449132&"));
+        assert!(lookup_request("080442957x").unwrap().url.contains("ISBN:080442957X&"));
+        assert_eq!(refused(lookup_request("9780140449137")), "“9780140449137” is no ISBN: one of its digits is wrong");
+        let request = lookup_request("  crime &  punishment ").unwrap();
+        assert!(request
+            .url
+            .starts_with("https://openlibrary.org/search.json?q=crime%20%26%20punishment&limit=12&fields=key,title,"));
+        assert_eq!(refused(lookup_request("  ")), "type an ISBN, or some words of the title");
+
+        let mut replica = replica();
+        let answer = |body: &str| Response { status: 200, body: body.into() };
+        let by_isbn = r#"{"ISBN:0140449132": {"title": "Crime and punishment", "subtitle": " a novel ",
+            "authors": [{"url": "x", "name": "Fyodor Dostoyevsky"}, {"name": " David  McDuff"}],
+            "number_of_pages": 671, "publishers": [{"name": "Penguin"}, {"name": "Other"}],
+            "publish_date": "March 1, 2003",
+            "cover": {"small": "https://covers.openlibrary.org/b/id/1-S.jpg", "large": "https://covers.openlibrary.org/b/id/1-L.jpg"}}}"#;
+        let found = replica.read_book_lookup(&answer(by_isbn)).unwrap();
+        assert_eq!(
+            found,
+            [Found {
+                title: "Crime and punishment: a novel".into(),
+                authors: vec!["Fyodor Dostoyevsky".into(), "David McDuff".into()],
+                publisher: "Penguin".into(),
+                year: "2003".into(),
+                pages: Some(671),
+                isbn: "9780140449136".into(),
+                cover_url: "https://covers.openlibrary.org/b/id/1-L.jpg".into(),
+                known: None,
+            }]
+        );
+        // What it found fills in the form of a new book, and is known from then on.
+        let id = replica.save_book(None, &found[0].typed(), 1).unwrap();
+        assert_eq!(replica.book(&id).unwrap().isbn, "9780140449136");
+        assert_eq!(replica.read_book_lookup(&answer(by_isbn)).unwrap()[0].known.as_deref(), Some(id.as_str()));
+        // A cover anywhere else is not fetched, and a book nobody knows is no book.
+        let elsewhere = r#"{"ISBN:9780140449136": {"title": "T", "cover": {"large": "https://example.org/x.jpg"}, "number_of_pages": 0}}"#;
+        let found = replica.read_book_lookup(&answer(elsewhere)).unwrap();
+        assert_eq!((found[0].cover_url.as_str(), found[0].pages, found[0].year.as_str()), ("", None, ""));
+        assert!(replica.read_book_lookup(&answer("{}")).unwrap().is_empty());
+
+        let by_words = r#"{"numFound": 2, "docs": [
+            {"author_name": ["Фёдор Достоевский", "Фёдор Достоевский"], "cover_i": 9411873, "first_publish_year": 1866,
+             "key": "/works/OL166894W", "number_of_pages_median": 520, "title": "Преступление и наказание",
+             "editions": {"numFound": 1181, "docs": [{"title": "Crime and Punishment", "cover_i": 12622046,
+               "publisher": ["Standard Ebooks"], "isbn": ["0140449132", "9780140449136", "nonsense"]}]}},
+            {"title": "Crime and Punishment Notes", "author_name": ["James L. Roberts"]},
+            {"author_name": ["Nobody"]}]}"#;
+        let found = replica.read_book_lookup(&answer(by_words)).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            (found[0].title.as_str(), found[0].authors.as_slice()),
+            ("Crime and Punishment", ["Фёдор Достоевский".to_string()].as_slice())
+        );
+        assert_eq!(
+            (found[0].publisher.as_str(), found[0].year.as_str(), found[0].pages),
+            ("Standard Ebooks", "1866", Some(520))
+        );
+        assert_eq!(
+            (found[0].isbn.as_str(), found[0].cover_url.as_str()),
+            ("9780140449136", "https://covers.openlibrary.org/b/id/12622046-L.jpg")
+        );
+        assert_eq!(found[0].known.as_deref(), Some(id.as_str()), "the same ISBN");
+        assert_eq!(
+            found[1],
+            Found {
+                title: "Crime and Punishment Notes".into(),
+                authors: vec!["James L. Roberts".into()],
+                ..Found::default()
+            }
+        );
+        // The same title by the same author is known too, but not from the bin.
+        let notes = replica
+            .save_book(
+                None,
+                &Typed { authors: vec!["james l. roberts".into()], ..typed("crime and punishment notes") },
+                2,
+            )
+            .unwrap();
+        assert_eq!(replica.read_book_lookup(&answer(by_words)).unwrap()[1].known.as_deref(), Some(notes.as_str()));
+        replica.trash_book(&notes, 3).unwrap();
+        assert_eq!(replica.read_book_lookup(&answer(by_words)).unwrap()[1].known, None);
+
+        let failed =
+            |status: u16, body: &str| replica.read_book_lookup(&Response { status, body: body.into() }).unwrap_err();
+        let offline = failed(0, "");
+        assert!(offline.unreachable && offline.message.starts_with("Open Library cannot be reached."));
+        assert_eq!(failed(503, "").message, "Open Library answered with an error (503).");
+        assert_eq!(failed(200, "<html>").message, "Open Library’s answer could not be read.");
+        assert_eq!(failed(200, "[]").message, "Open Library’s answer could not be read.");
+    }
+
+    #[test]
+    fn isbns_are_checked_and_made_long() {
+        assert_eq!(isbn_of("0-306-40615-2").as_deref(), Some("0306406152"));
+        assert_eq!(isbn_of(" 978 0 306 40615 7").as_deref(), Some("9780306406157"));
+        assert_eq!(isbn_of("080442957x").as_deref(), Some("080442957X"));
+        assert!(isbn_of("X234567890").is_none() && isbn_of("12345678901").is_none() && isbn_of("crime").is_none());
+        assert!(isbn_checks("0306406152") && isbn_checks("9780306406157") && isbn_checks("080442957X"));
+        assert!(!isbn_checks("0306406153") && !isbn_checks("9780306406158"));
+        assert_eq!(isbn13("0306406152"), "9780306406157");
+        assert_eq!(isbn13("080442957X"), "9780804429573");
+        assert_eq!(isbn13("9780306406157"), "9780306406157");
+        assert_eq!(
+            (year_in("March 1, 2003"), year_in("1866"), year_in("c1999."), year_in("12345"), year_in("")),
+            ("2003".into(), "1866".into(), "1999".into(), String::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn all_books_are_exported_as_json_but_for_the_bin_and_the_covers() {
+        let mut replica = replica();
+        assert_eq!(
+            serde_json::from_str::<Value>(&replica.export_books_json()).unwrap(),
+            json!({ "format": "mybooks", "version": 1, "books": [], "quotesWithoutBook": [] })
+        );
+        let filled = Typed {
+            authors: vec!["Frank Herbert".into()],
+            publisher: "Chilton".into(),
+            year: "1965".into(),
+            pages: Some(412),
+            isbn: "9780441172719".into(),
+            tags: vec!["scifi".into()],
+            rating: Some(4),
+            notes: "Spice.".into(),
+            ..typed("Dune")
+        };
+        let dune = replica.save_book(None, &filled, 1_700_000_000_000).unwrap();
+        replica.finish_reading(&dune, "", 1_700_000_000_001).unwrap();
+        replica.start_reading(&dune, "2026-01-02", 1_700_000_000_002).unwrap();
+        replica.set_book_page(&dune, Some(40), 1_700_000_000_003).unwrap();
+        replica.set_book_cover(&dune, JPEG, 1_700_000_000_004).unwrap();
+        let quote = replica.save_quote(None, &dune, "Fear is the mind-killer.", "8", 1_700_000_000_005).unwrap();
+        let binned = replica.save_book(None, &typed("Binned"), 1_700_000_000_006).unwrap();
+        replica.trash_book(&binned, 1_700_000_000_007).unwrap();
+
+        let text = replica.export_books_json();
+        assert!(text.starts_with("{\n  \"format\": \"mybooks\",\n  \"version\": 1,\n  \"books\": ["));
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({
+                "format": "mybooks",
+                "version": 1,
+                "books": [{
+                    "id": dune,
+                    "title": "Dune",
+                    "authors": ["Frank Herbert"],
+                    "publisher": "Chilton",
+                    "year": "1965",
+                    "pages": 412,
+                    "isbn": "9780441172719",
+                    "tags": ["scifi"],
+                    "status": "reading",
+                    "rating": 4,
+                    "notes": "Spice.",
+                    "page": 40,
+                    "readings": [
+                        { "start": null, "finish": null, "done": true },
+                        { "start": "2026-01-02", "finish": null, "done": false },
+                    ],
+                    "quotes": [{
+                        "id": quote,
+                        "text": "Fear is the mind-killer.",
+                        "page": "8",
+                        "created": "2023-11-14T22:13:20.005Z",
+                        "updated": "2023-11-14T22:13:20.005Z",
+                    }],
+                    "created": "2023-11-14T22:13:20.000Z",
+                    "updated": "2023-11-14T22:13:20.003Z",
+                }],
+                "quotesWithoutBook": [],
+            })
+        );
+    }
+
+    #[test]
+    fn books_and_the_other_apps_do_not_see_each_other() {
+        use crate::replica::Conflict;
+        let mut replica = replica();
+        let note = replica.create_note("A note", "x", &[], 1).unwrap();
+        let task =
+            replica.save_task(None, &crate::tasks::Typed { title: "A task".into(), ..Default::default() }, 1).unwrap();
+        let book = replica.save_book(None, &typed("A book"), 1).unwrap();
+        let quote = replica.save_quote(None, &book, "A quote", "", 1).unwrap();
+        replica.set_book_cover(&book, JPEG, 1).unwrap();
+        let cover = replica.belonging(COVER, &book).remove(0);
+        assert_eq!((replica.notes().len(), replica.every_book().len(), replica.every_quote().len()), (1, 1, 1));
+        assert!(replica.logins().is_empty() && replica.contacts().is_empty());
+        assert!(replica.book(&note).is_none() && replica.book(&quote).is_none() && replica.quote(&book).is_none());
+        assert!(replica.task(&book).is_none() && replica.note(&book).is_none());
+        assert!(replica.trash_book(&task, 2).is_err() && replica.trash_quote(&book, 2).is_err());
+        assert!(
+            replica.set_book_cover(&note, JPEG, 2).is_err() && replica.save_quote(None, &note, "x", "", 2).is_err()
+        );
+
+        // Each bin is emptied on its own.
+        replica.trash(&note, 3).unwrap();
+        replica.trash_task(&task, 3).unwrap();
+        replica.trash_book(&book, 3).unwrap();
+        assert_eq!(replica.empty_bin(4).unwrap(), 1);
+        assert_eq!((replica.task_bin().len(), replica.book_bin().len()), (1, 1));
+        assert_eq!(replica.empty_task_bin(5).unwrap(), 1);
+        assert_eq!(replica.book_bin().len(), 1);
+        replica.restore_book(&book, 6).unwrap();
+
+        // And each app says only what is its own about a sync.
+        let conflict = |id: &String| crate::SyncOutcome {
+            conflicts: vec![Conflict { id: id.clone(), copy_id: id.clone() }],
+            ..Default::default()
+        };
+        let said = |outcome: crate::SyncOutcome| {
+            (
+                replica.note_sync_notice(&outcome),
+                replica.login_sync_notice(&outcome),
+                replica.task_sync_notice(&outcome),
+                replica.contact_sync_notice(&outcome),
+                replica.book_sync_notice(&outcome),
+            )
+        };
+        for id in [&book, &quote] {
+            let (notes, logins, tasks, contacts, books) = said(conflict(id));
+            assert!(notes.is_empty() && logins.is_empty() && tasks.is_empty() && contacts.is_empty());
+            assert!(books.starts_with("A book or a quote was changed on two devices"));
+        }
+        // Two covers at once are nobody's news.
+        let (notes, logins, tasks, contacts, books) = said(conflict(&cover));
+        assert!(notes.is_empty() && logins.is_empty() && tasks.is_empty() && contacts.is_empty() && books.is_empty());
+        let (notes, _, tasks, _, books) =
+            said(crate::SyncOutcome { refused: vec![cover.clone()], ..Default::default() });
+        assert!(notes.is_empty() && tasks.is_empty() && books.contains("of a book that"));
+        let (notes, _, _, _, books) = said(conflict(&note));
+        assert!(books.is_empty() && notes.starts_with("A note was changed"));
+        let (notes, _, _, _, books) = said(crate::SyncOutcome { server_rolled_back: true, ..Default::default() });
+        assert!(notes == books && books.starts_with("The server had lost recent changes"));
+    }
+}

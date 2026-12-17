@@ -425,6 +425,7 @@ impl Replica {
                     || crate::tasks::is_theirs(kind)
                     || crate::contacts::is_theirs(kind)
                     || crate::repos::is_theirs(kind)
+                    || crate::books::is_theirs(kind)
             })
         };
         let refused = outcome.refused.iter().filter(|id| !login(id)).count();

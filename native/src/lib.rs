@@ -10,7 +10,7 @@
 //! [`Request`] to the server and brings the [`Response`] back.
 
 use mysync_core::{
-    client, contacts, crypto, import, notes, passkeys, repo_update, reports, repos, tables, tasks, vault,
+    books, client, contacts, crypto, import, notes, passkeys, repo_update, reports, repos, tables, tasks, vault,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -211,6 +211,8 @@ pub struct SyncOutcome {
     pub task_notice: String,
     /// The same for the contacts.
     pub contact_notice: String,
+    /// The same for the books.
+    pub book_notice: String,
 }
 
 impl From<mysync_core::SyncOutcome> for SyncOutcome {
@@ -228,6 +230,7 @@ impl From<mysync_core::SyncOutcome> for SyncOutcome {
             login_notice: outcome.login_notice,
             task_notice: outcome.task_notice,
             contact_notice: outcome.contact_notice,
+            book_notice: outcome.book_notice,
         }
     }
 }
@@ -970,6 +973,278 @@ pub struct LoginVersion {
     pub login: Option<Login>,
     /// What this version changed, in words; never the password itself.
     pub what: String,
+}
+
+/// Where a book stands: still to be read, being read, or read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum BookStatus {
+    Want,
+    Reading,
+    Read,
+}
+
+impl From<books::Status> for BookStatus {
+    fn from(status: books::Status) -> BookStatus {
+        match status {
+            books::Status::Want => BookStatus::Want,
+            books::Status::Reading => BookStatus::Reading,
+            books::Status::Read => BookStatus::Read,
+        }
+    }
+}
+
+impl From<BookStatus> for books::Status {
+    fn from(status: BookStatus) -> books::Status {
+        match status {
+            BookStatus::Want => books::Status::Want,
+            BookStatus::Reading => books::Status::Reading,
+            BookStatus::Read => books::Status::Read,
+        }
+    }
+}
+
+/// One time a book was read, or is being read. A day is written `2026-03-31`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct BookReading {
+    /// Tells it from the book's other readings; empty for a new one.
+    pub id: String,
+    /// The day it was started; empty when that is not known.
+    pub start: String,
+    /// The day it was finished; empty while it is under way, and when that
+    /// is not known.
+    pub finish: String,
+    /// Read to the end. A reading that is not is the one under way.
+    pub done: bool,
+}
+
+impl From<books::Reading> for BookReading {
+    fn from(reading: books::Reading) -> BookReading {
+        BookReading { id: reading.id, start: reading.start, finish: reading.finish, done: reading.done }
+    }
+}
+
+impl From<BookReading> for books::Reading {
+    fn from(reading: BookReading) -> books::Reading {
+        books::Reading { id: reading.id, start: reading.start, finish: reading.finish, done: reading.done }
+    }
+}
+
+fn readings(readings: Vec<BookReading>) -> Vec<books::Reading> {
+    readings.into_iter().map(books::Reading::from).collect()
+}
+
+/// One book.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct Book {
+    pub id: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub publisher: String,
+    /// The year it came out; empty when not known.
+    pub year: String,
+    /// How many pages it has, if that is known.
+    pub pages: Option<u32>,
+    /// Thirteen digits, or the ten of an older book; empty for none.
+    pub isbn: String,
+    pub tags: Vec<String>,
+    /// Where it stands, worked out from its readings.
+    pub status: BookStatus,
+    /// One to five stars, if it was rated.
+    pub rating: Option<u8>,
+    pub notes: String,
+    /// The page it has been read to, while it is being read.
+    pub page: Option<u32>,
+    /// Every time it was read, the earliest first; the reading under way last.
+    pub readings: Vec<BookReading>,
+    /// The day the reading under way was started, if one is and the day is known.
+    pub started: Option<String>,
+    /// The day it was last finished, if it was and the day is known.
+    pub finished: Option<String>,
+    /// How many times it was read to the end.
+    pub times_read: u32,
+    /// Names its cover as it is now, empty when it has none: another cover
+    /// has another name, so an app can keep the picture it has shown.
+    pub cover: String,
+    /// How many quotes are kept out of it.
+    pub quotes: u32,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// Set on a conflict copy: the id of the book it collided with.
+    pub conflict_of: Option<String>,
+    /// Not yet on the server.
+    pub unsent: bool,
+    /// Set while the book is in the bin: when it was put there.
+    pub trashed_at: Option<i64>,
+}
+
+impl From<books::Book> for Book {
+    fn from(book: books::Book) -> Book {
+        Book {
+            id: book.id,
+            title: book.title,
+            authors: book.authors,
+            publisher: book.publisher,
+            year: book.year,
+            pages: book.pages,
+            isbn: book.isbn,
+            tags: book.tags,
+            status: book.status.into(),
+            rating: book.rating,
+            notes: book.notes,
+            page: book.page,
+            readings: book.readings.into_iter().map(BookReading::from).collect(),
+            started: book.started,
+            finished: book.finished,
+            times_read: book.times_read as u32,
+            cover: book.cover,
+            quotes: book.quotes as u32,
+            created_at: book.created_at,
+            updated_at: book.updated_at,
+            conflict_of: book.conflict_of,
+            unsent: book.unsent,
+            trashed_at: book.trashed_at,
+        }
+    }
+}
+
+fn all_books(books: Vec<books::Book>) -> Vec<Book> {
+    books.into_iter().map(Book::from).collect()
+}
+
+/// What a person fills in for a book.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TypedBook {
+    pub title: String,
+    pub authors: Vec<String>,
+    pub publisher: String,
+    /// The year it came out, or empty.
+    pub year: String,
+    pub pages: Option<u32>,
+    pub isbn: String,
+    pub tags: Vec<String>,
+    /// One to five stars; none for no rating.
+    pub rating: Option<u8>,
+    pub notes: String,
+    /// Every time it was read. Without them they stay as they are.
+    pub readings: Option<Vec<BookReading>>,
+}
+
+impl From<TypedBook> for books::Typed {
+    fn from(typed: TypedBook) -> books::Typed {
+        books::Typed {
+            title: typed.title,
+            authors: typed.authors,
+            publisher: typed.publisher,
+            year: typed.year,
+            pages: typed.pages,
+            isbn: typed.isbn,
+            tags: typed.tags,
+            rating: typed.rating,
+            notes: typed.notes,
+            readings: typed.readings.map(readings),
+        }
+    }
+}
+
+/// A passage kept out of a book.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct BookQuote {
+    pub id: String,
+    /// The id of the book it is from.
+    pub book: String,
+    /// What that book is called; empty when the book is gone.
+    pub book_title: String,
+    /// Who wrote that book.
+    pub book_by: String,
+    pub text: String,
+    /// Where in the book it is, as typed: "214", "xii", "ch. 3". Empty for nowhere.
+    pub page: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// Set on a conflict copy: the id of the quote it collided with.
+    pub conflict_of: Option<String>,
+    /// Not yet on the server.
+    pub unsent: bool,
+    /// Set while the quote is in the bin: when it was put there.
+    pub trashed_at: Option<i64>,
+}
+
+impl From<books::Quote> for BookQuote {
+    fn from(quote: books::Quote) -> BookQuote {
+        BookQuote {
+            id: quote.id,
+            book: quote.book,
+            book_title: quote.book_title,
+            book_by: quote.book_by,
+            text: quote.text,
+            page: quote.page,
+            created_at: quote.created_at,
+            updated_at: quote.updated_at,
+            conflict_of: quote.conflict_of,
+            unsent: quote.unsent,
+            trashed_at: quote.trashed_at,
+        }
+    }
+}
+
+fn all_quotes(quotes: Vec<books::Quote>) -> Vec<BookQuote> {
+    quotes.into_iter().map(BookQuote::from).collect()
+}
+
+/// How many books stand where, and what else there is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct BookCounts {
+    pub want: u32,
+    pub reading: u32,
+    pub read: u32,
+    /// The quotes that are not in the bin, whose book is not either.
+    pub quotes: u32,
+    /// The books in the bin, and the quotes that are there on their own.
+    pub binned: u32,
+}
+
+/// A tag, and how many books carry it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct BookTag {
+    pub tag: String,
+    pub count: u32,
+}
+
+/// A book as Open Library knows it: what a looked-up book is filled in from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct FoundBook {
+    pub title: String,
+    pub authors: Vec<String>,
+    pub publisher: String,
+    /// The year it came out.
+    pub year: String,
+    pub pages: Option<u32>,
+    /// Thirteen digits, or empty.
+    pub isbn: String,
+    /// Where its cover is, on Open Library's own server; empty when it has none.
+    pub cover_url: String,
+    /// The id of a book here that is the same one.
+    pub known: Option<String>,
+}
+
+/// The question to send to Open Library for what was typed: an ISBN asks
+/// for that very book, anything else searches titles and authors. Fails,
+/// with the reason, when nothing was typed or an ISBN has a wrong digit.
+#[uniffi::export]
+pub fn book_lookup_request(typed: String) -> Result<Request> {
+    Ok(books::lookup_request(&typed)?.into())
+}
+
+/// The longer side of a cover as the app stores it, in pixels.
+#[uniffi::export]
+pub fn book_cover_side() -> u32 {
+    books::COVER_SIDE
+}
+
+/// The most a cover may weigh, in bytes.
+#[uniffi::export]
+pub fn book_cover_limit() -> u32 {
+    books::COVER_LIMIT as u32
 }
 
 /// What a task's rhythm is counted in.
@@ -1793,6 +2068,164 @@ impl Replica {
             authenticator_data: signed.authenticator_data,
             signature: signed.signature,
         })
+    }
+
+    // ---- The books ----
+
+    pub fn book(&self, id: String) -> Option<Book> {
+        lock(&self.0).book(&id).map(Book::from)
+    }
+
+    /// The books that are not in the bin: those of a shelf, or all of them
+    /// without one; with `tag`, those that carry it; with `text`, those a
+    /// search finds. In the order of the shelf.
+    pub fn books(&self, shelf: Option<BookStatus>, tag: String, text: String) -> Vec<Book> {
+        all_books(lock(&self.0).books(shelf.map(books::Status::from), &tag, &text))
+    }
+
+    /// The books in the bin, the most recently binned first.
+    pub fn book_bin(&self) -> Vec<Book> {
+        all_books(lock(&self.0).book_bin())
+    }
+
+    /// How many books stand where, how many quotes there are and how much is in the bin.
+    pub fn book_counts(&self) -> BookCounts {
+        let counts = lock(&self.0).book_counts();
+        BookCounts {
+            want: counts.want as u32,
+            reading: counts.reading as u32,
+            read: counts.read as u32,
+            quotes: counts.quotes as u32,
+            binned: counts.binned as u32,
+        }
+    }
+
+    /// The tags the books carry, by name, each with how many carry it.
+    pub fn book_tags(&self) -> Vec<BookTag> {
+        let tags = lock(&self.0).book_tags();
+        tags.into_iter().map(|tag| BookTag { tag: tag.tag, count: tag.count as u32 }).collect()
+    }
+
+    /// Stores what was filled in: a new book when `id` is missing, otherwise
+    /// that book changed. Gives back the book's id.
+    pub fn save_book(&self, id: Option<String>, typed: TypedBook, now: i64) -> Result<String> {
+        Ok(lock(&self.0).save_book(id.as_deref(), &typed.into(), now)?)
+    }
+
+    /// Starts reading a book on `today`.
+    pub fn start_reading(&self, id: String, today: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).start_reading(&id, &today, now)?)
+    }
+
+    /// The book was read to the end on `day`; an empty one for a day nobody remembers.
+    pub fn finish_reading(&self, id: String, day: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).finish_reading(&id, &day, now)?)
+    }
+
+    /// Puts a book that is being read back where it was.
+    pub fn stop_reading(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).stop_reading(&id, now)?)
+    }
+
+    /// Makes a book's readings and the page it was read to what they were in `before`.
+    pub fn restore_readings(&self, before: Book, now: i64) -> Result<()> {
+        Ok(lock(&self.0).restore_readings(&before.id, &readings(before.readings), before.page, now)?)
+    }
+
+    /// Says which page a book has been read to; none for no page.
+    pub fn set_book_page(&self, id: String, page: Option<u32>, now: i64) -> Result<()> {
+        Ok(lock(&self.0).set_book_page(&id, page, now)?)
+    }
+
+    /// Gives a book one to five stars; none takes them away.
+    pub fn rate_book(&self, id: String, stars: Option<u8>, now: i64) -> Result<()> {
+        Ok(lock(&self.0).rate_book(&id, stars, now)?)
+    }
+
+    /// Deleting: the book goes to the bin and stays there, its quotes and cover with it.
+    pub fn trash_book(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).trash_book(&id, now)?)
+    }
+
+    pub fn restore_book(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).restore_book(&id, now)?)
+    }
+
+    /// Deletes what is in the books' bin for good; says how many books and quotes went.
+    pub fn empty_book_bin(&self, now: i64) -> Result<u32> {
+        Ok(lock(&self.0).empty_book_bin(now)? as u32)
+    }
+
+    pub fn quote(&self, id: String) -> Option<BookQuote> {
+        lock(&self.0).quote(&id).map(BookQuote::from)
+    }
+
+    /// The quotes kept out of a book, in the order they were written down.
+    pub fn quotes_of(&self, book: String) -> Vec<BookQuote> {
+        all_quotes(lock(&self.0).quotes_of(&book))
+    }
+
+    /// Every quote, the latest first; with `text`, those a search finds.
+    pub fn quotes(&self, text: String) -> Vec<BookQuote> {
+        all_quotes(lock(&self.0).quotes(&text))
+    }
+
+    /// The quotes that are in the bin on their own.
+    pub fn quote_bin(&self) -> Vec<BookQuote> {
+        all_quotes(lock(&self.0).quote_bin())
+    }
+
+    /// Writes a quote: a new one out of `book` when `id` is missing, else
+    /// that one changed. Gives back the quote's id.
+    pub fn save_quote(&self, id: Option<String>, book: String, text: String, page: String, now: i64) -> Result<String> {
+        Ok(lock(&self.0).save_quote(id.as_deref(), &book, &text, &page, now)?)
+    }
+
+    pub fn trash_quote(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).trash_quote(&id, now)?)
+    }
+
+    pub fn restore_quote(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).restore_quote(&id, now)?)
+    }
+
+    /// A book's cover, if it has one: a JPEG, PNG or WebP picture.
+    pub fn book_cover(&self, book: String) -> Option<Vec<u8>> {
+        lock(&self.0).book_cover(&book).map(|cover| cover.bytes)
+    }
+
+    /// Gives a book a cover: a JPEG, PNG or WebP picture the app has made small.
+    pub fn set_book_cover(&self, book: String, picture: Vec<u8>, now: i64) -> Result<()> {
+        Ok(lock(&self.0).set_book_cover(&book, &picture, now)?)
+    }
+
+    pub fn remove_book_cover(&self, book: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).remove_book_cover(&book, now)?)
+    }
+
+    /// Reads Open Library's answer to [`book_lookup_request`]: the books it
+    /// found, the likeliest first.
+    pub fn read_book_lookup(&self, response: Response) -> Result<Vec<FoundBook>> {
+        let found = lock(&self.0).read_book_lookup(&response.into())?;
+        Ok(found
+            .into_iter()
+            .map(|book| FoundBook {
+                title: book.title,
+                authors: book.authors,
+                publisher: book.publisher,
+                year: book.year,
+                pages: book.pages,
+                isbn: book.isbn,
+                cover_url: book.cover_url,
+                known: book.known,
+            })
+            .collect())
+    }
+
+    /// Every book that is not in the bin, as JSON, each with its readings
+    /// and its quotes. Nothing in it is encrypted.
+    pub fn export_books_json(&self) -> String {
+        lock(&self.0).export_books_json()
     }
 
     // ---- The tasks ----

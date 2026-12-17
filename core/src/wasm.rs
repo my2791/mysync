@@ -2,6 +2,7 @@
 //! as JSON text, which keeps this layer thin. The iOS apps use the same core
 //! through `native/src/lib.rs`.
 
+use crate::books;
 use crate::client;
 use crate::contacts;
 use crate::crypto;
@@ -137,6 +138,31 @@ pub fn generate_password(options_json: &str) -> JsResult<String> {
 #[wasm_bindgen]
 pub fn totp_code(key: &str, now: f64) -> JsResult<Option<String>> {
     vault::totp_code(key, now as i64).map(|code| to_json(&code)).transpose()
+}
+
+/// The question to send to Open Library for what was typed: an ISBN, or
+/// some words of a title. Fails, with the reason, when nothing was typed or
+/// an ISBN has a wrong digit.
+#[wasm_bindgen]
+pub fn book_lookup_request(typed: &str) -> JsResult<String> {
+    to_json(&books::lookup_request(typed).map_err(|error| fail(error.into()))?)
+}
+
+/// The longer side of a cover as the app stores it, in pixels.
+#[wasm_bindgen]
+pub fn book_cover_side() -> u32 {
+    books::COVER_SIDE
+}
+
+/// The most a cover may weigh, in bytes.
+#[wasm_bindgen]
+pub fn book_cover_limit() -> u32 {
+    books::COVER_LIMIT as u32
+}
+
+/// A shelf as the app names it: "want", "reading", "read", or "" for all books.
+fn shelf(name: &str) -> JsResult<Option<books::Status>> {
+    Ok(if name.is_empty() { None } else { Some(serde_json::from_value(name.into())?) })
 }
 
 /// The contacts of a vCard file, read but not yet imported.
@@ -734,6 +760,146 @@ impl Replica {
     /// Every contact as a vCard file; nothing in it is encrypted.
     pub fn export_contacts_vcf(&self) -> String {
         self.0.export_contacts_vcf()
+    }
+
+    pub fn book(&self, id: &str) -> JsResult<Option<String>> {
+        self.0.book(id).map(|book| to_json(&book)).transpose()
+    }
+
+    /// The books that are not in the bin: those of a shelf ("want",
+    /// "reading", "read"), or all of them for ""; with `tag`, those that
+    /// carry it; with `text`, those a search finds.
+    pub fn books(&self, shelf_name: &str, tag: &str, text: &str) -> JsResult<String> {
+        to_json(&self.0.books(shelf(shelf_name)?, tag, text))
+    }
+
+    pub fn book_bin(&self) -> JsResult<String> {
+        to_json(&self.0.book_bin())
+    }
+
+    /// How many books stand where: `{ want, reading, read, quotes, binned }`.
+    pub fn book_counts(&self) -> JsResult<String> {
+        to_json(&self.0.book_counts())
+    }
+
+    /// The tags the books carry, by name: `[{ tag, count }]`.
+    pub fn book_tags(&self) -> JsResult<String> {
+        to_json(&self.0.book_tags())
+    }
+
+    /// Writes a book, a new one when `id` is empty; `typed_json` is
+    /// `{ title, authors, publisher, year, pages, isbn, tags, rating, notes,
+    /// readings: [{ id, start, finish, done }] }`, and without `readings`
+    /// they stay as they are. Says which book it is.
+    pub fn save_book(&mut self, id: &str, typed_json: &str, now: f64) -> JsResult<String> {
+        let typed: books::Typed = serde_json::from_str(typed_json)?;
+        self.0.save_book((!id.is_empty()).then_some(id), &typed, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    /// Starts reading a book on `today` (`2026-03-31`, where the user is).
+    pub fn start_reading(&mut self, id: &str, today: &str, now: f64) -> JsResult<()> {
+        self.0.start_reading(id, today, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    /// The book was read to the end on `day`; an empty one for a day nobody remembers.
+    pub fn finish_reading(&mut self, id: &str, day: &str, now: f64) -> JsResult<()> {
+        self.0.finish_reading(id, day, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    /// Puts a book that is being read back where it was.
+    pub fn stop_reading(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.stop_reading(id, now as i64)?)
+    }
+
+    /// Makes a book's readings (`readings_json`) and the page it was read
+    /// to (0 for none) what they were before.
+    pub fn restore_readings(&mut self, id: &str, readings_json: &str, page: u32, now: f64) -> JsResult<()> {
+        let readings: Vec<books::Reading> = serde_json::from_str(readings_json)?;
+        self.0.restore_readings(id, &readings, Some(page), now as i64).map_err(|error| fail(error.into()))
+    }
+
+    /// Says which page a book has been read to; 0 for none.
+    pub fn set_book_page(&mut self, id: &str, page: u32, now: f64) -> JsResult<()> {
+        self.0.set_book_page(id, Some(page), now as i64).map_err(|error| fail(error.into()))
+    }
+
+    /// Gives a book one to five stars; 0 takes them away.
+    pub fn rate_book(&mut self, id: &str, stars: u8, now: f64) -> JsResult<()> {
+        self.0.rate_book(id, Some(stars), now as i64).map_err(|error| fail(error.into()))
+    }
+
+    pub fn trash_book(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.trash_book(id, now as i64)?)
+    }
+
+    pub fn restore_book(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.restore_book(id, now as i64)?)
+    }
+
+    /// Deletes what is in the books' bin for good; says how many books and quotes went.
+    pub fn empty_book_bin(&mut self, now: f64) -> JsResult<u32> {
+        Ok(self.0.empty_book_bin(now as i64)? as u32)
+    }
+
+    pub fn quote(&self, id: &str) -> JsResult<Option<String>> {
+        self.0.quote(id).map(|quote| to_json(&quote)).transpose()
+    }
+
+    /// The quotes kept out of a book, in the order they were written down.
+    pub fn quotes_of(&self, book: &str) -> JsResult<String> {
+        to_json(&self.0.quotes_of(book))
+    }
+
+    /// Every quote, the latest first; with `text`, those a search finds.
+    pub fn quotes(&self, text: &str) -> JsResult<String> {
+        to_json(&self.0.quotes(text))
+    }
+
+    /// The quotes that are in the bin on their own.
+    pub fn quote_bin(&self) -> JsResult<String> {
+        to_json(&self.0.quote_bin())
+    }
+
+    /// Writes a quote: a new one out of `book` when `id` is empty, else
+    /// that one changed. Says which quote it is.
+    pub fn save_quote(&mut self, id: &str, book: &str, text: &str, page: &str, now: f64) -> JsResult<String> {
+        self.0
+            .save_quote((!id.is_empty()).then_some(id), book, text, page, now as i64)
+            .map_err(|error| fail(error.into()))
+    }
+
+    pub fn trash_quote(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.trash_quote(id, now as i64)?)
+    }
+
+    pub fn restore_quote(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.restore_quote(id, now as i64)?)
+    }
+
+    /// A book's cover as an address a page can show (`data:image/jpeg;base64,…`), if it has one.
+    pub fn book_cover(&self, book: &str) -> Option<String> {
+        self.0.book_cover(book).map(|cover| cover.data_url())
+    }
+
+    /// Gives a book a cover: a JPEG, PNG or WebP picture the app has made small.
+    pub fn set_book_cover(&mut self, book: &str, picture: &[u8], now: f64) -> JsResult<()> {
+        self.0.set_book_cover(book, picture, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    pub fn remove_book_cover(&mut self, book: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.remove_book_cover(book, now as i64)?)
+    }
+
+    /// Reads Open Library's answer to `book_lookup_request`: `[{ title,
+    /// authors, publisher, year, pages, isbn, coverUrl, known }]`, `known`
+    /// being the id of a book here that is the same one.
+    pub fn read_book_lookup(&self, response: &str) -> JsResult<String> {
+        sent(self.0.read_book_lookup(&answer(response)?))
+    }
+
+    /// Every book that is not in the bin, as JSON. Nothing in it is encrypted.
+    pub fn export_books_json(&self) -> String {
+        self.0.export_books_json()
     }
 
     /// The accounts whose repositories are shown, without their tokens.

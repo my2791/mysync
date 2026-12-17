@@ -124,6 +124,11 @@ impl Day {
     }
 }
 
+/// Whether the text is a day, written `2026-03-31`.
+pub(crate) fn is_day(text: &str) -> bool {
+    Day::parse(text).is_some()
+}
+
 fn day(text: &str) -> Result<Day> {
     Day::parse(text).ok_or_else(|| Error::Refused(format!("“{text}” is not a day; one is written like 2026-03-31")))
 }
