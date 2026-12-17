@@ -33,11 +33,60 @@ final class FilesModel: SyncedModel {
     /// Not asked again before this: it failed, or cannot remove data yet.
     private var removeAfter = Date.distantPast
 
+    @Published private(set) var providerProblem: String?
+    private var rescanRequested = false
+    private var notifying = false
+    private var needsSignal = false
+    private var needsRescan = false
+
+    func syncNow() {
+        rescanRequested = true
+        syncSoon(after: 0)
+    }
+
     override func synced(_ outcome: SyncOutcome) {
-        if outcome.pushed > 0 || !outcome.changed.isEmpty {
-            NSFileProviderManager(for: FilesDomain.domain(info))?.signalEnumerator(for: .workingSet) { _ in }
+        // The extension sees only server-confirmed changes. Wait for the
+        // final page before asking for a manual rebuild of the entire tree.
+        if outcome.pushed > 0 || !outcome.changed.isEmpty { needsSignal = true }
+        if !outcome.more {
+            removeDeleted()
+            if rescanRequested {
+                rescanRequested = false
+                needsRescan = true
+            }
         }
-        if !outcome.more { removeDeleted() }
+        notifyFiles()
+    }
+
+    // One request at a time. Changes arriving during a request get another
+    // pass, and a failed signal is retried on the next successful sync.
+    private func notifyFiles() {
+        guard !notifying, needsSignal || needsRescan else { return }
+        notifying = true
+        whileLeaving { [weak self] in
+            guard let self else { return }
+            defer { self.notifying = false }
+            while self.needsSignal || self.needsRescan {
+                guard Keychain.load()?.token == self.info.token else { return }
+                self.needsSignal = false
+                do {
+                    let domain = FilesDomain.domain(self.info)
+                    guard let manager = NSFileProviderManager(for: domain) else {
+                        throw NSFileProviderError(.providerNotFound)
+                    }
+                    if self.needsRescan {
+                        try Data().write(to: FilesDomain.rescanMarker(domain), options: .atomic)
+                        self.needsRescan = false
+                    }
+                    try await manager.signalEnumerator(for: .workingSet)
+                    self.providerProblem = nil
+                } catch {
+                    self.needsSignal = true
+                    self.providerProblem = "Apple Files could not refresh (\(error.localizedDescription))."
+                    return
+                }
+            }
+        }
     }
 
     /// The server keeps a file's encrypted data until a device names the

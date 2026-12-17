@@ -34,7 +34,15 @@ already confirmed items remain. Check for missing children before retrying
 or removing the source. A lost response can leave a committed item on the
 server. Refresh before retrying. The limit is 256 GiB per file.
 
+If a listing looks stale, open myfiles and choose **… → Sync now**. After
+the server sync finishes, the extension expires the next working-set sync
+anchor once, even if nothing changed. This asks iPadOS to read a fresh
+listing without importing local copies back into myfiles.
+A refresh request that fails appears separately from the sync status.
+
 **Privacy and availability.** The extension uses a separate in-memory replica.
+Its protected cache keeps the last two working-set listings per account
+as opaque item IDs and version hashes so it can report changes after a restart.
 File names and chunk keys are inside encrypted sync records. Only sealed chunks
 go to object storage. New listings and transfers require a reachable server,
 the current shared session and an unlocked device. The extension decrypts
@@ -73,6 +81,15 @@ On a signed device, also verify the system integration.
    Lock during a large transfer and verify new provider reads fail while locked.
    Unlock and reopen myfiles. Sign out and verify the location disappears.
    Sign in as a different account and check that no previous items appear.
+4. Browse the root and a nested folder in Files. In myfiles import a folder,
+   rename a file, then bin and restore an item.
+   After each sync check both listings in Files without manual refresh.
+   Repeat with the extension stopped between browsing and editing. Verify
+   moves made on the web appear in both folders after myfiles syncs.
+   With both downloaded and cloud-only files, tap **Sync now** twice when
+   nothing is pending. Check for one anchor expiration per completed refresh
+   and verify on the web that no duplicates or binned items appeared. Repeat
+   with a stale filename and confirm only the new name remains.
 
 `MysyncCore/` is a Swift package holding the mysync core: the same Rust code
 the web app runs, with a Swift interface generated from `native/src/lib.rs`.

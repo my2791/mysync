@@ -10,6 +10,14 @@ enum FilesDomain {
         return NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(id), displayName: "myfiles")
     }
 
+    // The app and extension share a one-shot request per account.
+    static func rescanMarker(_ domain: NSFileProviderDomain) throws -> URL {
+        guard let group = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: "group.xyz.matasci.myfiles"
+        ) else { throw NSFileProviderError(.providerNotFound) }
+        return group.appendingPathComponent("rescan-" + domain.identifier.rawValue)
+    }
+
     // The shared session allows background sync after first unlock. Gate the
     // provider separately without changing that policy for the other apps.
     private static let gate: [String: Any] = [

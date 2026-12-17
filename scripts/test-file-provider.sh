@@ -17,5 +17,5 @@ if [ "$(uname)" = Darwin ]; then set -- -framework Security; fi
 swiftc -module-cache-path "$work/modules" -I "$work" -L "$work" -L target/debug -lMysyncCore -lmysync_native "$@" \
     apple/Mysync/FileLibrary/LibraryItem.swift apple/Mysync/FileLibrary/FileTransfer.swift \
     apple/Mysync/FileProvider/FileTree.swift apple/Mysync/FileProvider/Transaction.swift \
-    apple/Tests/FileProviderTests.swift -o "$work/test"
+    apple/Mysync/FileProvider/ListingHistory.swift apple/Tests/FileProviderTests.swift -o "$work/test"
 "$work/test"

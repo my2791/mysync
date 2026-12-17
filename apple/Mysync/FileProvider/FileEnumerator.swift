@@ -4,12 +4,8 @@ import FileProvider
 final class FileEnumerator: NSObject, NSFileProviderEnumerator {
     private let store: ProviderStore
     private let container: ItemID
-    // All access to snapshots is serialized by the store, which keeps them
-    // across enumerator instances. Keep only IDs and version hashes, never
-    // file keys, between callbacks.
-    private var previous: Snapshot? {
-        get { store.snapshots[container] }
-        set { store.snapshots[container] = newValue }
+    private func remember(_ listing: ListingHistory.Listing) {
+        store.histories[container, default: ListingHistory()].remember(listing)
     }
 
     init(_ store: ProviderStore, _ container: ItemID) {
@@ -35,7 +31,7 @@ final class FileEnumerator: NSObject, NSFileProviderEnumerator {
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
         store.run { [self] _, tree in
             let all = try items(tree)
-            let prefix = Snapshot(all).anchor.rawValue
+            let prefix = snapshot(all).anchor
             var offset = 0
             if page.rawValue.starts(with: prefix) {
                 guard let next = Int(String(decoding: page.rawValue.dropFirst(prefix.count), as: UTF8.self)),
@@ -59,26 +55,25 @@ final class FileEnumerator: NSObject, NSFileProviderEnumerator {
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
         store.run { [self] _, tree in
-            let snapshot = try Snapshot(items(tree))
-            previous = snapshot
-            return snapshot.anchor
+            let listing = try snapshot(items(tree))
+            remember(listing)
+            return NSFileProviderSyncAnchor(listing.anchor)
         } completion: { result in completionHandler(try? result.get()) }
     }
 
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
         store.run { [self] _, tree in
             let all = try items(tree)
-            let current = Snapshot(all)
-            // After an extension restart an unchanged anchor is still valid.
-            // Otherwise ask iOS for a full rescan if the baseline was lost.
-            let baseline = anchor == current.anchor ? current : previous
-            guard let old = baseline, anchor == old.anchor else {
-                throw NSFileProviderError(.syncAnchorExpired)
-            }
-            let deleted = old.versions.keys.filter { current.versions[$0] == nil }
-            let changed = all.filter { old.versions[$0.itemIdentifier] != current.versions[$0.itemIdentifier] }
-            previous = current
-            return (deleted, changed, current.anchor)
+            let current = snapshot(all)
+            let marker = container == .workingSet ? try FilesDomain.rescanMarker(store.domain) : nil
+            let history = store.histories[container] ?? ListingHistory()
+            let baseline = try history.baseline(for: anchor.rawValue, current: current, rescanMarker: marker)
+            guard let baseline else { throw NSFileProviderError(.syncAnchorExpired) }
+            let changes = current.changes(since: baseline)
+            let deleted = changes.deleted.map { ItemID($0) }
+            let changed = all.filter { changes.updated.contains($0.itemIdentifier.rawValue) }
+            remember(current)
+            return (deleted, changed, NSFileProviderSyncAnchor(current.anchor))
         } completion: { result in
             do {
                 let (deleted, changed, next) = try result.get()
@@ -89,19 +84,16 @@ final class FileEnumerator: NSObject, NSFileProviderEnumerator {
         }
     }
 
-    struct Snapshot {
-        let anchor: NSFileProviderSyncAnchor
-        var versions = [ItemID: Data]()
-
-        init(_ items: [ProviderItem]) {
-            var hash = SHA256()
-            for item in items {
-                let version = item.itemVersion.contentVersion + item.itemVersion.metadataVersion
-                versions[item.itemIdentifier] = version
-                hash.update(data: Data(item.itemIdentifier.rawValue.utf8))
-                hash.update(data: version)
-            }
-            anchor = NSFileProviderSyncAnchor(Data(hash.finalize()))
+    private func snapshot(_ items: [ProviderItem]) -> ListingHistory.Listing {
+        var hash = SHA256()
+        var versions = [String: Data]()
+        for item in items {
+            let version = item.itemVersion.contentVersion + item.itemVersion.metadataVersion
+            let id = item.itemIdentifier.rawValue
+            versions[id] = version
+            hash.update(data: Data(id.utf8))
+            hash.update(data: version)
         }
+        return ListingHistory.Listing(anchor: Data(hash.finalize()), versions: versions)
     }
 }
