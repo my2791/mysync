@@ -33,8 +33,20 @@ const howMany = (n, one = 'recipe', many = `${one}s`) => `${n} ${n === 1 ? one :
 const minutes = (n) => (n >= 60 ? `${Math.floor(n / 60)} h${n % 60 ? ` ${n % 60} min` : ''}` : `${n} min`)
 const splitTags = (text) => text.split(/[\s,]+/).filter(Boolean)
 const splitSteps = (text) => text.split(/\n+/).map((step) => step.trim()).filter(Boolean)
-/** Whether a recipe's source is the address of a page, which can be followed. */
-const isLink = (text) => /^https?:\/\/\S+$/.test(text)
+/**
+ * A recipe's source as the address of a page, when it is one that can be
+ * followed; nothing otherwise. The source is free text, and what was read
+ * from a photo too: what merely looks like an address stays text.
+ */
+const linkOf = (text) => {
+  if (!/^https?:\/\/\S+$/i.test(text)) return null
+  try {
+    const url = new URL(text)
+    return ['http:', 'https:'].includes(url.protocol) && url.hostname ? url : null
+  } catch {
+    return null
+  }
+}
 /** Where a recipe came from, in words; nothing for one that was typed in. */
 const ORIGINS = {
   paper: 'Read from a photo of the recipe',
@@ -333,6 +345,7 @@ async function openRecipes(session) {
     const photos = recipes.photosOf(recipe.id)
     const shown = photos.findIndex(({ id }) => id === recipe.picture)
     const url = recipes.thumb(recipe.picture)
+    const link = linkOf(recipe.source)
     info.replaceChildren(
       url && shown >= 0
         ? h('button.shown', { type: 'button', 'aria-label': 'Open the photo', title: 'Open the photo', onclick: () => showPhoto(photos.map(({ id }) => id), shown) }, h('img.picture', { src: url, alt: '' }))
@@ -340,7 +353,7 @@ async function openRecipes(session) {
       h('div.text', {},
         recipe.conflictOf && h('p.hint', {}, 'A conflict copy: this recipe was changed on two devices at once and both versions were kept. Keep the right one and delete the other.'),
         h('h3.title', {}, recipe.title),
-        recipe.source && h('p.source', {}, 'From ', isLink(recipe.source) ? h('a', { href: recipe.source, target: '_blank', rel: 'noopener noreferrer' }, new URL(recipe.source).host.replace(/^www\./, '')) : recipe.source),
+        recipe.source && h('p.source', {}, 'From ', link ? h('a', { href: link.href, target: '_blank', rel: 'noopener noreferrer' }, link.host.replace(/^www\./, '')) : recipe.source),
         facts.length > 0 && h('p.facts', {}, facts.join(' · ')),
         recipe.tags.length > 0 && h('p.tags', {}, recipe.tags.map((tag) => h('button.tag', { type: 'button', onclick: () => open({ tag }) }, `#${tag}`))),
         (ORIGINS[recipe.origin] || recipe.unsent) && h('p.origin', {}, recipe.unsent && h('span.unsent', { title: 'Not yet on the server' }, '● '), ORIGINS[recipe.origin] || 'Not yet on the server',
@@ -841,8 +854,8 @@ async function openRecipes(session) {
         asking = null
         // The page the recipe is from is where it is from, where it does not say so itself.
         if (kind === 'link' && !scanned.typed.source) scanned.typed.source = said.trim()
-        // The photos are not let go of: they are the recipe's once it is saved.
-        chosen = []
+        // The photos themselves are not let go of: they are the recipe's
+        // once it is saved (`files`). Their previews are, with the dialog.
         close()
         edit(null, { ...scanned, pictures: files, kind })
       } catch (error) {
@@ -1031,9 +1044,12 @@ async function openRecipes(session) {
       changed,
       // Leaves the form without the user's say (the page closes, the site
       // is signed out): what was typed is kept if the core will take it,
-      // but not over what another device changed meanwhile.
+      // but not over what another device changed meanwhile. What Claude
+      // read is not: that is a recipe only once the cook has checked it
+      // and said so. Until then it is a draft, which the browser warns of
+      // losing (`hasDraft`) and which goes with the form.
       close: () => {
-        if (changed()) save(true)
+        if (!read && changed()) save(true)
         close()
       },
     }

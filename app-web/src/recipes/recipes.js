@@ -369,7 +369,9 @@ export class Recipes extends Synced {
   /**
    * Carries a question to the model's provider and brings the answer
    * back: `{ status, body }`, the status 0 when it could not be reached.
-   * Giving up is not an answer: that fails.
+   * Giving up is not an answer: that fails. The question holds the key
+   * and what is to be read, and goes to the address the core wrote and
+   * nowhere else: a redirect is not followed, it is no answer either.
    */
   async ask(request, signal) {
     const patience = AbortSignal.timeout(PATIENCE)
@@ -381,6 +383,7 @@ export class Recipes extends Synced {
         credentials: 'omit',
         referrerPolicy: 'no-referrer',
         cache: 'no-store',
+        redirect: 'error',
         signal: signal ? AbortSignal.any([signal, patience]) : patience,
       })
       return { status: response.status, body: await response.text() }

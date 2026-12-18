@@ -36,6 +36,23 @@ const web = createServer((request, response) => {
   }
 }).listen(Number(new URL(site).port), '127.0.0.1')
 
+// A server that sends whoever asks it on to another, and that other, which
+// would take the key and the recipe gladly: both let any site ask.
+const open = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'POST' }
+const forwarder = `http://127.0.0.1:${port + 2000}`
+const elsewhere = `http://127.0.0.1:${port + 2001}`
+/** What reached the other server: nothing is to. */
+const strayed = []
+const forwarding = createServer((request, response) => {
+  if (request.method === 'OPTIONS') return response.writeHead(204, open).end()
+  response.writeHead(Number(new URL(request.url, forwarder).searchParams.get('status')), { ...open, location: `${elsewhere}/v1/messages` }).end()
+}).listen(port + 2000, '127.0.0.1')
+const taking = createServer((request, response) => {
+  strayed.push({ method: request.method, key: request.headers['x-api-key'] })
+  if (request.method === 'OPTIONS') return response.writeHead(204, open).end()
+  response.writeHead(200, { ...open, 'content-type': 'application/json' }).end('{}')
+}).listen(port + 2001, '127.0.0.1')
+
 const server = spawn(binary, [], {
   // The photos of a recipe are kept where the server keeps files.
   env: { ...process.env, MYSYNC_LISTEN: `127.0.0.1:${port}`, MYSYNC_DATA: join(dir, 'db.sqlite'), MYSYNC_OBJECTS: join(dir, 'objects'), MYSYNC_ORIGINS: site, MYSYNC_REGISTRATION: 'first' },
@@ -97,8 +114,8 @@ async function device(name, origin) {
     const question = { device: name, url: request.url(), method: request.method(), headers: request.headers(), body: JSON.parse(request.postData() || 'null') }
     asked.push(question)
     const answer = answers.shift()
-    const { status, body } = answer ? await answer(question) : { status: 500, body: { type: 'error', error: { type: 'api_error', message: 'nothing to say' } } }
-    return route.fulfill({ status, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(body) }).catch(() => {})
+    const { status, body, headers = {} } = answer ? await answer(question) : { status: 500, body: { type: 'error', error: { type: 'api_error', message: 'nothing to say' } } }
+    return route.fulfill({ status, contentType: 'application/json', headers: { 'access-control-allow-origin': '*', ...headers }, body: JSON.stringify(body) }).catch(() => {})
   })
   const page = await context.newPage()
   page.on('pageerror', (error) => { throw new Error(`${name}: ${error.message}`) })
@@ -348,6 +365,17 @@ try {
   await a.page.locator('.recipe .title', { hasText: 'Pasta al limone' }).waitFor()
   const from = a.page.locator('.recipe .source a')
   assert.deepEqual([await from.innerText(), await from.getAttribute('href'), await from.getAttribute('rel')], ['example.org', 'https://example.org/pasta', 'noopener noreferrer'])
+  // A source that only looks like an address is shown as the words it is.
+  const pasta = (await model(a.page, 'list', {})).find(({ title }) => title === 'Pasta al limone')
+  const others = ['title', 'servings', 'prepMinutes', 'cookMinutes', 'ingredients', 'steps', 'notes', 'tags', 'nutrition']
+  for (const odd of ['https://example.com:abc', 'http://', 'https://[half']) {
+    await model(a.page, 'saveRecipe', pasta.id, { source: odd, untouched: others })
+    await eventually(async () => assert.equal(await a.page.locator('.recipe .source').innerText(), `From ${odd}`), `“${odd}” is shown as it is written`)
+    assert.equal(await a.page.locator('.recipe .source a').count(), 0)
+    assert.equal(await a.page.locator('.recipe .title').innerText(), 'Pasta al limone')
+  }
+  await model(a.page, 'saveRecipe', pasta.id, { source: 'https://example.org/pasta', untouched: others })
+  await eventually(async () => assert.equal(await a.page.locator('.recipe .source a').innerText(), 'example.org'), 'the address is a link again')
   // Without servings the amounts are multiplied.
   assert.equal(await a.page.locator('.scale output').innerText(), '× 1')
   await a.page.getByRole('button', { name: 'More', exact: true }).click()
@@ -369,6 +397,18 @@ try {
   await wrong(() => ({ status: 529, body: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } } }), 'Claude is busy or has a problem right now')
   await wrong(() => ({ status: 200, body: { model: 'claude-opus-5-5', stop_reason: 'refusal', content: [] } }), 'Claude declined to read this.')
   await wrong(() => says({ ...written(''), found: false, problem: 'Das ist kein Rezept.' }), 'Das ist kein Rezept.')
+  // Sent on to somewhere else, the question does not follow: the key and
+  // what is to be read go to the address they were written for and to no
+  // other. No answer comes of it, and nothing reaches the other server.
+  await wrong(() => ({ status: 307, headers: { location: `${elsewhere}/v1/messages` }, body: {} }), 'Claude cannot be reached.')
+  for (const status of [307, 308, 302, 301, 303]) {
+    const answer = await a.page.evaluate(([url, key]) => window.myrecipes.recipes.ask({
+      url, body: '{"messages":"what is to be read"}',
+      headers: [{ name: 'content-type', value: 'application/json' }, { name: 'x-api-key', value: key }, { name: 'anthropic-version', value: '2026-10-21' }],
+    }), [`${forwarder}/v1/messages?status=${status}`, KEY])
+    assert.deepEqual(answer, { status: 0, body: '' }, `a ${status} is no answer`)
+  }
+  assert.deepEqual(strayed, [])
   // Reading can be given up: the answer that comes after is not waited for.
   let late
   answers.push(() => new Promise((resolve) => { late = () => resolve(says(written('Too late'))) }))
@@ -457,7 +497,24 @@ try {
   assert.equal(asked.at(-2).body.fallbacks, 'default')
   // The model that read it is named: the one that answered.
   assert.match(await b.page.locator('dialog.recipeform .read').innerText(), /^Claude Sonnet 5\.5 read this/)
-  await b.page.locator('dialog.recipeform').getByRole('button', { name: 'Cancel' }).click()
+  // What was read is a recipe once it is checked and added, and not
+  // before: the page left with the form open, there is none.
+  assert.equal(await b.page.evaluate(() => window.myrecipes.recipes.hasDraft()), true)
+  await field(b.page, 'notes').fill('Not looked at yet.')
+  await b.page.reload()
+  await b.page.locator('.sidebar').waitFor()
+  await eventually(async () => assert.deepEqual(await titles(b.page), ['Apfelkuchen', 'Grünes Curry', 'Linsensuppe', 'Pasta al limone', 'Tomato salad']), 'the recipes are shown again')
+  assert.equal(await b.page.locator('dialog.recipeform').count(), 0)
+  assert.equal((await model(b.page, 'list', {})).some(({ title }) => title === 'Brot'), false)
+  // What is typed in is kept when the page goes: that is the cook's own.
+  await b.page.getByRole('button', { name: 'Add a recipe' }).click()
+  await b.page.getByRole('button', { name: 'Type it in instead' }).click()
+  await field(b.page, 'title').fill('Typed and left')
+  await b.page.reload()
+  await b.page.locator('.sidebar').waitFor()
+  await eventually(async () => assert.equal((await model(b.page, 'list', {})).some(({ title }) => title === 'Typed and left'), true), 'what was typed is kept')
+  await model(b.page, 'trashRecipe', (await model(b.page, 'list', {})).find(({ title }) => title === 'Typed and left').id)
+  assert.equal(await model(b.page, 'emptyBin'), 1)
   await saved(b.page)
 
   // Two devices change one recipe at once: what each changed holds.
@@ -535,5 +592,7 @@ try {
   await browser.close()
   server.kill()
   web.close()
+  forwarding.close()
+  taking.close()
   rmSync(dir, { recursive: true, force: true })
 }
