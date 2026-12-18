@@ -69,6 +69,10 @@ class SyncedModel: ObservableObject {
     /// A sync is done; a layer says here what its user should hear of it.
     func synced(_ outcome: SyncOutcome) {}
 
+    /// The server answered a sync and would not take it, as it does when
+    /// the account is full; a layer does here what it can about that.
+    func syncRefused() {}
+
     /// Says what just happened, for a few seconds.
     func say(_ text: String) {
         said = text
@@ -246,6 +250,9 @@ class SyncedModel: ObservableObject {
                 return
             }
             connection = unreachable ? .offline : .problem(message)
+            // The server answered, and would not take the sync: an app may
+            // know something to do about that, as where the account is full.
+            if !unreachable { syncRefused() }
         } catch {
             connection = .problem(error.localizedDescription)
         }

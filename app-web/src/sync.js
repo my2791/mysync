@@ -195,6 +195,9 @@ export class Synced extends EventTarget {
         }
         this.connection = error.unreachable ? 'offline' : 'error'
         this.problem = error.message
+        // The server answered, and would not take the sync: an app may
+        // know something to do about that, as where the account is full.
+        if (!error.unreachable) this.emit('refused', { status: error.status })
         return
       }
       const stored = this.persist()

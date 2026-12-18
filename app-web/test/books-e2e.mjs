@@ -758,6 +758,41 @@ try {
   await a.page.unroute('**/v1/objects/*', stopping)
   await eventually(async () => assert.deepEqual(chunks().map((chunk) => chunk.length), [wide.length + 41]), 'what the server took of the stopped upload is removed')
   assert.deepEqual([await a.page.locator('.book .photos .thumb').count(), JSON.parse(await a.page.evaluate(() => window.mybooks.books.replica.file_removals()))], [1, []])
+  // The same when the page is closed on an upload while another photo still waits to sync, and the account is
+  // then too full to take that photo: what the upload left is removed although no sync works, and then one does.
+  const room = chunks().length + 1
+  let closed = false
+  // The account is full, as the server says it: while the page is open on the upload, and after that for as
+  // long as more is kept than the waiting photo's own chunk.
+  const full = (route) => (!closed || chunks().length > room
+    ? route.fulfill({ status: 507, headers: { 'access-control-allow-origin': '*' }, contentType: 'application/json', body: '{"error":"the account is full"}' })
+    : route.continue())
+  await a.page.route('**/v1/sync', full)
+  await a.page.getByLabel('Photos to add').setInputFiles([{ name: 'waiting.png', mimeType: 'image/png', buffer: picture }])
+  await eventually(async () => assert.equal(await a.page.locator('.book .photos .thumb').count(), 2), 'a photo is added, and waits to sync')
+  // The next one: its first chunk is taken, its second gets no answer.
+  posted = 0
+  const hanging = (route) => (route.request().method() === 'POST' && ++posted >= 2 ? undefined : route.continue())
+  await a.page.route('**/v1/objects/*', hanging)
+  await a.page.getByLabel('Photos to add').setInputFiles([{ name: 'large.png', mimeType: 'image/png', buffer: Buffer.concat([wide, Buffer.alloc(4 * 1024 * 1024)]) }])
+  await eventually(async () => assert.deepEqual([posted, chunks().length], [2, room + 1]), 'the server has a chunk of the upload')
+  // While it is under way nothing of it is removed, whatever the server refuses.
+  await sync(a.page)
+  assert.equal(chunks().length, room + 1)
+  closed = true
+  await a.page.reload()
+  await a.page.unroute('**/v1/objects/*', hanging)
+  await a.page.locator('.sidebar').waitFor()
+  await eventually(async () => assert.equal(chunks().length, room), 'what the upload left is removed, with the sync still refused')
+  await eventually(async () => assert.equal(await a.page.evaluate(() => window.mybooks.books.unsent), 0), 'and the photo that waited is sent')
+  await a.page.unroute('**/v1/sync', full)
+  await sync(b.page)
+  await eventually(async () => assert.equal((await model(b.page, 'photosOf', book.id)).length, 2), 'the other device has it')
+  // That photo goes again: the book is left with one.
+  await model(a.page, 'deletePhoto', (await model(a.page, 'photosOf', book.id))[1].id)
+  await saved(a.page)
+  await eventually(async () => assert.deepEqual(chunks().map((chunk) => chunk.length), [wide.length + 41]), 'and the server keeps one photo')
+  await sync(b.page)
   await sync(b.page)
   await eventually(async () => assert.equal(await b.page.locator('.photos.all .thumb').count(), 1), 'and from the other device')
   await view(b.page, 'All books')

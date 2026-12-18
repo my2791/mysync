@@ -1228,6 +1228,8 @@ async function openBooks(session) {
     // The server has the deletions now: it can let go of the photos that went with them.
     if (!outcome.more) books.tidyAfterSync()
   })
+  // The account may be full of what an upload that stopped left there: see `reclaimAfterRefusal`.
+  books.addEventListener('refused', () => books.reclaimAfterRefusal())
   books.addEventListener('signedout', async () => {
     // The session ended on the server, as it does when the password is
     // changed. The books stay in this browser, unsent changes included,

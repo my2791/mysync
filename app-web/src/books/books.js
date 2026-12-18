@@ -359,8 +359,28 @@ export class Books extends Synced {
    * server has taken the deletions. Asked after a sync that left nothing
    * to fetch.
    */
-  removeDeletedPhotos() {
-    return this.chunks.removeDeleted()
+  async removeDeletedPhotos() {
+    const waiting = () => JSON.parse(this.replica.file_removals()).length
+    const before = waiting()
+    await this.chunks.removeDeleted()
+    // Room was made on the server: what waited for it, as a photo the
+    // account was too full to take, is sent again at once.
+    if (!this.stopped && waiting() < before && this.replica.unsent() > 0) this.syncSoon(0)
+  }
+
+  /**
+   * For when the server answered a sync and would not take it, as it does
+   * when the account is full. What an upload that stopped left on the
+   * server may be what fills it, and nothing here syncs until that is
+   * gone: so the server is asked to remove it now, and not only after a
+   * sync that worked. Only what uploads left behind is asked about while
+   * something is unsent; the photos deleted for good wait as always.
+   */
+  reclaimAfterRefusal() {
+    if (this.stopped) return
+    // The server answers again: a try that found it unreachable is no reason to wait.
+    if (Number.isFinite(this.chunks.removeAfter)) this.chunks.removeAfter = 0
+    return this.removeDeletedPhotos()
   }
 
   /**

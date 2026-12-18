@@ -331,6 +331,7 @@ final class BooksModel: SyncedModel {
         }
         removing = true
         let (replica, session) = (replica, session)
+        let waiting = ids.count
         Task {
             do {
                 for id in ids {
@@ -353,7 +354,21 @@ final class BooksModel: SyncedModel {
             }
             removing = false
             storeQuietly()
+            // Room was made on the server: what waited for it, as a photo
+            // the account was too full to take, is sent again at once.
+            if replica.fileRemovals().count < waiting, replica.unsent() > 0 { syncSoon(after: 0) }
         }
+    }
+
+    /// The account may be full of what an upload that stopped left on the
+    /// server, and nothing here syncs until that is gone: so the server is
+    /// asked to remove it now, and not only after a sync that worked. Only
+    /// what uploads left behind is asked about while something is unsent
+    /// (the core sees to that); the photos deleted for good wait as always.
+    override func syncRefused() {
+        // The server answers again: a try that found it unreachable is no reason to wait.
+        if removeAfter != .distantFuture { removeAfter = .distantPast }
+        removeDeleted()
     }
 
     /// The photos this device fetched leave it with the books.
