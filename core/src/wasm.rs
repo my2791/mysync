@@ -7,6 +7,7 @@ use crate::client;
 use crate::contacts;
 use crate::crypto;
 use crate::notes::{self, Query};
+use crate::recipes;
 use crate::repos;
 use crate::tables;
 use crate::tasks;
@@ -176,6 +177,45 @@ pub fn book_thumb_limit() -> u32 {
 #[wasm_bindgen]
 pub fn book_photo_limit() -> f64 {
     books::PHOTO_LIMIT as f64
+}
+
+/// A search of the recipes in words, and whether it says anything yet:
+/// `{ description, blank }`. `json` is a search as `query.js` builds one.
+#[wasm_bindgen]
+pub fn describe_recipe_query(json: &str) -> JsResult<String> {
+    let query = recipes::Query::parse(json).ok_or_else(|| JsError::new("not a search"))?;
+    to_json(&json!({ "description": query.describe(), "blank": query.is_blank() }))
+}
+
+/// The models a recipe can be read by, the most able first: `[[id, name]]`.
+#[wasm_bindgen]
+pub fn recipe_models() -> JsResult<String> {
+    to_json(&recipes::MODELS)
+}
+
+/// What a picture is made into before it is read: the longer side in
+/// pixels, the most bytes it may weigh, and how many are read at once.
+#[wasm_bindgen]
+pub fn recipe_scan_limits() -> JsResult<String> {
+    to_json(&json!({
+        "side": recipes::scan::PICTURE_SIDE,
+        "bytes": recipes::scan::PICTURE_LIMIT,
+        "pictures": recipes::scan::PAGES,
+        "text": recipes::scan::TEXT_LIMIT,
+    }))
+}
+
+/// Reads the answer to `scan_recipe_request`: `{ done: { typed, unclear,
+/// model } }` with the recipe for the form, or `{ more: request }` with
+/// what to send next and read the same way. Fails, with the reason, when
+/// there is no recipe.
+#[wasm_bindgen]
+pub fn read_recipe_scan(request_json: &str, response_json: &str) -> JsResult<String> {
+    let request: recipes::ModelRequest = serde_json::from_str(request_json)?;
+    match recipes::read_scan(&request, &answer(response_json)?).map_err(fail)? {
+        recipes::ScanStep::Done(scanned) => to_json(&json!({ "done": scanned })),
+        recipes::ScanStep::More(request) => to_json(&json!({ "more": request })),
+    }
 }
 
 /// A search of the books in words, and whether it says anything yet:
@@ -1041,6 +1081,196 @@ impl Replica {
     /// Every book that is not in the bin, as JSON. Nothing in it is encrypted.
     pub fn export_books_json(&self) -> String {
         self.0.export_books_json()
+    }
+
+    // ---- recipes ----
+
+    /// One recipe: `{ id, title, source, servings, prepMinutes, cookMinutes,
+    /// totalMinutes, ingredients, steps, notes, tags, nutrition, origin,
+    /// picture, photos, createdAt, updatedAt, conflictOf, unsent, trashedAt }`.
+    pub fn recipe(&self, id: &str) -> JsResult<Option<String>> {
+        self.0.recipe(id).map(|recipe| to_json(&recipe)).transpose()
+    }
+
+    /// The recipes that are not in the bin and fit `listing_json`, in its
+    /// order: `{ tag, text, query, sort, descending }`, all of it optional.
+    pub fn list_recipes(&self, listing_json: &str) -> JsResult<String> {
+        let listing = recipes::Listing::parse(listing_json).map_err(|error| fail(error.into()))?;
+        to_json(&self.0.list_recipes(&listing))
+    }
+
+    pub fn recipe_bin(&self) -> JsResult<String> {
+        to_json(&self.0.recipe_bin())
+    }
+
+    /// How many there are: `{ recipes, photos, binned }`.
+    pub fn recipe_counts(&self) -> JsResult<String> {
+        to_json(&self.0.recipe_counts())
+    }
+
+    /// The tags the recipes carry, by name: `[{ tag, count }]`.
+    pub fn recipe_tags(&self) -> JsResult<String> {
+        to_json(&self.0.recipe_tags())
+    }
+
+    /// Writes a recipe, a new one when `id` is empty; `typed_json` is
+    /// `{ title, source, servings, prepMinutes, cookMinutes, ingredients,
+    /// steps, notes, tags, nutrition, origin, untouched }`. Says which
+    /// recipe it is.
+    pub fn save_recipe(&mut self, id: &str, typed_json: &str, now: f64) -> JsResult<String> {
+        let typed: recipes::Typed = serde_json::from_str(typed_json)?;
+        self.0.save_recipe((!id.is_empty()).then_some(id), &typed, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    /// A recipe's ingredients with their amounts for so many servings.
+    pub fn recipe_ingredients(&self, id: &str, servings: u32) -> JsResult<String> {
+        to_json(&self.0.recipe_ingredients(id, servings)?)
+    }
+
+    /// Says which of a recipe's photos is shown for it.
+    pub fn set_recipe_picture(&mut self, id: &str, photo: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.set_recipe_picture(id, photo, now as i64)?)
+    }
+
+    pub fn trash_recipe(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.trash_recipe(id, now as i64)?)
+    }
+
+    pub fn restore_recipe(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.restore_recipe(id, now as i64)?)
+    }
+
+    /// Deletes what is in the recipes' bin for good; says how many recipes went.
+    pub fn empty_recipe_bin(&mut self, now: f64) -> JsResult<u32> {
+        Ok(self.0.empty_recipe_bin(now as i64)? as u32)
+    }
+
+    /// Deletes for good the photos of recipes whose deletion this device
+    /// has seen; says how many went. For after a sync.
+    pub fn drop_lost_recipe_parts(&mut self, now: f64) -> JsResult<u32> {
+        Ok(self.0.drop_lost_recipe_parts(now as i64)? as u32)
+    }
+
+    /// The saved searches of the recipes, by name: `[{ id, name, query,
+    /// description, count, sort, descending }]`.
+    pub fn recipe_views(&self) -> JsResult<String> {
+        to_json(&self.0.recipe_views())
+    }
+
+    /// Saves a search of the recipes under a name, a new one when `id` is
+    /// empty; `view_json` is `{ name, query, sort, descending }`, each left
+    /// out when the form did not touch it. Says which view it is.
+    pub fn save_recipe_view(&mut self, id: &str, view_json: &str, now: f64) -> JsResult<String> {
+        let id = (!id.is_empty()).then_some(id);
+        let typed = recipes::TypedView::parse(view_json).map_err(|error| fail(error.into()))?;
+        self.0.save_recipe_view(id, &typed, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    pub fn delete_recipe_view(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.delete_recipe_view(id, now as i64)?)
+    }
+
+    /// The photos kept with a recipe, in the order they were added:
+    /// `[{ id, recipe, recipeTitle, role, mime, size, createdAt, unsent }]`.
+    pub fn recipe_photos_of(&self, recipe: &str) -> JsResult<String> {
+        to_json(&self.0.recipe_photos_of(recipe))
+    }
+
+    /// Every photo of a recipe that is not in the bin, the newest first.
+    pub fn recipe_photos(&self) -> JsResult<String> {
+        to_json(&self.0.recipe_photos())
+    }
+
+    /// The small picture of a photo as an address a page can show.
+    pub fn recipe_photo_thumb(&self, id: &str) -> Option<String> {
+        self.0.recipe_photo_thumb(id).map(|thumb| thumb.data_url())
+    }
+
+    /// What `FileDownload` reads the photo itself with. It holds the
+    /// photo's key: it is not to leave the page.
+    pub fn recipe_photo_manifest(&self, id: &str) -> JsResult<String> {
+        to_json(&self.0.recipe_photo_manifest(id)?)
+    }
+
+    /// Keeps a photo with a recipe: `manifest_json` is what `FileUpload`
+    /// gave once the photo's chunks were sent, `thumb` the small picture
+    /// of it the page made, `role` "page" for what the recipe was read
+    /// from and "dish" for anything else. Says which photo it is.
+    pub fn add_recipe_photo(
+        &mut self,
+        recipe: &str,
+        manifest_json: &str,
+        thumb: &[u8],
+        role: &str,
+        now: f64,
+    ) -> JsResult<String> {
+        let manifest: crate::files::Manifest = serde_json::from_str(manifest_json)?;
+        let role = recipes::Role::named(role);
+        self.0.add_recipe_photo(recipe, &manifest, thumb, role, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    /// Deletes a photo for good. What the server keeps of it goes with
+    /// `file_removals`, once the deletion has synced.
+    pub fn delete_recipe_photo(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.delete_recipe_photo(id, now as i64)?)
+    }
+
+    /// The account's settings for recipes: `{ language, model, hasKey,
+    /// keyEnding }`. The key itself is not handed out.
+    pub fn recipe_settings(&self) -> JsResult<String> {
+        to_json(&self.0.recipe_settings())
+    }
+
+    pub fn set_recipe_language(&mut self, language: &str, now: f64) -> JsResult<()> {
+        self.0.set_recipe_language(language, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    pub fn set_recipe_model(&mut self, model: &str, now: f64) -> JsResult<()> {
+        self.0.set_recipe_model(model, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    /// Keeps the key recipes are read with; an empty one forgets it.
+    pub fn set_recipe_key(&mut self, key: &str, now: f64) -> JsResult<()> {
+        self.0.set_recipe_key(key, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    /// What to send to have a recipe read: `{ url, headers: [{ name,
+    /// value }], body, source }`, a POST. `source` is "paper", "dish",
+    /// "text" or "link"; `text` the pasted text, the page's address, or a
+    /// word about the pictures. The pictures come one after the other in
+    /// `bytes`, each as long as `sizes` says and of the kind `mimes` names
+    /// (separated by commas). It holds the account's key and goes to the
+    /// model's provider alone. Fails, with the reason, when there is
+    /// nothing to read or no key.
+    pub fn scan_recipe_request(
+        &self,
+        source: &str,
+        text: &str,
+        mimes: &str,
+        bytes: &[u8],
+        sizes: &[u32],
+    ) -> JsResult<String> {
+        let source = match source {
+            "paper" => recipes::Origin::Paper,
+            "dish" => recipes::Origin::Dish,
+            "text" => recipes::Origin::Text,
+            "link" => recipes::Origin::Link,
+            _ => recipes::Origin::Typed,
+        };
+        let mut pictures = Vec::new();
+        let mut rest = bytes;
+        for (mime, size) in mimes.split(',').filter(|mime| !mime.is_empty()).zip(sizes) {
+            let (picture, more) = rest.split_at_checked(*size as usize).ok_or_else(|| JsError::new("not pictures"))?;
+            pictures.push(recipes::Picture { mime: mime.into(), bytes: picture.into() });
+            rest = more;
+        }
+        let scan = recipes::Scan { source, pictures, text: text.into() };
+        to_json(&self.0.scan_request(&scan, true).map_err(|error| fail(error.into()))?)
+    }
+
+    /// Every recipe that is not in the bin, as JSON. Nothing in it is encrypted.
+    pub fn export_recipes_json(&self) -> String {
+        self.0.export_recipes_json()
     }
 
     /// The accounts whose repositories are shown, without their tokens.

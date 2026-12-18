@@ -622,7 +622,7 @@ impl Cover {
 
 /// What kind of picture the bytes are, by how they begin; none when they
 /// are no picture a cover can be.
-pub(super) fn picture(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn picture(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")
     } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {

@@ -206,6 +206,8 @@ pub struct SyncOutcome {
     pub contact_notice: String,
     /// The same for the books.
     pub book_notice: String,
+    /// The same for the recipes.
+    pub recipe_notice: String,
 }
 
 /// A record for the device's own storage. `value: None` means remove it.

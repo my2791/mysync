@@ -528,6 +528,7 @@ impl Session {
                 outcome.task_notice = replica.task_sync_notice(&outcome);
                 outcome.contact_notice = replica.contact_sync_notice(&outcome);
                 outcome.book_notice = replica.book_sync_notice(&outcome);
+                outcome.recipe_notice = replica.recipe_sync_notice(&outcome);
                 Ok(outcome)
             }
             Err(failure) => {

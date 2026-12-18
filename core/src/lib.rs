@@ -15,6 +15,7 @@ pub mod merge;
 pub mod notes;
 pub mod passkeys;
 pub mod protocol;
+pub mod recipes;
 pub mod replica;
 pub mod repo_update;
 pub mod reports;

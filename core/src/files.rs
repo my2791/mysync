@@ -28,9 +28,9 @@ fn invalid() -> Error {
 }
 
 /// Whether an item of this kind keeps data in chunks on the server, named
-/// by a manifest in its `data`: a file, and a photo of a book.
+/// by a manifest in its `data`: a file, and a photo of a book or of a recipe.
 pub(crate) fn holds_data(kind: &str) -> bool {
-    kind == "file" || crate::books::holds_data(kind)
+    kind == "file" || crate::books::holds_data(kind) || crate::recipes::holds_data(kind)
 }
 
 /// How the list of an upload's chunks is named, among the lists of the
