@@ -74,6 +74,10 @@ enum CoverChange: Equatable {
     case removed
 }
 
+/// A saved search of the books. The core calls it a book view; here that
+/// name is the screen of one book's.
+typealias SavedBookView = MysyncCore.BookView
+
 /// What is asked of Open Library goes out without cookies, and nothing of
 /// it is kept on this device.
 private let outside = URLSession(configuration: .ephemeral)
@@ -89,6 +93,10 @@ final class BooksModel: SyncedModel {
     @Published private(set) var counts = BookCounts(want: 0, reading: 0, read: 0, quotes: 0, binned: 0)
     /// The tags the books carry, by name.
     @Published private(set) var tags: [BookTag] = []
+    /// The genres the books are of, by name.
+    @Published private(set) var genres: [BookGenre] = []
+    /// The saved searches, by name, each with how many books it finds.
+    @Published private(set) var views: [SavedBookView] = []
     /// The books in the bin, the most recently binned first.
     @Published private(set) var bin: [Book] = []
     /// The quotes that are in the bin on their own.
@@ -105,10 +113,21 @@ final class BooksModel: SyncedModel {
         replica.book(id: id)
     }
 
-    /// The books of a shelf, or all of them without one, in the shelf's
-    /// order; with `tag`, those that carry it; with `text`, those a search finds.
-    func books(shelf: BookStatus?, tag: String = "", text: String = "") -> [Book] {
-        replica.books(shelf: shelf, tag: tag, text: text)
+    /// The books a listing asks for, in its order: those of a shelf, a
+    /// tag or a genre, those some words or a search find. None when the
+    /// search cannot be read.
+    func list(_ listing: BookListing) -> [Book] {
+        (try? replica.listBooks(listing: listing)) ?? []
+    }
+
+    func view(_ id: String) -> SavedBookView? {
+        views.first { $0.id == id }
+    }
+
+    /// A genre as the list of genres writes it, however a book writes it:
+    /// "Science Fiction" on one book is the "Science fiction" of the others.
+    func genreNamed(_ name: String) -> String {
+        replica.bookGenre(name: name) ?? name
     }
 
     /// The quotes kept out of a book, in the order they were written down.
@@ -215,6 +234,39 @@ final class BooksModel: SyncedModel {
         change { try replica.restoreQuote(id: id, now: now()) }
     }
 
+    // ----------------------------------------------------------------- views
+
+    /// Keeps a search under a name, with the order its books are shown in:
+    /// a new view without an id, which needs a name and a search. Of a view
+    /// that is there, only what is given is written, and what is nil stays
+    /// as it is now: a form says what was changed on it, so that what
+    /// another device changed meanwhile is not put back. Throws what the
+    /// core refuses, in words, such as a view with no name.
+    @discardableResult
+    func saveView(_ id: String?, name: String?, queryJson: String?, order: BookOrder?) throws -> String {
+        let saved = try replica.saveBookView(
+            id: id, name: name, queryJson: queryJson, sort: order?.sort, descending: order?.descending, now: now()
+        )
+        stored()
+        return saved
+    }
+
+    /// Shows a view's books in another order. The order is the view's own:
+    /// it goes to the other devices with it. Its name and its search stay
+    /// as they are now.
+    func reorder(_ view: SavedBookView, _ order: BookOrder) {
+        change {
+            _ = try replica.saveBookView(
+                id: view.id, name: nil, queryJson: nil, sort: order.sort, descending: order.descending, now: now()
+            )
+        }
+    }
+
+    /// Deletes a view for good. Only the view: its books are not touched.
+    func deleteView(_ id: String) {
+        change { try replica.deleteBookView(id: id, now: now()) }
+    }
+
     // ------------------------------------------------------------------ undo
 
     /// Shows what was done for a few seconds, with the way back.
@@ -304,6 +356,9 @@ final class BooksModel: SyncedModel {
         super.refresh()
         counts = replica.bookCounts()
         tags = replica.bookTags()
+        genres = replica.bookGenres()
+        // A view whose search this version cannot read is not shown.
+        views = replica.bookViews().filter { $0.queryJson != nil }
         bin = replica.bookBin()
         quoteBin = replica.quoteBin()
     }

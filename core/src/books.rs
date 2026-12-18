@@ -39,6 +39,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
+pub mod genres;
+mod search;
+
+pub use search::{Field, GenreCount, Listing, Query, SavedView, Sort, TypedView, QUERY_DEPTH};
+
 const BOOK: &str = "book";
 const QUOTE: &str = "quote";
 const COVER: &str = "cover";
@@ -46,6 +51,7 @@ const READINGS: &str = "readings";
 /// The page a book that is being read has been read to.
 const PAGE: &str = "page";
 const LANGUAGE: &str = "language";
+const GENRES: &str = "genres";
 /// The longest a language's name may be.
 const LANGUAGE_LENGTH: usize = 60;
 /// On a quote and on a cover: the id of the book it belongs to.
@@ -60,7 +66,7 @@ pub const COVER_SIDE: u32 = 480;
 
 /// Whether an item of this kind is the books app's.
 pub(crate) fn is_theirs(kind: &str) -> bool {
-    kind == BOOK || kind == QUOTE || kind == COVER
+    kind == BOOK || kind == QUOTE || kind == COVER || kind == search::VIEW
 }
 
 /// The fields of which the later value is the right one when two devices
@@ -173,6 +179,8 @@ pub struct Book {
     /// The language it is written in, as its reader names it: "Italian".
     /// Empty when not said.
     pub language: String,
+    /// What kind of book it is, in the reader's words: "Fantasy", "History".
+    pub genres: Vec<String>,
     pub tags: Vec<String>,
     /// Where it stands, worked out from its readings.
     pub status: Status,
@@ -238,6 +246,8 @@ impl Book {
             pages: number(fields, "pages"),
             isbn: string("isbn"),
             language: string(LANGUAGE),
+            // Two devices may each have given it the same genre, with their own capitals.
+            genres: genres::unique(strings(fields, GENRES)),
             tags: strings(fields, "tags"),
             status,
             rating: number(fields, "rating").and_then(|n| u8::try_from(n).ok()).filter(|n| *n <= 5),
@@ -267,10 +277,12 @@ impl Book {
             pages: self.pages,
             isbn: self.isbn.clone(),
             language: self.language.clone(),
+            genres: self.genres.clone(),
             tags: self.tags.clone(),
             rating: self.rating,
             notes: self.notes.clone(),
             readings: Some(self.readings.clone()),
+            untouched: Vec::new(),
         }
     }
 
@@ -278,6 +290,7 @@ impl Book {
     fn has(&self, words: &[String]) -> bool {
         let mut all = vec![&self.title, &self.publisher, &self.year, &self.isbn, &self.language, &self.notes];
         all.extend(&self.authors);
+        all.extend(&self.genres);
         all.extend(&self.tags);
         let all = all.into_iter().map(|text| text.to_lowercase()).collect::<Vec<_>>().join("\n");
         words.iter().all(|word| all.contains(word))
@@ -302,6 +315,8 @@ pub struct Typed {
     pub isbn: String,
     /// The language it is written in, in the reader's own words.
     pub language: String,
+    /// What kind of book it is: any words, a few of them.
+    pub genres: Vec<String>,
     pub tags: Vec<String>,
     /// One to five stars; none, or 0, for no rating.
     pub rating: Option<u8>,
@@ -309,7 +324,16 @@ pub struct Typed {
     /// Every time it was read. Without them they stay as they are, so a
     /// form that does not show them does not lose them.
     pub readings: Option<Vec<Reading>>,
+    /// The fields the form left as it found them, by name ("title",
+    /// "genres"). In a book that is there already they stay as they are
+    /// now, whatever the form holds: what another device changed while
+    /// the form was open is not put back. A new book has no use for it.
+    pub untouched: Vec<String>,
 }
+
+/// What a form of a book can leave untouched.
+pub const TYPED_FIELDS: [&str; 11] =
+    ["title", "authors", "publisher", "year", "pages", "isbn", "language", "genres", "tags", "rating", "notes"];
 
 /// The digits of an ISBN as typed, hyphens and spaces left out: ten of
 /// them, the last of which may be an X, or thirteen.
@@ -379,10 +403,13 @@ fn tidy_readings(typed: &[Reading]) -> Result<Vec<Reading>> {
 }
 
 impl Typed {
-    /// Tidied, as it is stored: no spaces around, no empty entries, nothing twice.
-    fn tidy(&self) -> Result<Typed> {
+    /// Tidied, as it is stored: no spaces around, no empty entries, nothing
+    /// twice. The fields named in `untouched` are not looked at: they are
+    /// not written either.
+    fn tidy(&self, untouched: &[String]) -> Result<Typed> {
+        let touched = |name: &str| !untouched.iter().any(|field| field == name);
         let title = one_line(&self.title);
-        if title.is_empty() {
+        if touched("title") && title.is_empty() {
             return Err(Error::Refused("a book needs a title".into()));
         }
         let mut authors: Vec<String> = Vec::new();
@@ -398,24 +425,24 @@ impl Typed {
             }
         }
         let year = self.year.trim();
-        if !(year.len() <= 4 && year.bytes().all(|b| b.is_ascii_digit())) {
+        if touched("year") && !(year.len() <= 4 && year.bytes().all(|b| b.is_ascii_digit())) {
             return Err(Error::Refused("the year a book came out is written like 1998".into()));
         }
         let pages = self.pages.filter(|pages| *pages > 0);
-        if pages.is_some_and(|pages| pages > 99_999) {
+        if touched("pages") && pages.is_some_and(|pages| pages > 99_999) {
             return Err(Error::Refused("a book has fewer than 100,000 pages".into()));
         }
-        let isbn = if self.isbn.trim().is_empty() {
+        let isbn = if !touched("isbn") || self.isbn.trim().is_empty() {
             String::new()
         } else {
             isbn_of(&self.isbn).ok_or_else(|| Error::Refused("an ISBN has 10 or 13 digits".into()))?
         };
         let language = one_line(&self.language);
-        if language.chars().count() > LANGUAGE_LENGTH {
+        if touched("language") && language.chars().count() > LANGUAGE_LENGTH {
             return Err(Error::Refused(format!("a language is named in {LANGUAGE_LENGTH} letters at most")));
         }
         let rating = self.rating.filter(|stars| *stars > 0);
-        if rating.is_some_and(|stars| stars > 5) {
+        if touched("rating") && rating.is_some_and(|stars| stars > 5) {
             return Err(Error::Refused("a book is given one to five stars".into()));
         }
         Ok(Typed {
@@ -426,32 +453,53 @@ impl Typed {
             pages,
             isbn,
             language,
+            genres: if touched("genres") { genres::typed(&self.genres)? } else { Vec::new() },
             tags,
             rating,
             notes: self.notes.trim_end().into(),
             readings: self.readings.as_deref().map(tidy_readings).transpose()?,
+            untouched: untouched.to_vec(),
         })
     }
 
+    /// Writes what was filled in over what the book holds, but for the
+    /// fields that were left untouched.
     fn write(&self, fields: &mut Fields) {
+        let touched = |name: &str| !self.untouched.iter().any(|field| field == name);
         for (name, value) in
             [("title", &self.title), ("publisher", &self.publisher), ("year", &self.year), ("isbn", &self.isbn)]
         {
-            fields.insert(name.into(), value.clone().into());
+            if touched(name) {
+                fields.insert(name.into(), value.clone().into());
+            }
         }
         // A book of before there were languages has none, and gets none
         // written until one is named: saving it changes nothing else.
-        if self.language.is_empty() {
-            fields.remove(LANGUAGE);
-        } else {
-            fields.insert(LANGUAGE.into(), self.language.clone().into());
+        if touched("language") {
+            if self.language.is_empty() {
+                fields.remove(LANGUAGE);
+            } else {
+                fields.insert(LANGUAGE.into(), self.language.clone().into());
+            }
         }
-        fields.insert("notes".into(), self.notes.clone().into());
+        // The same of genres: a list that is not there is not begun empty.
+        if touched("genres") && (!self.genres.is_empty() || fields.contains_key(GENRES)) {
+            fields.insert(GENRES.into(), self.genres.clone().into());
+        }
+        if touched("notes") {
+            fields.insert("notes".into(), self.notes.clone().into());
+        }
         // Once there, a list stays, empty or not: two devices changing it
         // at once then merge entry by entry.
-        fields.insert("authors".into(), self.authors.clone().into());
-        fields.insert("tags".into(), self.tags.clone().into());
+        for (name, list) in [("authors", &self.authors), ("tags", &self.tags)] {
+            if touched(name) {
+                fields.insert(name.into(), list.clone().into());
+            }
+        }
         for (name, value) in [("pages", self.pages), ("rating", self.rating.map(u32::from))] {
+            if !touched(name) {
+                continue;
+            }
             match value {
                 Some(value) => fields.insert(name.into(), value.into()),
                 None => fields.remove(name),
@@ -565,6 +613,7 @@ struct ExportedBook {
     pages: Option<u32>,
     isbn: String,
     language: String,
+    genres: Vec<String>,
     tags: Vec<String>,
     status: Status,
     rating: Option<u8>,
@@ -585,6 +634,20 @@ struct Exported {
     books: Vec<ExportedBook>,
     /// Quotes out of books that are no longer there.
     quotes_without_book: Vec<ExportedQuote>,
+    /// The saved searches.
+    views: Vec<ExportedView>,
+}
+
+/// A saved search as a copy of all books holds it: in words for a person,
+/// and as it is stored for whatever reads the copy back.
+#[derive(Serialize)]
+struct ExportedView {
+    id: String,
+    name: String,
+    search: String,
+    query: Option<Query>,
+    sort: Sort,
+    descending: bool,
 }
 
 fn exported_quote(quote: Quote) -> ExportedQuote {
@@ -655,15 +718,7 @@ impl Replica {
     /// without one; with `tag`, those that carry it; with `text`, those
     /// with every word of it somewhere in them. In the order of the shelf.
     pub fn books(&self, shelf: Option<Status>, tag: &str, text: &str) -> Vec<Book> {
-        let tag = clean_tag(tag);
-        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
-        let fits = |book: &Book| {
-            book.trashed_at.is_none()
-                && shelf.is_none_or(|shelf| book.status == shelf)
-                && (tag.is_empty() || book.tags.contains(&tag))
-                && book.has(&words)
-        };
-        in_order(self.every_book().into_iter().filter(fits).collect(), shelf)
+        self.list_books(&Listing { shelf, tag: tag.into(), text: text.into(), ..Listing::default() })
     }
 
     /// The books in the bin, the most recently binned first.
@@ -703,14 +758,18 @@ impl Replica {
     }
 
     /// Writes a book: a new one without `id`, else that one changed.
-    /// Fields a later version of an app may have added are kept. Says
-    /// which book it is.
+    /// Fields a later version of an app may have added are kept, and so
+    /// are those the form says it left untouched (`Typed::untouched`):
+    /// they are as they are now, not as they were when the form opened.
+    /// Says which book it is.
     pub fn save_book(&mut self, id: Option<&str>, typed: &Typed, now: i64) -> Result<String> {
         let mut fields = match id {
             Some(id) => self.book_fields(id)?,
             None => Fields::new(),
         };
-        typed.tidy()?.write(&mut fields);
+        // A new book has every field to write.
+        let untouched: &[String] = if id.is_some() { &typed.untouched } else { &[] };
+        typed.tidy(untouched)?.write(&mut fields);
         match id {
             Some(id) => self.update(id, fields, now).map(|_| id.to_string()),
             None => self.create(BOOK, fields, now),
@@ -1110,6 +1169,7 @@ impl Replica {
                 pages: book.pages,
                 isbn: book.isbn,
                 language: book.language,
+                genres: book.genres,
                 tags: book.tags,
                 status: book.status,
                 rating: book.rating,
@@ -1121,7 +1181,19 @@ impl Replica {
             .collect();
         let quotes_without_book =
             self.quotes("").into_iter().filter(|quote| quote.book_title.is_empty()).map(exported_quote).collect();
-        let exported = Exported { format: "mybooks", version: 1, books, quotes_without_book };
+        let views = self
+            .book_views()
+            .into_iter()
+            .map(|view| ExportedView {
+                id: view.id,
+                name: view.name,
+                search: view.description,
+                query: view.query,
+                sort: view.sort,
+                descending: view.descending,
+            })
+            .collect();
+        let exported = Exported { format: "mybooks", version: 1, books, quotes_without_book, views };
         // Plain structs of strings and numbers: there is nothing in them JSON cannot say.
         serde_json::to_string_pretty(&exported).unwrap_or_default() + "\n"
     }
@@ -1161,7 +1233,7 @@ const COVERS: &str = "https://covers.openlibrary.org/";
 /// What a search by words asks of every book it finds, and of the edition
 /// of it that fits the words best.
 const SEARCHED: &str = "key,title,author_name,first_publish_year,number_of_pages_median,cover_i,editions,\
-editions.title,editions.isbn,editions.publisher,editions.cover_i,editions.language";
+editions.title,editions.isbn,editions.publisher,editions.cover_i,editions.language,subject";
 /// How many books a search by words brings.
 const FOUND_AT_MOST: usize = 12;
 
@@ -1181,6 +1253,9 @@ pub struct Found {
     /// The language of that edition, by its English name: "Italian".
     /// Empty when Open Library does not say.
     pub language: String,
+    /// The few genres that Open Library's subjects for it name most
+    /// (`genres::found`); none when they name none.
+    pub genres: Vec<String>,
     /// Where its cover is, on Open Library's own server; empty when it has none.
     pub cover_url: String,
     /// The id of a book here that is the same one: the same ISBN, or the
@@ -1199,6 +1274,7 @@ impl Found {
             pages: self.pages,
             isbn: self.isbn.clone(),
             language: self.language.clone(),
+            genres: self.genres.clone(),
             ..Typed::default()
         }
     }
@@ -1336,6 +1412,11 @@ fn isbn_in(value: Option<&Value>) -> String {
     listed.iter().find(|isbn| isbn.len() == 13).or(listed.first()).map(|isbn| isbn13(isbn)).unwrap_or_default()
 }
 
+/// The texts of a list, those that are texts.
+fn strings_in(value: Option<&Value>) -> Vec<String> {
+    value.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
+}
+
 fn text_in(value: Option<&Value>) -> String {
     one_line(value.and_then(Value::as_str).unwrap_or_default())
 }
@@ -1361,6 +1442,7 @@ fn found_by_isbn(asked: &str, said: &Value) -> Option<Found> {
         isbn: isbn_of(asked.trim_start_matches("ISBN:")).map(|isbn| isbn13(&isbn)).unwrap_or_default(),
         // This answer has no word on the language: the search says it (`read_lookup`).
         language: String::new(),
+        genres: genres::found(&names("subjects")),
         // Only a picture on Open Library's own server is fetched.
         cover_url: Some(cover).filter(|cover| cover.starts_with(COVERS)).unwrap_or_default().to_string(),
         known: None,
@@ -1391,6 +1473,7 @@ fn found_by_words(doc: &Value) -> Option<Found> {
         isbn: isbn_in(of_edition("isbn")),
         // Of that edition only: the work lists every language it was put into.
         language: languages_in(of_edition("language")),
+        genres: genres::found(&strings_in(doc.get("subject"))),
         cover_url: cover.map(|cover| format!("{COVERS}b/id/{cover}-L.jpg")).unwrap_or_default(),
         known: None,
     })
@@ -1409,8 +1492,14 @@ fn read_lookup(responses: &[Response]) -> client::Result<Vec<Found>> {
         more.first().and_then(|second| read_answer(second).ok()).and_then(|books| books.into_iter().next())
     {
         match found.first_mut() {
-            Some(book) if book.language.is_empty() => book.language = searched.language,
-            Some(_) => {}
+            Some(book) => {
+                if book.language.is_empty() {
+                    book.language = searched.language;
+                }
+                if book.genres.is_empty() {
+                    book.genres = searched.genres;
+                }
+            }
             None => found.push(searched),
         }
     }
@@ -1489,10 +1578,12 @@ mod tests {
             pages: Some(341),
             isbn: "0-06-012563-2".into(),
             language: "  English ".into(),
+            genres: vec!["science  fiction".into(), "Science fiction".into(), " utopia".into()],
             tags: vec!["#SciFi".into(), "scifi".into(), "to lend".into()],
             rating: Some(5),
             notes: "Anarres and Urras.\n\n".into(),
             readings: None,
+            untouched: Vec::new(),
         };
         let id = replica.save_book(None, &filled, 10).unwrap();
         let book = replica.book(&id).unwrap();
@@ -1501,6 +1592,7 @@ mod tests {
         assert_eq!((book.publisher.as_str(), book.year.as_str(), book.pages), ("Harper & Row", "1974", Some(341)));
         assert_eq!(book.isbn, "0060125632");
         assert_eq!(book.language, "English");
+        assert_eq!(book.genres, ["Science fiction", "Utopia"]);
         assert_eq!(book.tags, ["scifi", "to-lend"]);
         assert_eq!((book.rating, book.notes.as_str()), (Some(5), "Anarres and Urras."));
         assert_eq!((book.status, book.times_read, book.unsent), (Status::Want, 0, true));
@@ -1790,6 +1882,93 @@ mod tests {
     }
 
     #[test]
+    fn a_form_left_open_does_not_undo_what_synced_meanwhile() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let first = Typed { genres: vec!["Essays".into()], notes: "Woods.".into(), ..typed("Walden") };
+        let id = a.save_book(None, &first, 1).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+
+        // A form opens here, and holds the book as it is now.
+        let form = Typed { readings: None, ..a.book(&id).unwrap().typed() };
+        // Meanwhile the other device gives the book a genre and a publisher, and this one hears of it.
+        let there =
+            Typed { genres: vec!["Essays".into(), "Nature".into()], publisher: "Ticknor".into(), ..form.clone() };
+        b.save_book(Some(&id), &there, 10).unwrap();
+        sync(&mut b, &mut server);
+        sync(&mut a, &mut server);
+        // The form changed the notes and says it left the rest alone: the rest is as it is now.
+        let untouched: Vec<String> =
+            TYPED_FIELDS.iter().filter(|field| **field != "notes").map(|f| f.to_string()).collect();
+        a.save_book(Some(&id), &Typed { notes: "Simplify.".into(), untouched: untouched.clone(), ..form.clone() }, 20)
+            .unwrap();
+        sync(&mut a, &mut server);
+        let outcome = sync(&mut b, &mut server);
+        assert!(outcome.conflicts.is_empty());
+        for replica in [&a, &b] {
+            let book = replica.book(&id).unwrap();
+            assert_eq!(book.genres, ["Essays", "Nature"]);
+            assert_eq!(
+                (book.publisher.as_str(), book.notes.as_str(), book.title.as_str()),
+                ("Ticknor", "Simplify.", "Walden")
+            );
+        }
+        // What is left alone is not looked at: only what was typed can be refused.
+        let odd =
+            Typed { title: String::new(), year: "long ago".into(), notes: "Still.".into(), untouched, ..form.clone() };
+        a.save_book(Some(&id), &odd, 21).unwrap();
+        assert_eq!((a.book(&id).unwrap().title.as_str(), a.book(&id).unwrap().notes.as_str()), ("Walden", "Still."));
+        // A form that says nothing of it writes all it holds, and a new book has nothing to leave alone.
+        a.save_book(Some(&id), &form, 22).unwrap();
+        assert_eq!(
+            (a.book(&id).unwrap().genres, a.book(&id).unwrap().publisher),
+            (vec!["Essays".to_string()], String::new())
+        );
+        let new = Typed { untouched: vec!["title".into()], ..typed("Civil Disobedience") };
+        let other = a.save_book(None, &new, 23).unwrap();
+        assert_eq!(a.book(&other).unwrap().title, "Civil Disobedience");
+    }
+
+    #[test]
+    fn a_genre_two_devices_gave_a_book_at_once_is_one_genre() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.save_book(None, &typed("Dune"), 1).unwrap();
+        for other in ["Solaris", "Foundation"] {
+            a.save_book(None, &Typed { genres: vec!["science fiction".into()], ..typed(other) }, 1).unwrap();
+        }
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+        let genre = |name: &str| Typed { genres: vec![name.into()], readings: None, ..typed("Dune") };
+        a.save_book(Some(&id), &genre("Science fiction"), 10).unwrap();
+        b.save_book(Some(&id), &genre("Science Fiction"), 11).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+        sync(&mut a, &mut server);
+        for replica in [&a, &b] {
+            // Both spellings are stored; the book is of one genre, and counts once in it.
+            assert_eq!(replica.book(&id).unwrap().genres.len(), 1);
+            let genres: Vec<(String, usize)> = replica.book_genres().into_iter().map(|g| (g.genre, g.count)).collect();
+            // It is written the way most books write it, whichever way this one does.
+            assert_eq!(genres, [("Science fiction".to_string(), 3)]);
+            let listing = Listing { genre: "SCIENCE FICTION".into(), ..Listing::default() };
+            assert_eq!(replica.list_books(&listing).len(), 3);
+            // However a genre is written, it is the one the list of genres has.
+            assert_eq!(replica.book_genre("science FICTION").as_deref(), Some("Science fiction"));
+            assert_eq!(replica.book_genre("Science"), None);
+        }
+        // More genres than a book may have, or one too long, are refused: nothing typed goes missing unseen.
+        let many = Typed { genres: (0..11).map(|n| format!("Genre {n}")).collect(), readings: None, ..typed("Dune") };
+        assert!(
+            matches!(a.save_book(Some(&id), &many, 20), Err(Error::Refused(why)) if why.starts_with("a book has 10 genres at most"))
+        );
+        let long = Typed { genres: vec!["x".repeat(41)], readings: None, ..typed("Dune") };
+        assert!(
+            matches!(a.save_book(Some(&id), &long, 20), Err(Error::Refused(why)) if why.starts_with("a genre is named in 40 letters at most"))
+        );
+        assert_eq!(a.book(&id).unwrap().genres.len(), 1);
+    }
+
+    #[test]
     fn two_devices_reading_in_a_book_at_once_merge() {
         let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
         let id = a.save_book(None, &Typed { pages: Some(500), ..typed("Anna Karenina") }, 1).unwrap();
@@ -1919,7 +2098,7 @@ mod tests {
         assert!(requests[1]
             .url
             .starts_with("https://openlibrary.org/search.json?q=isbn:9780140449136&limit=1&fields="));
-        assert!(requests[1].url.ends_with(",editions.language"));
+        assert!(requests[1].url.ends_with(",editions.language,subject"));
         assert!(lookup_requests("0-14-044913-2").unwrap()[0].url.contains("ISBN:0140449132&"));
         assert!(lookup_requests("080442957x").unwrap()[0].url.contains("ISBN:080442957X&"));
         assert_eq!(refused(lookup_requests("9780140449137")), "“9780140449137” is no ISBN: one of its digits is wrong");
@@ -1936,6 +2115,8 @@ mod tests {
             "authors": [{"url": "x", "name": "Fyodor Dostoyevsky"}, {"name": " David  McDuff"}],
             "number_of_pages": 671, "publishers": [{"name": "Penguin"}, {"name": "Other"}],
             "publish_date": "March 1, 2003",
+            "subjects": [{"name": "Crime", "url": "u"}, {"name": "Russian fiction"}, {"name": "Murder"},
+                         {"name": "Classic Literature"}, {"name": "Saint Petersburg (Russia)"}],
             "cover": {"small": "https://covers.openlibrary.org/b/id/1-S.jpg", "large": "https://covers.openlibrary.org/b/id/1-L.jpg"}}}"#;
         let found = replica.read_book_lookup(&answer(by_isbn)).unwrap();
         assert_eq!(
@@ -1948,6 +2129,7 @@ mod tests {
                 pages: Some(671),
                 isbn: "9780140449136".into(),
                 language: String::new(),
+                genres: vec!["Crime".into(), "Classics".into(), "Fiction".into()],
                 cover_url: "https://covers.openlibrary.org/b/id/1-L.jpg".into(),
                 known: None,
             }]
@@ -1958,6 +2140,7 @@ mod tests {
             status: 200,
             body: format!(
                 r#"{{"docs": [{{"title": "Преступление и наказание", "language": ["rus", "eng", "ita"],
+                    "subject": ["Psychological suspense", "Russian fiction"],
                     "editions": {{"docs": [{{"title": "Crime and Punishment", "language": {language}}}]}}}}]}}"#
             ),
         };
@@ -1977,6 +2160,15 @@ mod tests {
         );
         assert_eq!(found[0].typed().language, "");
         assert_eq!(with_language[0].typed().language, "English");
+        // The genres are those its own answer names; the search's only where it names none.
+        assert_eq!(with_language[0].typed().genres, ["Crime", "Classics", "Fiction"]);
+        assert_eq!(only_searched[0].genres, ["Thriller", "Fiction"]);
+        let bare = r#"{"ISBN:9780140449136": {"title": "T"}}"#;
+        let filled = replica.read_book_lookup(&[answer(bare)[0].clone(), searched(r#"["rus"]"#)]).unwrap();
+        assert_eq!(
+            (filled[0].title.as_str(), filled[0].genres.as_slice()),
+            ("T", ["Thriller".to_string(), "Fiction".to_string()].as_slice())
+        );
         // What it found fills in the form of a new book, and is known from then on.
         let id = replica.save_book(None, &found[0].typed(), 1).unwrap();
         assert_eq!(replica.book(&id).unwrap().isbn, "9780140449136");
@@ -1992,7 +2184,8 @@ mod tests {
              "key": "/works/OL166894W", "number_of_pages_median": 520, "title": "Преступление и наказание",
              "editions": {"numFound": 1181, "docs": [{"title": "Crime and Punishment", "cover_i": 12622046,
                "publisher": ["Standard Ebooks"], "isbn": ["0140449132", "9780140449136", "nonsense"],
-               "language": ["eng"]}]}, "language": ["rus", "eng", "fre"]},
+               "language": ["eng"]}]}, "language": ["rus", "eng", "fre"],
+             "subject": ["Crime", "Fiction, psychological", "Detective and mystery stories", "Mystery fiction"]},
             {"title": "Crime and Punishment Notes", "author_name": ["James L. Roberts"]},
             {"author_name": ["Nobody"]}]}"#;
         let found = replica.read_book_lookup(&answer(by_words)).unwrap();
@@ -2011,6 +2204,7 @@ mod tests {
         );
         assert_eq!(found[0].known.as_deref(), Some(id.as_str()), "the same ISBN");
         assert_eq!(found[0].language, "English", "the edition's, not every language of the work");
+        assert_eq!(found[0].genres, ["Mystery", "Crime", "Fiction"]);
         assert_eq!(
             found[1],
             Found {
@@ -2063,7 +2257,7 @@ mod tests {
         let mut replica = replica();
         assert_eq!(
             serde_json::from_str::<Value>(&replica.export_books_json()).unwrap(),
-            json!({ "format": "mybooks", "version": 1, "books": [], "quotesWithoutBook": [] })
+            json!({ "format": "mybooks", "version": 1, "books": [], "quotesWithoutBook": [], "views": [] })
         );
         let filled = Typed {
             authors: vec!["Frank Herbert".into()],
@@ -2072,6 +2266,7 @@ mod tests {
             pages: Some(412),
             isbn: "9780441172719".into(),
             language: "English".into(),
+            genres: vec!["Science fiction".into()],
             tags: vec!["scifi".into()],
             rating: Some(4),
             notes: "Spice.".into(),
@@ -2085,6 +2280,10 @@ mod tests {
         let quote = replica.save_quote(None, &dune, "Fear is the mind-killer.", "8", 1_700_000_000_005).unwrap();
         let binned = replica.save_book(None, &typed("Binned"), 1_700_000_000_006).unwrap();
         replica.trash_book(&binned, 1_700_000_000_007).unwrap();
+        let long = r#"{"kind":"group","op":"and","not":false,"items":[{"kind":"cond","field":"pages","cmp":"gt","not":false,"value":"400"}]}"#;
+        let view = replica
+            .save_book_view(None, &TypedView::whole("Long ones", long, Sort::Pages, true), 1_700_000_000_008)
+            .unwrap();
 
         let text = replica.export_books_json();
         assert!(text.starts_with("{\n  \"format\": \"mybooks\",\n  \"version\": 1,\n  \"books\": ["));
@@ -2102,6 +2301,7 @@ mod tests {
                     "pages": 412,
                     "isbn": "9780441172719",
                     "language": "English",
+                    "genres": ["Science fiction"],
                     "tags": ["scifi"],
                     "status": "reading",
                     "rating": 4,
@@ -2122,6 +2322,14 @@ mod tests {
                     "updated": "2023-11-14T22:13:20.003Z",
                 }],
                 "quotesWithoutBook": [],
+                "views": [{
+                    "id": view,
+                    "name": "Long ones",
+                    "search": "pages > 400",
+                    "query": serde_json::from_str::<Value>(long).unwrap(),
+                    "sort": "pages",
+                    "descending": true,
+                }],
             })
         );
     }

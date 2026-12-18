@@ -68,19 +68,24 @@ const byIsbn = {
       publish_date: 'December 31, 2002',
       number_of_pages: 480,
       cover: { large: 'https://covers.openlibrary.org/b/id/8739161-L.jpg' },
+      // What it is filed under, in the disorder Open Library has it in.
+      subjects: [{ name: 'Courtship -- Fiction' }, { name: 'Love stories' }, { name: 'Romance' }, { name: 'Classic Literature' }, { name: 'England -- Fiction' }, { name: 'Sisters' }, { name: 'Roman anglais' }, { name: 'Romance fiction' }],
     },
   },
 }
 const byWords = {
   // What an ISBN is also asked of: the search, which knows the language of that edition.
   [`isbn:${pride}`]: [
-    { title: 'Pride and Prejudice', author_name: ['Jane Austen'], language: ['fre', 'eng', 'ita'], editions: { docs: [{ title: 'Pride and Prejudice', language: ['eng'], isbn: [pride] }] } },
+    { title: 'Pride and Prejudice', author_name: ['Jane Austen'], language: ['fre', 'eng', 'ita'], subject: ['Science fiction'], editions: { docs: [{ title: 'Pride and Prejudice', language: ['eng'], isbn: [pride] }] } },
   ],
   'middlemarch eliot': [
-    { title: 'Middlemarch', author_name: ['George Eliot'], first_publish_year: 1871, number_of_pages_median: 880, language: ['eng', 'ger'], editions: { docs: [{ title: 'Middlemarch', isbn: ['0141439548', '9780141439549'], publisher: ['Penguin'], language: ['eng'] }] } },
+    { title: 'Middlemarch', author_name: ['George Eliot'], first_publish_year: 1871, number_of_pages_median: 880, language: ['eng', 'ger'], subject: ['English fiction', 'Historical fiction', 'Classic Literature', 'Married women', 'Fiction, historical', 'City and town life'], editions: { docs: [{ title: 'Middlemarch', isbn: ['0141439548', '9780141439549'], publisher: ['Penguin'], language: ['eng'] }] } },
     { title: 'Middlemarch in the Twenty-First Century', author_name: ['Karen Chase'], first_publish_year: 2006 },
   ],
 }
+// What the core makes of those subjects: the three genres they name most.
+const GENRES_OF_PRIDE = ['Romance', 'Classics', 'Fiction']
+const GENRES_OF_MIDDLEMARCH = ['Historical fiction', 'Classics', 'Fiction']
 const password = 'correct horse battery'
 const eventually = async (check, what) => {
   let last
@@ -138,7 +143,7 @@ const saved = async (page, app = 'mybooks', store = 'books') => {
 const sync = (page) => page.evaluate(() => window.mybooks.books.syncNow())
 const model = (page, call, ...args) => page.evaluate(([call, args]) => window.mybooks.books[call](...args), [call, args])
 const titles = (page) => page.locator('.books .title').allInnerTexts()
-const view = (page, name) => page.locator('.views button', { hasText: name }).click()
+const view = (page, name) => page.locator('.views button', { has: page.locator('.name', { hasText: new RegExp(`^${name}$`) }) }).click()
 // What the sidebar says is where: `{ Reading: '1', 'To read': '' }`.
 const counts = (page) =>
   page.locator('.views li:not(.label) button').evaluateAll((buttons) =>
@@ -175,7 +180,7 @@ try {
   await signIn(a.page)
   assert.equal(await a.page.locator('nav.apps a[aria-current]').innerText(), 'Books')
   await a.page.locator('.books .none', { hasText: 'Nothing is being read' }).waitFor()
-  assert.deepEqual(await counts(a.page), { Reading: '', 'To read': '', Read: '', 'All books': '', Quotes: '' })
+  assert.deepEqual(await counts(a.page), { Reading: '', 'To read': '', Read: '', 'All books': '', Quotes: '', Search: '' })
 
   // A book is looked up by its ISBN. Open Library hears the number and
   // nothing of the account: no session, no cookie, not where it came from.
@@ -186,6 +191,8 @@ try {
   await lookUp(a.page, '978-0-14-143951-8')
   // What it found says which language the book is in.
   assert.match(await a.page.locator('.found button', { hasText: 'Pride and Prejudice' }).innerText(), /Jane Austen · 2002 · Penguin Classics · English/)
+  // And what it is: the three genres its subjects name most.
+  assert.equal(await a.page.locator('.found .genres').innerText(), GENRES_OF_PRIDE.join(' · '))
   // The ISBN was asked of two places: the book, and the search, for its language.
   assert.deepEqual(asked.map((request) => request.url.replace(/&fields=.*/, '')).sort(), [
     `https://openlibrary.org/api/books?bibkeys=ISBN:${pride}&format=json&jscmd=data`,
@@ -200,6 +207,7 @@ try {
   assert.equal(await field(a.page, 'pages').inputValue(), '480')
   assert.equal(await field(a.page, 'isbn').inputValue(), pride)
   assert.equal(await field(a.page, 'language').inputValue(), 'English')
+  assert.equal(await field(a.page, 'genres').inputValue(), GENRES_OF_PRIDE.join(', '))
   // Its cover is fetched, and made small in the browser.
   await a.page.locator('dialog.bookform .preview img.cover').waitFor()
   assert.equal(asked.at(-1).url, 'https://covers.openlibrary.org/b/id/8739161-L.jpg')
@@ -213,8 +221,10 @@ try {
   assert.match(await a.page.locator('.book .facts').innerText(), /Penguin Classics · 2002 · 480 pages · English · ISBN 9780141439518/)
   assert.match(await a.page.locator('.book .info img.cover').getAttribute('src'), /^data:image\/jpeg;base64,/)
   const [book] = await model(a.page, 'books', '', '', '')
-  assert.deepEqual([book.title, book.status, book.tags, book.pages, book.language], ['Pride and Prejudice', 'want', ['classics', 'english'], 480, 'English'])
-  assert.deepEqual(await counts(a.page), { Reading: '', 'To read': '1', Read: '', 'All books': '1', Quotes: '', '#classics': '1', '#english': '1' })
+  assert.deepEqual([book.title, book.status, book.tags, book.pages, book.language, book.genres], ['Pride and Prejudice', 'want', ['classics', 'english'], 480, 'English', GENRES_OF_PRIDE])
+  assert.deepEqual(await a.page.locator('.book .tags button.genre').allInnerTexts(), GENRES_OF_PRIDE)
+  // The sidebar has its genres, by name, and its tags.
+  assert.deepEqual(await counts(a.page), { Reading: '', 'To read': '1', Read: '', 'All books': '1', Quotes: '', Search: '', Classics: '1', Fiction: '1', Romance: '1', '#classics': '1', '#english': '1' })
 
   // Reading it: the day it began, the page it is at, and a passage out of it.
   await a.page.getByRole('button', { name: 'Start reading' }).click()
@@ -256,6 +266,7 @@ try {
   assert.deepEqual([await field(a.page, 'year').inputValue(), await field(a.page, 'pages').inputValue(), await field(a.page, 'isbn').inputValue()], ['1871', '880', '9780141439549'])
   // The language of the edition that was found, not every one the work was put into.
   assert.equal(await field(a.page, 'language').inputValue(), 'English')
+  assert.equal(await field(a.page, 'genres').inputValue(), GENRES_OF_MIDDLEMARCH.join(', '))
   await field(a.page, 'language').fill('')
   await a.page.getByRole('button', { name: 'Add the book' }).click()
   await a.page.locator('.book .info .title', { hasText: 'Middlemarch' }).waitFor()
@@ -275,26 +286,215 @@ try {
   // The form offers the languages the other books are in, and takes any other.
   assert.deepEqual(await a.page.locator('dialog.bookform datalist option').evaluateAll((options) => options.map((option) => option.value)), ['English'])
   await field(a.page, 'language').fill('Italiano')
+  // And the genres the other books are of, to be had with a click; any other can be typed.
+  const choice = (name) => a.page.locator('dialog.bookform .choices button', { hasText: new RegExp(`^${name}$`) })
+  assert.deepEqual(await a.page.locator('dialog.bookform .choices button').allInnerTexts(), ['Classics', 'Fiction', 'Historical fiction', 'Romance'])
+  await choice('Romance').click()
+  await choice('Classics').click()
+  assert.deepEqual([await field(a.page, 'genres').inputValue(), await choice('Romance').getAttribute('aria-pressed')], ['Romance, Classics', 'true'])
+  await choice('Classics').click()
+  assert.equal(await field(a.page, 'genres').inputValue(), 'Romance')
+  // More genres than a book may have are refused with the reason, not dropped unseen.
+  await field(a.page, 'genres').fill('a, b, c, d, e, f, g, h, i, j, k')
+  await a.page.getByRole('button', { name: 'Add the book' }).click()
+  await a.page.locator('dialog.bookform .message', { hasText: 'a book has 10 genres at most, and here are 11' }).waitFor()
+  // Commas part them, and nothing else does.
+  await field(a.page, 'genres').fill('Romance, comedy of manners; of errors')
+  assert.equal(await choice('Romance').getAttribute('aria-pressed'), 'true')
+  await field(a.page, 'genres').fill('Romance, comedy of manners')
   await field(a.page, 'shelf').selectOption('read')
   await a.page.getByRole('button', { name: 'Add the book' }).click()
   await a.page.locator('.book .info .title', { hasText: 'Emma' }).waitFor()
   assert.equal(await standing(a.page), 'Read')
   await a.page.locator('button.up').click()
-  assert.deepEqual(await counts(a.page), { Reading: '1', 'To read': '1', Read: '1', 'All books': '3', Quotes: '1', '#classics': '1', '#english': '1' })
+  assert.deepEqual(await counts(a.page), { Reading: '1', 'To read': '1', Read: '1', 'All books': '3', Quotes: '1', Search: '', Classics: '2', 'Comedy of manners': '1', Fiction: '2', 'Historical fiction': '1', Romance: '2', '#classics': '1', '#english': '1' })
   await view(a.page, 'All books')
   assert.deepEqual(await titles(a.page), ['Emma', 'Middlemarch', 'Pride and Prejudice'])
-  await a.page.getByLabel('Search').fill('austen')
+  await a.page.getByRole('searchbox', { name: 'Search' }).fill('austen')
   assert.deepEqual(await titles(a.page), ['Emma', 'Pride and Prejudice'])
-  await a.page.getByLabel('Search').fill('italiano')
+  await a.page.getByRole('searchbox', { name: 'Search' }).fill('italiano')
   assert.deepEqual(await titles(a.page), ['Emma'])
-  await a.page.getByLabel('Search').fill('')
+  await a.page.getByRole('searchbox', { name: 'Search' }).fill('manners')
+  assert.deepEqual(await titles(a.page), ['Emma'])
+  await a.page.getByRole('searchbox', { name: 'Search' }).fill('')
+
+  // A list can be put in another order. What a book lacks, it is not sorted
+  // by: it comes last, whichever way round.
+  const order = a.page.getByLabel('Order')
+  const way = a.page.locator('.tools .way')
+  assert.deepEqual([await order.inputValue(), await way.isDisabled()], ['shelf', true])
+  await order.selectOption('pages')
+  assert.deepEqual(await titles(a.page), ['Pride and Prejudice', 'Middlemarch', 'Emma'])
+  await way.click()
+  assert.equal(await way.getAttribute('aria-label'), 'Descending: the last first')
+  assert.deepEqual(await titles(a.page), ['Middlemarch', 'Pride and Prejudice', 'Emma'])
+  await order.selectOption('year')
+  assert.deepEqual(await titles(a.page), ['Pride and Prejudice', 'Middlemarch', 'Emma'])
+  await order.selectOption('author')
+  assert.deepEqual(await titles(a.page), ['Middlemarch', 'Emma', 'Pride and Prejudice'])
+  await order.selectOption('rating')
+  assert.deepEqual(await titles(a.page), ['Pride and Prejudice', 'Emma', 'Middlemarch'])
+  await order.selectOption('title')
+  assert.deepEqual(await titles(a.page), ['Pride and Prejudice', 'Middlemarch', 'Emma'])
   await shot(a.page, 'all')
+  // Each list has its own order, and has it again when the books are opened anew.
+  await view(a.page, 'Reading')
+  assert.equal(await order.inputValue(), 'shelf')
+  await a.page.reload()
+  await a.page.locator('.sidebar').waitFor()
+  await view(a.page, 'All books')
+  assert.deepEqual([await order.inputValue(), await titles(a.page)], ['title', ['Pride and Prejudice', 'Middlemarch', 'Emma']])
+  await way.click()
+  assert.deepEqual(await titles(a.page), ['Emma', 'Middlemarch', 'Pride and Prejudice'])
+
+  // A genre lists its books.
+  await view(a.page, 'Romance')
+  assert.deepEqual(await titles(a.page), ['Emma', 'Pride and Prejudice'])
+  await a.page.locator('.books button.what', { hasText: 'Emma' }).click()
+  await a.page.locator('.book .tags button.genre', { hasText: 'Comedy of manners' }).click()
+  assert.deepEqual([await a.page.locator('.views li.selected .name').innerText(), await titles(a.page)], ['Comedy of manners', ['Emma']])
+  // However a book writes a genre, it is one genre: its link opens the list of all its books.
+  const emma = (await model(a.page, 'books', '', '', '')).find((each) => each.title === 'Emma')
+  const all = ['title', 'authors', 'publisher', 'year', 'pages', 'isbn', 'language', 'genres', 'tags', 'rating', 'notes']
+  const but = (...fields) => all.filter((field) => !fields.includes(field))
+  await model(a.page, 'saveBook', emma.id, { genres: ['ROMANCE', 'Comedy of manners'], untouched: but('genres') })
+  await a.page.locator('.books button.what', { hasText: 'Emma' }).click()
+  await a.page.locator('.book .tags button.genre', { hasText: 'ROMANCE' }).click()
+  assert.deepEqual([(await a.page.locator('.views li.selected .name').innerText()).toLowerCase(), await titles(a.page)], ['romance', ['Emma', 'Pride and Prejudice']])
+  assert.equal(await a.page.locator('.views li.selected .count').innerText(), '2')
+  // Only the genres were said: the rest of the book is as it was.
+  await model(a.page, 'saveBook', emma.id, { genres: ['Romance', 'Comedy of manners'], untouched: but('genres') })
+  assert.deepEqual([(await model(a.page, 'book', emma.id)).language, (await model(a.page, 'book', emma.id)).authors], ['Italiano', ['Jane Austen']])
+
+  // A search is put together out of lines, each on something a book has.
+  await view(a.page, 'Search')
+  const box = a.page.locator('.searchbox')
+  const words = () => box.locator('.words').innerText()
+  assert.equal(await box.locator('.searchbox-head strong').innerText(), 'New search')
+  assert.equal((await titles(a.page)).length, 3)
+  // Groups go into groups as deep as a search is read, and no deeper: the innermost offers none.
+  for (let i = 0; i < 7; i++) await box.getByRole('button', { name: '+ Group' }).first().click()
+  assert.deepEqual([await box.locator('.q-group').count(), await box.getByRole('button', { name: '+ Group' }).count(), await box.getByRole('button', { name: '+ Condition' }).count()], [8, 7, 8])
+  await box.locator('.q-group.nested > .q-head .q-remove').first().click()
+  assert.equal(await box.locator('.q-group').count(), 1)
+  await box.getByLabel('Where to look').selectOption('genre')
+  assert.deepEqual(await box.getByLabel('Genre', { exact: true }).locator('option').allInnerTexts(), ['Choose a genre…', 'Classics', 'Comedy of manners', 'Fiction', 'Historical fiction', 'Romance'])
+  await box.getByLabel('Genre', { exact: true }).selectOption('Classics')
+  assert.deepEqual([await words(), await titles(a.page)], ['genre: Classics', ['Middlemarch', 'Pride and Prejudice']])
+  await box.getByLabel('Where to look').selectOption('author')
+  await box.getByLabel('Text to find').fill('austen')
+  assert.deepEqual([await words(), await titles(a.page)], ['author: “austen”', ['Emma', 'Pride and Prejudice']])
+  await box.getByRole('button', { name: '+ Condition' }).click()
+  await box.getByLabel('Where to look').nth(1).selectOption('pages')
+  await box.getByLabel('How to compare').selectOption('gt')
+  await box.getByLabel('Number of pages').fill('400')
+  assert.deepEqual([await words(), await titles(a.page)], ['author: “austen” AND pages > 400', ['Pride and Prejudice']])
+  await box.getByRole('button', { name: 'OR', exact: true }).click()
+  assert.deepEqual([await words(), await titles(a.page)], ['author: “austen” OR pages > 400', ['Emma', 'Middlemarch', 'Pride and Prejudice']])
+  // It has an order of its own, and is saved with it under a name: a view.
+  await order.selectOption('pages')
+  assert.deepEqual(await titles(a.page), ['Pride and Prejudice', 'Middlemarch', 'Emma'])
+  assert.equal(await box.getByRole('button', { name: 'Save as view' }).isDisabled(), true)
+  await box.getByLabel('Name of the view').fill('Austen or long')
+  await shot(a.page, 'search')
+  await box.getByRole('button', { name: 'Save as view' }).click()
+  await box.waitFor({ state: 'hidden' })
+  assert.deepEqual([await a.page.locator('.views li.selected .name').innerText(), (await counts(a.page))['Austen or long']], ['Austen or long', '3'])
+  assert.equal(await a.page.locator('.saved .words').innerText(), 'author: “austen” OR pages > 400')
+  assert.deepEqual([await order.inputValue(), await titles(a.page)], ['pages', ['Pride and Prejudice', 'Middlemarch', 'Emma']])
+  // The view can be searched in, and its order changed: that is kept with it.
+  await a.page.getByRole('searchbox', { name: 'Search' }).fill('eliot')
+  assert.deepEqual(await titles(a.page), ['Middlemarch'])
+  await a.page.getByRole('searchbox', { name: 'Search' }).fill('')
+  await way.click()
+  await eventually(async () => assert.deepEqual(await titles(a.page), ['Middlemarch', 'Pride and Prejudice', 'Emma']), 'the view is the other way round')
+  // Its search is changed in the same form.
+  await a.page.getByRole('button', { name: 'Edit search' }).click()
+  assert.equal(await box.locator('.searchbox-head strong').innerText(), 'Edit view')
+  assert.equal(await box.getByLabel('Name of the view').inputValue(), 'Austen or long')
+  await box.getByRole('button', { name: 'AND', exact: true }).click()
+  assert.deepEqual(await titles(a.page), ['Pride and Prejudice'])
+  await box.getByLabel('Name of the view').fill('Long Austen')
+  await box.getByRole('button', { name: 'Save view' }).click()
+  await box.waitFor({ state: 'hidden' })
+  assert.deepEqual([(await counts(a.page))['Long Austen'], (await counts(a.page))['Austen or long']], ['1', undefined])
+  assert.deepEqual((await model(a.page, 'views')).map((each) => [each.name, each.description, each.count, each.sort, each.descending]), [['Long Austen', 'author: “austen” AND pages > 400', 1, 'pages', true]])
+  await view(a.page, 'All books')
   await saved(a.page)
 
   // A second device has it all, the cover too. The server has only ciphertext.
   const b = await device('b', booksOrigin)
   await signIn(b.page)
   await eventually(async () => assert.deepEqual(await titles(b.page), ['Pride and Prejudice']), 'the other device has the book being read')
+  // The view too, in the order it was given; a shelf's order is each browser's own.
+  await view(b.page, 'Long Austen')
+  assert.deepEqual([await b.page.getByLabel('Order').inputValue(), await b.page.locator('.tools .way').getAttribute('aria-label'), await titles(b.page)], ['pages', 'Descending: the last first', ['Pride and Prejudice']])
+  await view(b.page, 'All books')
+  assert.equal(await b.page.getByLabel('Order').inputValue(), 'shelf')
+  await view(b.page, 'Reading')
+
+  // A form that is open while another device changes the book writes what
+  // was changed in it and no more: the rest stays as the other device left it.
+  const middlemarch = (await model(a.page, 'books', '', '', '')).find((each) => each.title === 'Middlemarch')
+  await a.page.locator('.books button.what', { hasText: 'Middlemarch' }).click()
+  await a.page.getByRole('button', { name: 'Edit', exact: true }).click()
+  await model(b.page, 'saveBook', middlemarch.id, { publisher: 'Blackwood', notes: 'Written there.', untouched: all.filter((field) => !['publisher', 'notes'].includes(field)) })
+  await saved(b.page)
+  await sync(a.page)
+  await eventually(async () => assert.equal((await model(a.page, 'book', middlemarch.id)).publisher, 'Blackwood'), 'the change is here')
+  await field(a.page, 'tags').fill('victorian')
+  await field(a.page, 'notes').fill('Written here.')
+  // What both changed is said before it is written over.
+  await a.page.getByRole('button', { name: 'Save', exact: true }).click()
+  await a.page.locator('dialog.bookform .message', { hasText: 'Changed on another device while this form was open: the notes.' }).waitFor()
+  assert.equal((await model(a.page, 'book', middlemarch.id)).notes, 'Written there.')
+  await a.page.getByRole('button', { name: 'Save', exact: true }).click()
+  await a.page.locator('dialog.bookform').waitFor({ state: 'detached' })
+  const merged = await model(a.page, 'book', middlemarch.id)
+  assert.deepEqual([merged.publisher, merged.tags, merged.notes, merged.genres], ['Blackwood', ['victorian'], 'Written here.', GENRES_OF_MIDDLEMARCH])
+  // A form that is left without a word, as when the page closes, keeps what
+  // was typed, but nobody said to write over the other device: what both
+  // changed stays as that device left it, warned of or not.
+  for (const warn of [false, true]) {
+    const there = `Written there, ${warn ? 'again' : 'once more'}.`
+    // The other device has all there is before it writes: this is about the form, not about two edits at once.
+    await saved(a.page)
+    await sync(b.page)
+    await eventually(async () => assert.deepEqual((await model(b.page, 'book', middlemarch.id)).tags, ['victorian']), 'the other device is up to date')
+    await a.page.getByRole('button', { name: 'Edit', exact: true }).click()
+    await model(b.page, 'saveBook', middlemarch.id, { notes: there, untouched: all.filter((field) => field !== 'notes') })
+    await saved(b.page)
+    await sync(a.page)
+    await eventually(async () => assert.equal((await model(a.page, 'book', middlemarch.id)).notes, there), 'the notes are here')
+    await field(a.page, 'notes').fill('Typed here, and left.')
+    await field(a.page, 'year').fill(warn ? '1872' : '1871')
+    await field(a.page, 'publisher').fill(warn ? 'Blackwood and Sons' : 'Blackwood & Sons')
+    if (warn) {
+      await a.page.getByRole('button', { name: 'Save', exact: true }).click()
+      await a.page.locator('dialog.bookform .message', { hasText: 'Changed on another device while this form was open: the notes.' }).waitFor()
+    }
+    await a.page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+    await a.page.locator('dialog.bookform').waitFor({ state: 'detached' })
+    const left = await model(a.page, 'book', middlemarch.id)
+    assert.deepEqual([left.notes, left.year, left.publisher, left.tags], [there, warn ? '1872' : '1871', warn ? 'Blackwood and Sons' : 'Blackwood & Sons', ['victorian']])
+  }
+  await a.page.locator('button.up').click()
+  // The same of a view: renamed here while its search was changed there, it has the new name and the new search.
+  await view(a.page, 'Long Austen')
+  await a.page.getByRole('button', { name: 'Edit search' }).click()
+  const [long] = await model(b.page, 'views')
+  long.query.items[1].value = '300'
+  await model(b.page, 'saveView', long.id, { query: long.query })
+  await saved(b.page)
+  await sync(a.page)
+  await eventually(async () => assert.equal((await model(a.page, 'views'))[0].description, 'author: “austen” AND pages > 300'), 'the search is here')
+  await a.page.locator('.searchbox').getByLabel('Name of the view').fill('Austen, long')
+  await a.page.locator('.searchbox').getByRole('button', { name: 'Save view' }).click()
+  await a.page.locator('.searchbox').waitFor({ state: 'hidden' })
+  assert.deepEqual((await model(a.page, 'views')).map((each) => [each.name, each.description, each.sort, each.descending]), [['Austen, long', 'author: “austen” AND pages > 300', 'pages', true]])
+  await view(a.page, 'All books')
+  await saved(a.page)
+  await sync(b.page)
   await b.page.locator('.books img.cover').waitFor()
   await b.page.locator('.books button.what').click()
   await b.page.locator('.book .quotes blockquote', { hasText: 'a truth universally acknowledged' }).waitFor()
@@ -355,7 +555,7 @@ try {
   // The quotes of every book are in one place, and can be searched.
   await view(a.page, 'Quotes')
   assert.equal(await a.page.locator('.quotes.all blockquote').count(), 2)
-  await a.page.getByLabel('Search').fill('knew myself')
+  await a.page.getByRole('searchbox', { name: 'Search' }).fill('knew myself')
   assert.deepEqual(await a.page.locator('.quotes.all blockquote').allInnerTexts(), ['Till this moment I never knew myself.'])
   await a.page.locator('.quotes.all button.source').click()
   assert.equal(await a.page.locator('.book .info .title').innerText(), 'Pride and Prejudice')
@@ -398,7 +598,19 @@ try {
 
   // The export has every book, readable without mysync.
   const exported = JSON.parse(await model(a.page, 'exportJson'))
-  assert.deepEqual([exported.format, exported.version, exported.books.map((each) => [each.title, each.status, each.language])], ['mybooks', 1, [['Emma', 'read', 'Italiano'], ['Middlemarch', 'want', '']]])
+  assert.deepEqual([exported.format, exported.version, exported.books.map((each) => [each.title, each.status, each.language, each.genres])], ['mybooks', 1, [['Emma', 'read', 'Italiano', ['Romance', 'Comedy of manners']], ['Middlemarch', 'want', '', GENRES_OF_MIDDLEMARCH]]])
+  assert.deepEqual(exported.views.map((each) => [each.name, each.search, each.sort, each.descending]), [['Austen, long', 'author: “austen” AND pages > 300', 'pages', true]])
+
+  // A view is deleted; the books are not.
+  await view(a.page, 'Austen, long')
+  await a.page.locator('.books .none', { hasText: 'No book fits this view.' }).waitFor()
+  await a.page.getByRole('button', { name: 'Edit search' }).click()
+  await a.page.getByRole('button', { name: 'Delete view' }).click()
+  await eventually(async () => assert.equal((await counts(a.page))['Austen, long'], undefined), 'the view is gone')
+  assert.deepEqual([await a.page.locator('.views li.selected .name').innerText(), await titles(a.page)], ['All books', ['Emma', 'Middlemarch']])
+  await saved(a.page)
+  await sync(b.page)
+  await eventually(async () => assert.equal((await counts(b.page))['Austen, long'], undefined), 'the view is gone from the other device')
 
   // A narrow screen shows the shelves or the books, one at a time.
   await b.page.setViewportSize({ width: 390, height: 780 })
@@ -424,7 +636,7 @@ try {
   assert.match(question, /1 change to your books/)
   await b.context.setOffline(false)
   await leaving.close()
-  await eventually(async () => assert.deepEqual(await b.page.evaluate(async () => [(await indexedDB.databases()).length, Object.keys(JSON.parse(localStorage.getItem('mysync.session'))).sort()]), [0, ['server', 'username']]), 'nothing of the account is left')
+  await eventually(async () => assert.deepEqual(await b.page.evaluate(async () => [(await indexedDB.databases()).length, Object.keys(JSON.parse(localStorage.getItem('mysync.session'))).sort(), localStorage.getItem('mysync.books.orders')]), [0, ['server', 'username'], null]), 'nothing of the account is left')
 
   console.log('books e2e: all checks passed')
 } finally {

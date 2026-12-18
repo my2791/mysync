@@ -3,7 +3,7 @@
 // looked up at Open Library, straight from this browser and only when the
 // user asks: the core writes the question and reads the answer.
 
-import { book_cover_limit, book_cover_side, book_lookup_requests } from '../core/mysync_core.js'
+import { book_cover_limit, book_cover_side, book_lookup_requests, book_query_depth, describe_book_query } from '../core/mysync_core.js'
 import { core } from '../api.js'
 import { Synced } from '../sync.js'
 import { today } from '../tasks/tasks.js'
@@ -13,6 +13,20 @@ const COVERS = 'https://covers.openlibrary.org/'
 
 /** The shelves, as the core names them and as the screen does. */
 export const SHELVES = [['reading', 'Reading'], ['want', 'To read'], ['read', 'Read']]
+
+/** The orders a list of books can be in, as the core names them and as the screen does. */
+export const SORTS = [
+  ['shelf', 'As shelved'], ['title', 'Title'], ['author', 'Author'], ['year', 'Year'], ['pages', 'Pages'],
+  ['rating', 'Rating'], ['added', 'Date added'], ['finished', 'Date finished'],
+]
+
+/** How deep a search of the books goes at most: its outermost group is at 0, and nothing in it is deeper than this. */
+export const bookQueryDepth = () => book_query_depth()
+
+/** What a search of the books says in words, and whether it says anything yet: `{ description, blank }`. */
+export function describeBookQuery(query) {
+  return JSON.parse(describe_book_query(JSON.stringify(query)))
+}
 
 /**
  * Makes a picture a cover: no longer than the core's side, a JPEG light
@@ -71,6 +85,57 @@ export class Books extends Synced {
     return JSON.parse(this.replica.books(shelf, tag, text))
   }
 
+  /**
+   * The books that are not in the bin and fit `listing`, in its order:
+   * `{ shelf, tag, genre, text, query, sort, descending }`, each of them
+   * optional. `query` is a search as the form in query.js makes one, and
+   * `sort` one of `SORTS`.
+   */
+  list(listing) {
+    return JSON.parse(core(() => this.replica.list_books(JSON.stringify(listing))))
+  }
+
+  /** The genres the books are of, by name: `[{ genre, count }]`. */
+  genres() {
+    return JSON.parse(this.replica.book_genres())
+  }
+
+  /**
+   * A genre as the list of genres writes it, however it is written here:
+   * "science FICTION" is "Science fiction". Nothing when no book is of it.
+   */
+  genreNamed(name) {
+    return this.replica.book_genre(name) ?? null
+  }
+
+  /**
+   * The saved searches, by name: `[{ id, name, query, description, count,
+   * sort, descending }]`. One whose search this version cannot read is
+   * left out, rather than shown as a view of every book.
+   */
+  views() {
+    return JSON.parse(this.replica.book_views()).filter((view) => view.query)
+  }
+
+  /**
+   * Saves a search under a name, with the order its books are shown in:
+   * `view` is `{ name, query, sort, descending }`. A new view, without
+   * `id`, needs a name and a search; of one that is there, what `view`
+   * leaves out stays as it is now, so a form says only what it changed.
+   * Says which view it is.
+   */
+  saveView(id, view) {
+    const saved = core(() => this.replica.save_book_view(id || '', JSON.stringify(view), Date.now()))
+    this.changed()
+    return saved
+  }
+
+  /** Deletes a view for good; the books it shows are not touched. */
+  deleteView(id) {
+    core(() => this.replica.delete_book_view(id, Date.now()))
+    this.changed()
+  }
+
   bin() {
     return JSON.parse(this.replica.book_bin())
   }
@@ -87,8 +152,10 @@ export class Books extends Synced {
 
   /**
    * Writes a book, a new one without `id`; `typed` is `{ title, authors,
-   * publisher, year, pages, isbn, language, tags, rating, notes, readings }`, and
-   * without `readings` they stay as they are. Says which book it is.
+   * publisher, year, pages, isbn, language, genres, tags, rating, notes, readings,
+   * untouched }`. Without `readings` they stay as they are, and so do the
+   * fields `untouched` names: those the form left as it found them, which
+   * another device may have changed since. Says which book it is.
    */
   saveBook(id, typed) {
     const saved = core(() => this.replica.save_book(id || '', JSON.stringify(typed), Date.now()))
@@ -209,8 +276,8 @@ export class Books extends Synced {
 
   /**
    * Asks Open Library for what was typed, an ISBN or some words of a
-   * title: `[{ title, authors, publisher, year, pages, isbn, language, coverUrl,
-   * known }]`, `known` being the id of a book here that is the same one.
+   * title: `[{ title, authors, publisher, year, pages, isbn, language, genres,
+   * coverUrl, known }]`, `known` being the id of a book here that is the same one.
    * Fails with the reason in words.
    */
   async lookUp(typed) {

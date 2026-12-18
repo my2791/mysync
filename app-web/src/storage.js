@@ -87,6 +87,25 @@ export function saveRepoCache(sealed) {
 }
 export const forgetRepoCache = () => localStorage.removeItem(REPOS)
 
+// The order each list of books was last put in, so that it is in it again
+// when the books are opened. It names orders and no book.
+const BOOK_ORDERS = 'mysync.books.orders'
+export function loadBookOrders() {
+  try {
+    return JSON.parse(localStorage.getItem(BOOK_ORDERS)) || {}
+  } catch {
+    return {}
+  }
+}
+export function saveBookOrders(orders) {
+  try {
+    localStorage.setItem(BOOK_ORDERS, JSON.stringify(orders))
+  } catch {
+    // No room for it: the order holds until the page is closed.
+  }
+}
+export const forgetBookOrders = () => localStorage.removeItem(BOOK_ORDERS)
+
 /** Calls `changed` when an app on another page of the site syncs. */
 export function watchSynced(changed) {
   addEventListener('storage', (event) => {

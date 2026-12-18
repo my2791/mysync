@@ -1003,6 +1003,113 @@ impl From<BookStatus> for books::Status {
     }
 }
 
+/// The order books are listed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum BookSort {
+    /// As the shelf has them.
+    Shelf,
+    Title,
+    /// By the family name of the first author.
+    Author,
+    Year,
+    Pages,
+    Rating,
+    /// By when the book was added.
+    Added,
+    /// By the day it was last finished.
+    Finished,
+}
+
+impl From<books::Sort> for BookSort {
+    fn from(sort: books::Sort) -> BookSort {
+        match sort {
+            books::Sort::Shelf => BookSort::Shelf,
+            books::Sort::Title => BookSort::Title,
+            books::Sort::Author => BookSort::Author,
+            books::Sort::Year => BookSort::Year,
+            books::Sort::Pages => BookSort::Pages,
+            books::Sort::Rating => BookSort::Rating,
+            books::Sort::Added => BookSort::Added,
+            books::Sort::Finished => BookSort::Finished,
+        }
+    }
+}
+
+impl From<BookSort> for books::Sort {
+    fn from(sort: BookSort) -> books::Sort {
+        match sort {
+            BookSort::Shelf => books::Sort::Shelf,
+            BookSort::Title => books::Sort::Title,
+            BookSort::Author => books::Sort::Author,
+            BookSort::Year => books::Sort::Year,
+            BookSort::Pages => books::Sort::Pages,
+            BookSort::Rating => books::Sort::Rating,
+            BookSort::Added => books::Sort::Added,
+            BookSort::Finished => books::Sort::Finished,
+        }
+    }
+}
+
+/// Which books to list, and in which order. Without anything set: every
+/// book, in the order of the shelf.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BookListing {
+    /// Those of a shelf; all of them without one.
+    pub shelf: Option<BookStatus>,
+    /// Those that carry this tag, where one is named.
+    pub tag: String,
+    /// Those of this genre, where one is named.
+    pub genre: String,
+    /// Those with every word of this somewhere in them.
+    pub text: String,
+    /// Those a search finds: the search as JSON (`describe_book_query`).
+    pub query_json: Option<String>,
+    pub sort: BookSort,
+    /// The other way round: Z to A, the most pages first.
+    pub descending: bool,
+}
+
+/// A genre, and how many books are of it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct BookGenre {
+    pub genre: String,
+    pub count: u32,
+}
+
+/// A saved search of the books. `query_json` is missing when what was
+/// stored cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct BookView {
+    pub id: String,
+    pub name: String,
+    pub query_json: Option<String>,
+    /// The search in words.
+    pub description: String,
+    /// How many books it finds.
+    pub count: u32,
+    /// The order its books are shown in.
+    pub sort: BookSort,
+    pub descending: bool,
+}
+
+fn book_query(json: &str) -> Result<books::Query> {
+    books::Query::parse(json).ok_or_else(|| invalid("not a search"))
+}
+
+/// How deep a search of the books goes at most: its outermost group is at
+/// 0, and nothing in it is deeper than this.
+#[uniffi::export]
+pub fn book_query_depth() -> u32 {
+    books::QUERY_DEPTH as u32
+}
+
+/// A search of the books in words, and whether it says anything yet.
+#[uniffi::export]
+pub fn describe_book_query(query_json: String) -> Result<QueryInfo> {
+    let query = book_query(&query_json)?;
+    Ok(QueryInfo { description: query.describe(), blank: query.is_blank() })
+}
+
 /// One time a book was read, or is being read. A day is written `2026-03-31`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct BookReading {
@@ -1048,6 +1155,8 @@ pub struct Book {
     pub isbn: String,
     /// The language it is written in, as its reader names it; empty when not said.
     pub language: String,
+    /// What kind of book it is, in the reader's words.
+    pub genres: Vec<String>,
     pub tags: Vec<String>,
     /// Where it stands, worked out from its readings.
     pub status: BookStatus,
@@ -1090,6 +1199,7 @@ impl From<books::Book> for Book {
             pages: book.pages,
             isbn: book.isbn,
             language: book.language,
+            genres: book.genres,
             tags: book.tags,
             status: book.status.into(),
             rating: book.rating,
@@ -1126,12 +1236,18 @@ pub struct TypedBook {
     pub isbn: String,
     /// The language it is written in, in the reader's own words.
     pub language: String,
+    /// What kind of book it is: any words, a few of them.
+    pub genres: Vec<String>,
     pub tags: Vec<String>,
     /// One to five stars; none for no rating.
     pub rating: Option<u8>,
     pub notes: String,
     /// Every time it was read. Without them they stay as they are.
     pub readings: Option<Vec<BookReading>>,
+    /// The fields the form left as it found them, by name ("title",
+    /// "genres"): in a book that is there already they stay as they are
+    /// now, whatever another device made of them while the form was open.
+    pub untouched: Vec<String>,
 }
 
 impl From<TypedBook> for books::Typed {
@@ -1144,10 +1260,12 @@ impl From<TypedBook> for books::Typed {
             pages: typed.pages,
             isbn: typed.isbn,
             language: typed.language,
+            genres: typed.genres,
             tags: typed.tags,
             rating: typed.rating,
             notes: typed.notes,
             readings: typed.readings.map(readings),
+            untouched: typed.untouched,
         }
     }
 }
@@ -1230,6 +1348,9 @@ pub struct FoundBook {
     /// The language of that edition, by its English name; empty when Open
     /// Library does not say.
     pub language: String,
+    /// The few genres Open Library's subjects for it name most; none when
+    /// they name none.
+    pub genres: Vec<String>,
     /// Where its cover is, on Open Library's own server; empty when it has none.
     pub cover_url: String,
     /// The id of a book here that is the same one.
@@ -2093,6 +2214,71 @@ impl Replica {
         all_books(lock(&self.0).books(shelf.map(books::Status::from), &tag, &text))
     }
 
+    /// The books that are not in the bin and fit the listing, in its order.
+    pub fn list_books(&self, listing: BookListing) -> Result<Vec<Book>> {
+        let listing = books::Listing {
+            shelf: listing.shelf.map(books::Status::from),
+            tag: listing.tag,
+            genre: listing.genre,
+            text: listing.text,
+            query: listing.query_json.as_deref().map(book_query).transpose()?,
+            sort: listing.sort.into(),
+            descending: listing.descending,
+        };
+        Ok(all_books(lock(&self.0).list_books(&listing)))
+    }
+
+    /// The genres the books are of, by name, each with how many are of it.
+    pub fn book_genres(&self) -> Vec<BookGenre> {
+        let genres = lock(&self.0).book_genres();
+        genres.into_iter().map(|genre| BookGenre { genre: genre.genre, count: genre.count as u32 }).collect()
+    }
+
+    /// The saved searches of the books, by name.
+    pub fn book_views(&self) -> Vec<BookView> {
+        let views = lock(&self.0).book_views();
+        views
+            .into_iter()
+            .map(|view| BookView {
+                id: view.id,
+                name: view.name,
+                query_json: view.query.and_then(|query| serde_json::to_string(&query).ok()),
+                description: view.description,
+                count: view.count as u32,
+                sort: view.sort.into(),
+                descending: view.descending,
+            })
+            .collect()
+    }
+
+    /// Saves a search under a name, with the order its books are shown in;
+    /// a new view when `id` is missing, which needs a name and a search.
+    /// Of a view that is there already, what is missing here stays as it
+    /// is now: a form says only what it changed. Gives back the view's id.
+    pub fn save_book_view(
+        &self,
+        id: Option<String>,
+        name: Option<String>,
+        query_json: Option<String>,
+        sort: Option<BookSort>,
+        descending: Option<bool>,
+        now: i64,
+    ) -> Result<String> {
+        let typed = books::TypedView { name, query: query_json, sort: sort.map(Into::into), descending };
+        Ok(lock(&self.0).save_book_view(id.as_deref(), &typed, now)?)
+    }
+
+    /// A genre as the list of genres writes it, however it is written
+    /// here; none when no book is of it.
+    pub fn book_genre(&self, name: String) -> Option<String> {
+        lock(&self.0).book_genre(&name)
+    }
+
+    /// Deletes a view for good; the books it shows are not touched.
+    pub fn delete_book_view(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).delete_book_view(&id, now)?)
+    }
+
     /// The books in the bin, the most recently binned first.
     pub fn book_bin(&self) -> Vec<Book> {
         all_books(lock(&self.0).book_bin())
@@ -2228,6 +2414,7 @@ impl Replica {
                 pages: book.pages,
                 isbn: book.isbn,
                 language: book.language,
+                genres: book.genres,
                 cover_url: book.cover_url,
                 known: book.known,
             })

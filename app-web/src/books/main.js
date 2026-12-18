@@ -2,12 +2,13 @@ import { signIn } from '../account.js'
 import { signInForm } from '../account-forms.js'
 import { h } from '../dom.js'
 import { accountSetting, appMenu } from '../menu.js'
+import { createQueryBuilder } from '../query.js'
 import { leaveSignedOut, openStored, show, showTakenOver, startApp, statusButton } from '../shell.js'
-import { saveSession, setUnsent } from '../storage.js'
+import { loadBookOrders, saveBookOrders, saveSession, setUnsent } from '../storage.js'
 import { claimTab, releaseTab } from '../tab.js'
 import { dayText, today } from '../tasks/tasks.js'
 import { updateNotice } from '../update.js'
-import { Books, SHELVES, coverOf, coverUrl } from './books.js'
+import { Books, SHELVES, SORTS, bookQueryDepth, coverOf, coverUrl, describeBookQuery } from './books.js'
 
 function showSignIn(last, notice = '') {
   show(signInForm({
@@ -47,12 +48,42 @@ function readingText(reading) {
 }
 const splitNames = (text) => text.split(/[,;\n]/).map((name) => name.trim()).filter(Boolean)
 const splitTags = (text) => text.split(/[\s,]+/).filter(Boolean)
+/** Genres have commas between them and nothing else, here as on the phone: "History; politics" is one. */
+const splitGenres = (text) => text.split(',').map((name) => name.trim()).filter(Boolean)
+/** What a form of a book holds, as the core names each and as a sentence does. */
+const BOOK_FIELDS = [
+  ['title', 'the title'], ['authors', 'the authors'], ['publisher', 'the publisher'], ['year', 'the year'], ['pages', 'the pages'], ['isbn', 'the ISBN'],
+  ['language', 'the language'], ['genres', 'the genres'], ['tags', 'the tags'], ['rating', 'the rating'], ['notes', 'the notes'],
+]
+const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+/** What to say when a form and another device changed the same things; `what` names them. */
+const changedElsewhere = (what) =>
+  `Changed on another device while this form was open: ${what.join(', ')}. Save again to keep what is here, or close the form to keep what is there.`
+
+/** What a line of a search can look at, as the core names it and as the screen does. */
+const FIELDS = [
+  ['any', 'Anywhere'], ['title', 'Title'], ['author', 'Author'], ['genre', 'Genre'], ['tag', 'Tag'], ['shelf', 'Shelf'], ['language', 'Language'],
+  ['publisher', 'Publisher'], ['notes', 'Notes'], ['year', 'Year'], ['pages', 'Pages'], ['rating', 'Stars'], ['timesread', 'Times read'],
+]
+/** The fields that compare a number, each with what the number is. */
+const COUNTS = { year: 'Year', pages: 'Number of pages', rating: 'Number of stars', timesread: 'Number of times read' }
+const AS_SHELVED = { sort: 'shelf', descending: false }
 
 async function openBooks(session) {
   const { records, model: books } = await openStored(Books, session, 'mybooks', 'books')
 
-  /** What the pane lists: a shelf (`{ shelf }`, '' being all books), a tag (`{ tag }`), 'quotes' or 'bin'. */
+  /**
+   * What the pane lists: a shelf (`{ shelf }`, '' being all books), a tag
+   * (`{ tag }`), a genre (`{ genre }`), a saved search (`{ saved }`, its
+   * id), 'search' (one that is being put together), 'quotes' or 'bin'.
+   */
   let view = { shelf: 'reading' }
+  /** While the search of the saved view that is listed is being changed: the view as the form found it. */
+  let changing = null
+  /** The order each list was last put in, by `place()`; a saved view keeps its own. */
+  let orders = loadBookOrders()
+  /** The order of a search that is not saved yet. */
+  let searchOrder = AS_SHELVED
   /** The id of the book the pane shows in place of the list, if one is open. */
   let openId = null
   /** While a book is being written: `{ changed, close }`. */
@@ -74,7 +105,42 @@ async function openBooks(session) {
   const deleteButton = h('button.danger', { type: 'button', onclick: () => trash(openId) }, 'Delete')
   const emptyBinButton = h('button.danger', { type: 'button', onclick: () => emptyBin() }, 'Empty bin')
   const find = h('input.find', { type: 'search', name: 'find', placeholder: 'Search', 'aria-label': 'Search', autocomplete: 'off', oninput: () => renderList() })
+  const sortSelect = h('select', { name: 'sort', 'aria-label': 'Order', onchange: () => setOrder({ ...order(), sort: sortSelect.value }) },
+    SORTS.map(([sort, name]) => h('option', { value: sort }, name)))
+  const sortWay = h('button.way', { type: 'button', onclick: () => setOrder({ ...order(), descending: !order().descending }) })
+  const tools = h('div.tools', {}, find, sortSelect, sortWay)
   const items = h('ul.books')
+
+  // The search: the same form as the notes have, over what a book has.
+  const builder = createQueryBuilder({
+    fields: FIELDS,
+    counts: COUNTS,
+    choices: {
+      genre: { label: 'Genre', choose: 'Choose a genre…', none: 'No genres yet', options: () => books.genres().map(({ genre }) => [genre, genre]) },
+      tag: { label: 'Tag', choose: 'Choose a tag…', none: 'No tags yet', options: () => books.tags().map(({ tag }) => [tag, `#${tag}`]) },
+      shelf: { label: 'Shelf', choose: 'Choose a shelf…', none: 'No shelves', options: () => SHELVES },
+    },
+    things: 'books',
+    depth: bookQueryDepth(),
+    onChange: () => { renderSearch(); renderList() },
+  })
+  const searchTitle = h('strong')
+  const searchWords = h('p.hint.words')
+  const viewNameInput = h('input', { type: 'text', name: 'view', placeholder: 'Name of the view', 'aria-label': 'Name of the view', autocomplete: 'off', maxlength: '60', oninput: () => renderSearch(), onkeydown: (event) => { if (event.key === 'Enter') saveView() } })
+  const saveViewButton = h('button.primary', { type: 'button', onclick: () => saveView() }, 'Save as view')
+  const deleteViewButton = h('button.danger', { type: 'button', onclick: () => deleteView() }, 'Delete view')
+  const searchMessage = h('p.message', { role: 'status' })
+  const searchBox = h('section.searchbox', { 'aria-label': 'Search' },
+    h('div.searchbox-head', {}, searchTitle, h('span.spacer'), h('button.q-remove', { type: 'button', 'aria-label': 'Close the search', title: 'Close the search', onclick: () => closeSearch() }, '×')),
+    builder.element,
+    searchWords,
+    h('div.searchbox-save', {}, viewNameInput, saveViewButton),
+    searchMessage,
+    deleteViewButton,
+  )
+  // A saved view says what it looks for, with the way to change that.
+  const savedWords = h('span.words')
+  const savedLine = h('p.saved', {}, savedWords, h('button.link', { type: 'button', onclick: () => changeView() }, 'Edit search'))
 
   // The open book. What can be typed in stays in place while the rest is
   // drawn again, so that a sync does not take the words from under the keys.
@@ -104,7 +170,7 @@ async function openBooks(session) {
       deleteButton,
       emptyBinButton,
     ),
-    h('div.sheet', {}, find, items, detail),
+    h('div.sheet', {}, searchBox, savedLine, tools, items, detail),
   )
   const shell = h('div.shell', { 'data-open': 'note' },
     h('aside.sidebar', {},
@@ -118,7 +184,44 @@ async function openBooks(session) {
   )
 
   const sameView = (a, b) => JSON.stringify(a) === JSON.stringify(b)
-  const viewName = () => (view === 'quotes' ? 'Quotes' : view === 'bin' ? 'Bin' : 'tag' in view ? `#${view.tag}` : shelfName(view.shelf))
+  /** The saved view that is listed, if one is. */
+  const savedView = () => (view?.saved ? books.views().find(({ id }) => id === view.saved) : null)
+  /** Whether the pane shows the form a search is put together in. */
+  const searching = () => view === 'search' || !!changing
+  const viewName = () =>
+    view === 'quotes' ? 'Quotes'
+      : view === 'bin' ? 'Bin'
+      : view === 'search' ? 'Search'
+      : 'tag' in view ? `#${view.tag}`
+      : 'genre' in view ? view.genre
+      : 'saved' in view ? savedView()?.name || 'View'
+      : shelfName(view.shelf)
+
+  /** What the order of the listed books is remembered under. */
+  const place = () => ('tag' in view ? 'tag' : 'genre' in view ? 'genre' : view.shelf || 'all')
+  /** The order the listed books are in: `{ sort, descending }`. */
+  function order() {
+    if (view === 'search') return searchOrder
+    if (view?.saved) {
+      const saved = savedView()
+      return saved ? { sort: saved.sort, descending: saved.descending } : AS_SHELVED
+    }
+    return orders[place()] || AS_SHELVED
+  }
+
+  /** Puts the listed books in another order. A saved view keeps it with its search, on every device. */
+  function setOrder(next) {
+    if (view === 'search') searchOrder = next
+    else if (view?.saved) {
+      // Only the order is said: the view's name and search stay as they are now.
+      if (savedView()) attempt(() => books.saveView(view.saved, next))
+      return
+    } else {
+      orders = { ...orders, [place()]: next }
+      saveBookOrders(orders)
+    }
+    renderList()
+  }
 
   function renderViews() {
     const counts = books.counts()
@@ -126,10 +229,17 @@ async function openBooks(session) {
       h('li', { class: sameView(view, target) ? 'selected' : '' },
         h('button', { type: 'button', onclick: () => open(target) }, h('span.name', {}, name), h('span.count', {}, count || '')))
     const tags = books.tags()
+    const genres = books.genres()
+    const saved = books.views()
     views.replaceChildren(
       ...SHELVES.map(([shelf, name]) => entry({ shelf }, name, counts[shelf])),
       entry({ shelf: '' }, 'All books', counts.want + counts.reading + counts.read),
       entry('quotes', 'Quotes', counts.quotes),
+      entry('search', 'Search', ''),
+      ...(saved.length ? [h('li.label', {}, 'Views')] : []),
+      ...saved.map(({ id, name, count }) => entry({ saved: id }, name, count)),
+      ...(genres.length ? [h('li.label', {}, 'Genres')] : []),
+      ...genres.map(({ genre, count }) => entry({ genre }, genre, count)),
       ...(tags.length ? [h('li.label', {}, 'Tags')] : []),
       ...tags.map(({ tag, count }) => entry({ tag }, `#${tag}`, count)),
       ...(counts.binned ? [entry('bin', 'Bin', counts.binned)] : []),
@@ -164,7 +274,9 @@ async function openBooks(session) {
           book.authors.length > 0 && h('span.by', {}, book.authors.join(', ')),
           h('span.meta', {}, book.unsent && h('span.unsent', { title: 'Not yet on the server' }, '● '), meta.join(' · ')),
           book.rating && h('span.stars', { role: 'img', 'aria-label': `${book.rating} of 5 stars` }, stars(book.rating)),
-          book.tags.length > 0 && h('span.tags', {}, book.tags.map((tag) => h('span.tag', {}, `#${tag}`))),
+          book.genres.length + book.tags.length > 0 && h('span.tags', {},
+            book.genres.map((genre) => h('span.tag.genre', {}, genre)),
+            book.tags.map((tag) => h('span.tag', {}, `#${tag}`))),
         ),
       ),
     )
@@ -208,10 +320,22 @@ async function openBooks(session) {
       rows = books.quotes(text).map((quote) => quoteRow(quote, { withBook: true }))
       if (!rows.length) rows.push(h('li.none', {}, books.fetching ? fetchingText : text.trim() ? 'No quote with that in it.' : 'No quotes yet. Open a book to keep a passage out of it.'))
     } else {
-      const found = 'tag' in view ? books.books('', view.tag, text) : books.books(view.shelf, '', text)
-      rows = found.map((book) => row(book, { where: 'tag' in view || !view.shelf }))
+      const { sort, descending } = order()
+      // What is being put together is what is looked for, also while it changes a saved view.
+      const query = searching() ? builder.query : savedView()?.query
+      const asked = view === 'search' ? { query } : 'saved' in view ? { query, text } : { ...view, text }
+      const found = books.list({ ...asked, sort, descending })
+      rows = found.map((book) => row(book, { where: !view.shelf }))
+      sortSelect.value = sort
+      // A shelf's own order has one way only.
+      sortWay.disabled = sort === 'shelf'
+      sortWay.textContent = descending && sort !== 'shelf' ? '↓' : '↑'
+      sortWay.setAttribute('aria-label', descending && sort !== 'shelf' ? 'Descending: the last first' : 'Ascending: the first first')
+      sortWay.title = sortWay.getAttribute('aria-label')
       if (!rows.length) {
-        const nothing = text.trim() ? 'No book with that in it here.'
+        const nothing = searching() ? 'No book fits this search.'
+          : text.trim() ? 'No book with that in it here.'
+          : 'saved' in view ? 'No book fits this view.'
           : view.shelf === 'reading' ? 'Nothing is being read. Start a book from “To read”, or add one.'
           : view.shelf === 'want' ? 'Nothing is waiting to be read.'
           : view.shelf === 'read' ? 'Nothing has been read yet.'
@@ -227,6 +351,10 @@ async function openBooks(session) {
     const book = books.book(openId)
     if (!book) return
     const facts = [book.publisher, book.year, book.pages && howMany(book.pages, 'page'), book.language, book.isbn && `ISBN ${book.isbn}`].filter(Boolean)
+    const chips = [
+      ...book.genres.map((genre) => h('button.tag.genre', { type: 'button', title: `Every book of the genre ${genre}`, onclick: () => open({ genre }) }, genre)),
+      ...book.tags.map((tag) => h('button.tag', { type: 'button', onclick: () => open({ tag }) }, `#${tag}`)),
+    ]
     let standing
     let actions
     if (book.status === 'reading') {
@@ -252,7 +380,7 @@ async function openBooks(session) {
         h('h3.title', {}, book.title),
         book.authors.length > 0 && h('p.by', {}, book.authors.join(', ')),
         facts.length > 0 && h('p.facts', {}, facts.join(' · ')),
-        book.tags.length > 0 && h('p.tags', {}, book.tags.map((tag) => h('button.tag', { type: 'button', onclick: () => open({ tag }) }, `#${tag}`))),
+        chips.length > 0 && h('p.tags', {}, chips),
         h('p.standing', {}, book.unsent && h('span.unsent', { title: 'Not yet on the server' }, '● '), standing),
         h('div.actions', {}, actions),
         h('div.rate', { role: 'group', 'aria-label': 'Rating' },
@@ -286,8 +414,17 @@ async function openBooks(session) {
     editButton.classList.toggle('hidden', !book)
     deleteButton.classList.toggle('hidden', !book)
     emptyBinButton.classList.toggle('hidden', !!book || view !== 'bin')
-    find.classList.toggle('hidden', !!book || view === 'bin')
-    find.placeholder = view === 'quotes' ? 'Search the quotes' : 'Search title, author, tag, notes'
+    const listed = !book && view !== 'bin'
+    tools.classList.toggle('hidden', !listed)
+    // The form of a search has its own words to look for.
+    find.classList.toggle('hidden', view === 'search')
+    find.placeholder = view === 'quotes' ? 'Search the quotes' : 'Search title, author, genre, tag, notes'
+    sortSelect.classList.toggle('hidden', view === 'quotes')
+    sortWay.classList.toggle('hidden', view === 'quotes')
+    searchBox.classList.toggle('hidden', !!book || !searching())
+    savedLine.classList.toggle('hidden', !!book || !view?.saved || !!changing)
+    if (!book && view?.saved) savedWords.textContent = savedView()?.description || 'This search cannot be read.'
+    if (!book && searching()) renderSearch()
     items.classList.toggle('hidden', !!book)
     detail.classList.toggle('hidden', !book)
     if (book) renderBook()
@@ -297,6 +434,17 @@ async function openBooks(session) {
   function render() {
     // A tag no book carries any more: back to all books. An emptied bin likewise.
     if (typeof view === 'object' && 'tag' in view && !books.tags().some(({ tag }) => tag === view.tag)) view = { shelf: '' }
+    // A genre no book is of any more, a view deleted on another device: likewise.
+    // The core says which genre it is, whatever its capitals here.
+    if (typeof view === 'object' && 'genre' in view) {
+      const genre = books.genreNamed(view.genre)
+      if (!genre) view = { shelf: '' }
+      else if (genre !== view.genre) view = { genre }
+    }
+    if (view?.saved && !savedView()) {
+      view = { shelf: '' }
+      changing = null
+    }
     if (view === 'bin' && !books.counts().binned) view = { shelf: '' }
     renderViews()
     renderPane()
@@ -316,10 +464,88 @@ async function openBooks(session) {
 
   function open(target) {
     if (!leaveBook()) return
-    view = target
+    // Search, chosen again while a search is being put together, leaves it as it is.
+    const again = target === 'search' && view === 'search'
+    // A genre is one genre however a book writes it: "Science Fiction" opens "Science fiction".
+    view = target?.genre ? { genre: books.genreNamed(target.genre) ?? target.genre } : target
+    changing = null
     find.value = ''
+    searchMessage.textContent = ''
+    if (target === 'search' && !again) {
+      builder.open(null)
+      viewNameInput.value = ''
+      searchOrder = AS_SHELVED
+    }
     shell.dataset.open = 'note'
     render()
+    if (target === 'search' && !again) builder.focus()
+  }
+
+  /** Opens the form on the search of the saved view that is listed. */
+  function changeView() {
+    const saved = savedView()
+    if (!saved) return
+    changing = { name: saved.name, query: saved.query, warned: '' }
+    find.value = ''
+    searchMessage.textContent = ''
+    builder.open(saved.query)
+    viewNameInput.value = saved.name
+    render()
+    builder.focus()
+  }
+
+  /** Leaves the form: a view is as it was saved, and a search that was not saved is gone. */
+  function closeSearch() {
+    if (changing) {
+      changing = null
+      render()
+    } else open({ shelf: '' })
+  }
+
+  function renderSearch() {
+    const { description, blank } = describeBookQuery(builder.query)
+    searchTitle.textContent = changing ? 'Edit view' : 'New search'
+    searchWords.textContent = blank ? 'Say what to look for: every line narrows the books below.' : description
+    saveViewButton.textContent = changing ? 'Save view' : 'Save as view'
+    saveViewButton.disabled = !viewNameInput.value.trim() || blank
+    deleteViewButton.classList.toggle('hidden', !changing)
+  }
+
+  function saveView() {
+    searchMessage.textContent = ''
+    if (!viewNameInput.value.trim() || describeBookQuery(builder.query).blank) return
+    const name = viewNameInput.value.trim()
+    let saved = null
+    if (changing) {
+      // Of a view that is there, only what was changed here is written: what
+      // another device made of the rest while the form was open stays.
+      const now = savedView()
+      const said = {}
+      if (name !== changing.name) said.name = name
+      if (!same(builder.query, changing.query)) said.query = builder.query
+      const both = [
+        'name' in said && now.name !== changing.name && now.name !== name && 'the name',
+        'query' in said && !same(now.query, changing.query) && !same(now.query, builder.query) && 'the search',
+      ].filter(Boolean)
+      if (both.length && changing.warned !== both.join()) {
+        changing.warned = both.join()
+        searchMessage.textContent = changedElsewhere(both)
+        return
+      }
+      if (!attempt(() => { saved = books.saveView(view.saved, said) }, searchMessage)) return
+    } else {
+      if (!attempt(() => { saved = books.saveView(null, { name, query: builder.query, ...order() }) }, searchMessage)) return
+    }
+    view = { saved }
+    changing = null
+    render()
+  }
+
+  function deleteView() {
+    const saved = savedView()
+    if (!saved || !confirm(`Delete the view “${saved.name}”?\n\nThe books it shows are not touched.`)) return
+    if (!attempt(() => books.deleteView(saved.id), searchMessage)) return
+    say(`The view “${saved.name}” is deleted.`)
   }
 
   function openBook(id) {
@@ -454,6 +680,7 @@ async function openBooks(session) {
           h('li', {}, h('button', { type: 'button', onclick: () => { close(); edit(null, book) } },
             h('span.title', {}, book.title),
             h('span.hint', {}, [book.authors.join(', '), book.year, book.publisher, book.language].filter(Boolean).join(' · ')),
+            book.genres.length > 0 && h('span.hint.genres', {}, book.genres.join(' · ')),
             book.known && h('span.badge', {}, 'Already in your books')))))
         if (!results.length) found.replaceChildren(h('li.none', {}, 'Open Library knows no such book. Try other words, or type it in.'))
       } catch (error) {
@@ -489,7 +716,7 @@ async function openBooks(session) {
     const book = id ? books.book(id) : null
     if (id && !book) return
     editing?.close()
-    const from = book || { title: '', authors: [], publisher: '', year: '', pages: null, isbn: '', language: '', tags: [], rating: null, notes: '', ...filled }
+    const from = book || { title: '', authors: [], publisher: '', year: '', pages: null, isbn: '', language: '', genres: [], tags: [], rating: null, notes: '', ...filled }
     const dialog = h('dialog.settings.task.bookform')
     const title = h('input', { type: 'text', name: 'title', value: from.title, maxlength: '500', autocomplete: 'off' })
     const authors = h('input', { type: 'text', name: 'authors', value: from.authors.join(', '), autocomplete: 'off' })
@@ -501,6 +728,23 @@ async function openBooks(session) {
     const spoken = [...new Set(books.books('', '', '').map((each) => each.language).filter(Boolean))].sort((a, b) => a.localeCompare(b))
     const languages = h('datalist', { id: 'book-languages' }, spoken.map((name) => h('option', { value: name })))
     const language = h('input', { type: 'text', name: 'language', value: from.language, maxlength: '60', autocomplete: 'off', list: 'book-languages' })
+    // The genres the other books are of can be had with a click, for the same reason.
+    const genres = h('input', { type: 'text', name: 'genres', value: from.genres.join(', '), autocomplete: 'off', oninput: () => showGenres() })
+    const genresHint = filled?.genres?.length ? 'What Open Library files the book under most. ' : ''
+    const genreChoices = h('span.choices', { role: 'group', 'aria-label': 'Genres of your other books' })
+    const sameGenre = (a, b) => a.toLowerCase() === b.toLowerCase()
+    const showGenres = () => {
+      const have = splitGenres(genres.value)
+      genreChoices.replaceChildren(...books.genres().map(({ genre }) => {
+        const pressed = have.some((each) => sameGenre(each, genre))
+        return h('button.tag.genre', { type: 'button', 'aria-pressed': String(pressed), onclick: () => {
+          genres.value = (pressed ? have.filter((each) => !sameGenre(each, genre)) : [...have, genre]).join(', ')
+          showGenres()
+          tellUnsent()
+        } }, genre)
+      }))
+    }
+    showGenres()
     const tags = h('input', { type: 'text', name: 'tags', value: from.tags.join(' '), autocomplete: 'off', autocapitalize: 'none' })
     const rating = h('select', { name: 'rating' }, h('option', { value: '0' }, 'Not rated'), [5, 4, 3, 2, 1].map((n) => h('option', { value: String(n), selected: n === from.rating }, stars(n))))
     const notes = h('textarea', { name: 'notes', rows: '4' }, from.notes)
@@ -578,13 +822,18 @@ async function openBooks(session) {
       pages: Number(pages.value) || null,
       isbn: isbn.value,
       language: language.value,
+      genres: splitGenres(genres.value),
       tags: splitTags(tags.value),
       rating: Number(rating.value) || null,
       notes: notes.value,
       ...(book && JSON.stringify(readings) !== readingsBefore ? { readings } : {}),
     })
-    const before = JSON.stringify([typed(), shelf.value])
+    /** What the form held when it opened. */
+    const opened = typed()
+    const before = JSON.stringify([opened, shelf.value])
     const changed = () => JSON.stringify([typed(), shelf.value]) !== before || cover.kind !== 'keep' || (!book && !!filled)
+    /** What was last said to have been changed on another device too. */
+    let warned = ''
     const close = () => {
       if (editing?.dialog === dialog) editing = null
       dialog.remove()
@@ -594,10 +843,36 @@ async function openBooks(session) {
       if (changed() && !confirm('Discard what you typed?')) return
       close()
     }
-    /** Writes the book, its shelf if it is new, and its cover. Gives the book's id, or nothing when the core refuses. */
-    const save = () => {
+    /**
+     * Writes the book, its shelf if it is new, and its cover. Gives the
+     * book's id, or nothing when it is not written: the core refuses it, or
+     * something changed here was changed on another device too while the
+     * form was open. That is said once, and written over only when the
+     * reader saves again. With `unasked`, when the form is left without
+     * the reader's say, nobody can be asked: what the other device made of
+     * those fields stays, and the rest of what was typed is written.
+     */
+    const save = (unasked = false) => {
+      const now = typed()
+      message.textContent = ''
+      if (book) {
+        // What the form left as it found it stays as it is now, not as it was then.
+        now.untouched = BOOK_FIELDS.map(([field]) => field).filter((field) => same(now[field], opened[field]))
+        const current = books.book(id)
+        const both = BOOK_FIELDS.filter(([field]) =>
+          current && !now.untouched.includes(field) && !same(current[field], book[field]) && !same(current[field], now[field]))
+        const names = both.map(([, name]) => name).join(', ')
+        if (unasked) {
+          // Also after the warning: it was read, perhaps, but it was not answered.
+          now.untouched.push(...both.map(([field]) => field))
+        } else if (both.length && warned !== names) {
+          warned = names
+          message.textContent = changedElsewhere(both.map(([, name]) => name))
+          return null
+        }
+      }
       let saved = null
-      if (!attempt(() => { saved = books.saveBook(id, typed()) }, message)) return null
+      if (!attempt(() => { saved = books.saveBook(id, now) }, message)) return null
       if (!book && shelf.value === 'reading') attempt(() => books.startReading(saved))
       if (!book && shelf.value === 'read') attempt(() => books.finishReading(saved, false))
       if (cover.kind === 'set') attempt(() => books.setCover(saved, cover.bytes))
@@ -621,9 +896,10 @@ async function openBooks(session) {
       dialog,
       changed,
       // Leaves the form without the user's say (the page closes, the site
-      // is signed out): what was typed is kept if the core will take it.
+      // is signed out): what was typed is kept if the core will take it,
+      // but not over what another device changed meanwhile.
       close: () => {
-        if (changed()) save()
+        if (changed()) save(true)
         close()
       },
     }
@@ -635,6 +911,8 @@ async function openBooks(session) {
         h('label', {}, 'Authors', authors, h('span.hint', {}, 'Several: with a comma between them.')),
         h('div.cols', {}, h('label', {}, 'Publisher', publisher), h('label.narrow', {}, 'Year', year), h('label.narrow', {}, 'Pages', pages)),
         h('div.cols', {}, h('label', {}, 'ISBN', isbn), h('label', {}, 'Language', language, languages)),
+        h('label', {}, 'Genres', genres, h('span.hint', {}, `${genresHint}Several: with a comma between them.`)),
+        genreChoices,
         h('label', {}, 'Tags', tags, h('span.hint', {}, 'Several: with a space between them.')),
         !book && h('label', {}, 'Shelf', shelf),
         h('label', {}, 'Rating', rating),
@@ -660,7 +938,7 @@ async function openBooks(session) {
     dialog.append(
       h('header.bar', {}, h('strong', {}, 'Settings'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')),
       h('div.body', {},
-        h('div.option', {}, h('span', {}, h('strong', {}, 'Export all books'), h('span.hint', {}, 'A .json file with every book, its readings and its quotes, readable without mysync; covers are left out. Keep one somewhere that is not this browser or your server.'))),
+        h('div.option', {}, h('span', {}, h('strong', {}, 'Export all books'), h('span.hint', {}, 'A .json file with every book, its readings and its quotes, and the saved views, readable without mysync; covers are left out. Keep one somewhere that is not this browser or your server.'))),
         h('button', { type: 'button', onclick: () => { close(); exportBooks() } }, 'Export…'),
         h('hr'),
         accountSetting(),

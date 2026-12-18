@@ -65,6 +65,8 @@ private struct Draft: Equatable {
     /// The language it is written in, in the reader's own words.
     var language = ""
     /// As typed, with commas between.
+    var genres = ""
+    /// As typed, with commas between.
     var tags = ""
     var rating: UInt8?
     var notes = ""
@@ -77,6 +79,7 @@ private struct Draft: Equatable {
         authors = book.authors.map { Name(text: $0) }
         (publisher, year, isbn, language) = (book.publisher, book.year, book.isbn, book.language)
         pages = book.pages.map { String($0) } ?? ""
+        genres = book.genres.joined(separator: ", ")
         tags = book.tags.joined(separator: ", ")
         (rating, notes) = (book.rating, book.notes)
         readings = book.readings.map { Line($0) }
@@ -88,14 +91,40 @@ private struct Draft: Equatable {
         authors = found.authors.map { Name(text: $0) }
         (publisher, year, isbn, language) = (found.publisher, found.year, found.isbn, found.language)
         pages = found.pages.map { String($0) } ?? ""
+        // The three genres most of what Open Library says of it name.
+        genres = found.genres.joined(separator: ", ")
     }
 
-    var tagList: [String] {
-        tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    var genreList: [String] { parts(of: genres) }
+    var tagList: [String] { parts(of: tags) }
+
+    /// What was typed with commas between, one by one.
+    private func parts(of typed: String) -> [String] {
+        typed.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
-    /// As the core takes it. Without the readings, the book's stay as they are.
-    func typed(withReadings: Bool) -> TypedBook {
+    /// What is the same here as in the form as it started, as the core
+    /// names each field: what nobody touched.
+    func untouched(since before: Draft) -> [String] {
+        let same: [(String, Bool)] = [
+            ("title", title == before.title),
+            ("authors", authors.map(\.text) == before.authors.map(\.text)),
+            ("publisher", publisher == before.publisher),
+            ("year", year == before.year),
+            ("pages", pages == before.pages),
+            ("isbn", isbn == before.isbn),
+            ("language", language == before.language),
+            ("genres", genres == before.genres),
+            ("tags", tags == before.tags),
+            ("rating", rating == before.rating),
+            ("notes", notes == before.notes),
+        ]
+        return same.filter(\.1).map(\.0)
+    }
+
+    /// As the core takes it. Without the readings, the book's stay as they
+    /// are, and so do the fields named in `untouched`.
+    func typed(withReadings: Bool, untouched: [String] = []) -> TypedBook {
         TypedBook(
             title: title,
             authors: authors.map(\.text),
@@ -104,12 +133,33 @@ private struct Draft: Equatable {
             pages: UInt32(pages.trimmingCharacters(in: .whitespaces)),
             isbn: isbn,
             language: language,
+            genres: genreList,
             tags: tagList,
             rating: rating,
             notes: notes,
-            readings: withReadings ? readings.map(\.reading) : nil
+            readings: withReadings ? readings.map(\.reading) : nil,
+            untouched: untouched
         )
     }
+}
+
+/// What of a book is not the same in another, as the core names each field
+/// and as a sentence does.
+private func differences(_ a: Book, _ b: Book) -> [(field: String, name: String)] {
+    let different: [(String, String, Bool)] = [
+        ("title", "the title", a.title != b.title),
+        ("authors", "the authors", a.authors != b.authors),
+        ("publisher", "the publisher", a.publisher != b.publisher),
+        ("year", "the year", a.year != b.year),
+        ("pages", "the pages", a.pages != b.pages),
+        ("isbn", "the ISBN", a.isbn != b.isbn),
+        ("language", "the language", a.language != b.language),
+        ("genres", "the genres", a.genres != b.genres),
+        ("tags", "the tags", a.tags != b.tags),
+        ("rating", "the rating", a.rating != b.rating),
+        ("notes", "the notes", a.notes != b.notes),
+    ]
+    return different.filter(\.2).map { (field: $0.0, name: $0.1) }
 }
 
 /// The form a book is changed on, as a sheet of its own.
@@ -144,6 +194,10 @@ struct BookForm: View {
     @State private var draft = Draft()
     /// What the form started with, to tell whether anything was typed.
     @State private var before = Draft()
+    /// The book as the form found it, to tell what another device changed since.
+    @State private var opened: Book?
+    /// What was last said to have been changed on another device too.
+    @State private var warned = ""
     @State private var loaded = false
     /// What saving does to the cover, and the picture the form shows.
     @State private var cover = CoverChange.kept
@@ -192,6 +246,12 @@ struct BookForm: View {
         return books.tags.map(\.tag).filter { !has.contains($0) }
     }
 
+    /// The genres other books are of that this one is not yet.
+    private var offeredGenres: [String] {
+        let has = draft.genreList.map { $0.lowercased() }
+        return books.genres.map(\.genre).filter { !has.contains($0.lowercased()) }
+    }
+
     var body: some View {
         Form {
             coverSection
@@ -211,6 +271,7 @@ struct BookForm: View {
             }
             authorsSection
             factsSection
+            genresSection
             tagsSection
             Section("Rating") {
                 StarPicker(rating: draft.rating) { stars in draft.rating = stars }
@@ -314,6 +375,28 @@ struct BookForm: View {
         }
     }
 
+    /// Its genres, typed, and the ones other books are of to tap.
+    private var genresSection: some View {
+        Section {
+            TextField("Genres", text: $draft.genres, prompt: Text("Genres, with commas between"))
+                .textInputAutocapitalization(.sentences)
+            if !offeredGenres.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(offeredGenres, id: \.self) { genre in
+                            Button {
+                                draft.genres = (draft.genreList + [genre]).joined(separator: ", ")
+                            } label: {
+                                TagChip(text: genre, systemImage: "plus")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Its tags, typed, and the ones other books carry to tap.
     private var tagsSection: some View {
         Section {
@@ -360,6 +443,7 @@ struct BookForm: View {
         loaded = true
         if let id {
             guard let book = books.book(id) else { return }
+            opened = book
             draft = Draft(book)
             picture = books.cover(of: book)
         } else if let found {
@@ -402,10 +486,27 @@ struct BookForm: View {
             problem = "How many pages a book has is a number."
             return
         }
+        // What nobody touched here stays as it is now, also when another
+        // device has changed it since the form was opened.
+        var untouched: [String] = []
+        if let id, let opened {
+            untouched = draft.untouched(since: before)
+            // What was changed here and there is said once before it is written over.
+            let both = (books.book(id).map { differences(opened, $0) } ?? [])
+                .filter { !untouched.contains($0.field) }
+                .map(\.name)
+                .joined(separator: ", ")
+            if !both.isEmpty && both != warned {
+                warned = both
+                problem = "Changed on another device while this form was open: \(both). Save again to keep what is here, or cancel to keep what is there."
+                return
+            }
+        }
         do {
-            // Readings nobody touched here stay as they are, also when
-            // another device has changed them since the form was opened.
-            let typed = draft.typed(withReadings: id == nil || draft.readings != before.readings)
+            // The same of the readings.
+            let typed = draft.typed(
+                withReadings: id == nil || draft.readings != before.readings, untouched: untouched
+            )
             let stored = try books.save(id, typed, cover: cover)
             books.say(id == nil ? "Book added." : "Book saved.")
             saved(stored)

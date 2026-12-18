@@ -120,8 +120,8 @@ is gone. They cover current entries outside the bin and omit history.
   sign in requires compatible software. CSV still omits passkeys.
 - Tasks writes JSON with lists, dependencies and completed tasks.
 - Contacts writes vCard with IDs, dates and a marker for the Me card.
-- Books writes JSON with every book, its readings and its quotes. Covers
-  are left out.
+- Books writes JSON with every book, its genres, its readings and its
+  quotes, and the saved views. Covers are left out.
 - Repositories writes JSON with provider accounts, hosts and access tokens.
   Back up the Git repositories separately.
 
@@ -189,7 +189,7 @@ Provider extension; see `apple/README.md`.
 
 **Books.** `books/` is a reading log (`core/src/books.rs`): the books you
 want to read, are reading and have read. A book has a title, authors,
-publisher, year, pages, ISBN and language, tags, a rating of one to five
+publisher, year, pages, ISBN and language, genres, tags, a rating of one to five
 stars, notes, and a cover. Which of the three shelves it is on is not stored: it follows
 from its readings. Every time a book is read is kept, with the day it began
 and the day it was finished, so reading it again adds to the list; started
@@ -203,7 +203,13 @@ takes them and the cover for good.
 A book is added by its ISBN or by some words of its title, looked up at
 [Open Library](https://openlibrary.org), or typed in. What is found says
 which language the edition is in, where Open Library knows; an ISBN is
-asked of two of its addresses for that, the book and the search. The lookup goes
+asked of two of its addresses for that, the book and the search. It also says
+what the book is: Open Library files a book under dozens of subjects, in any
+language and of any kind, so the core (`core/src/books/genres.rs`) counts
+which of some fifty genres they name and keeps the three named most. They
+fill the book's genres, which are yours to change like the rest; a book that
+was typed in has the genres you give it: ten at most, of 40 letters at most,
+with commas between them. A genre is one genre whatever its capitals. The lookup goes
 straight from your device to openlibrary.org, which is not your server: it
 is sent what you typed in the lookup field and, as with any website, sees
 your network address; a browser also names the site the request comes from.
@@ -211,8 +217,25 @@ Nothing of your account or of your other books goes with it, and nothing is
 asked of Open Library unless you look a book up. Its cover is fetched once,
 made small on the device (480 pixels and 120 KB at most) and kept as an
 encrypted item like the rest, so covers show without a network. As items,
-they are fetched by every mysync app on a device when it first syncs. The
-iOS app **Mybooks** is the same on a phone.
+they are fetched by every mysync app on a device when it first syncs.
+
+Every list of books can be put in another order: as shelved, or by title,
+author (by family name), year, pages, rating, the day it was added or the
+day it was finished, either way round; a book that lacks what the list is
+sorted by comes last. The order of a shelf, of a tag or of a genre is kept on
+the device. Besides the shelves, the sidebar has the genres and the tags, each
+with its books, and a search (`core/src/books/search.rs`) put together as in
+the notes: lines on the title, author, publisher, language, genre, tag,
+notes, shelf, year, pages, stars and times read, joined by AND or OR, any of
+them or a group of them turned round with NOT. A search can be saved under a
+name as a view. A view is an item like a book: it syncs, and it keeps the
+order its books are shown in. Groups go into groups eight deep, and a search
+that goes deeper is refused rather than read in part.
+
+The form of a book, and that of a view, writes what was changed on it and
+nothing else. What another device changed while the form was open stays as
+that device left it, and where both changed the same thing the form says so
+once before it writes over it. The iOS app **Mybooks** is the same on a phone.
 
 **Repositories.** `repos/` is a fifth web app: one overview of the git
 repositories kept with GitHub and GitLab (`core/src/repos.rs`). Add as many
