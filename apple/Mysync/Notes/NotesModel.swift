@@ -18,7 +18,7 @@ final class NotesModel: SyncedModel {
     /// The saved searches, each with how many notes it finds.
     @Published private(set) var views: [SavedView] = []
     /// The account's settings, the same on every device.
-    @Published private(set) var settings = MysyncCore.Settings(typingAssistance: true)
+    @Published private(set) var settings = MysyncCore.Settings(typingAssistance: true, halfStars: false)
     /// The ids of the notes a sync brought a newer version of.
     let changedBySync = PassthroughSubject<[String], Never>()
 

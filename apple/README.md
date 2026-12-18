@@ -305,6 +305,20 @@ the books say together with AND, OR and NOT, shows what they find as they
 are set, and keeps a search under a name as a view. A view syncs like the
 books, with the order its books are shown in.
 
+A book is rated by tapping a star. With **Half stars** turned on in the
+settings, which is a setting of the account and so the same on every device,
+tapping the star a book already has makes it half a star less, and again
+makes it whole. Photos are added on a book's screen, from the photo library
+through the system's picker (no permission asked) or with the camera, which
+asks for the camera the first time. A photo is sealed on the phone and sent
+to the server in chunks, as Myfiles sends a file, so adding one needs the
+server and its file storage. The grids show small pictures that every device
+has; a photo itself is fetched when it is opened, pinched larger, and kept in
+the app's cache, still sealed, so that it shows again offline. JPEG, PNG, GIF
+and WebP pictures are kept as they are; anything else, such as HEIC, becomes
+a JPEG of the same size, which the web app can show too. **Photos** in the
+sidebar has every book's photos in one grid, each leading to its book.
+
 ### The contacts in the iPhone's own Contacts app
 
 Mycontacts carries a Contact Provider extension (iOS 18 or later;

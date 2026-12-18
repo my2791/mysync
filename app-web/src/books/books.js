@@ -3,8 +3,12 @@
 // looked up at Open Library, straight from this browser and only when the
 // user asks: the core writes the question and reads the answer.
 
-import { book_cover_limit, book_cover_side, book_lookup_requests, book_query_depth, describe_book_query } from '../core/mysync_core.js'
+import {
+  FileUpload, book_cover_limit, book_cover_side, book_lookup_requests, book_photo_limit, book_query_depth, book_thumb_limit, book_thumb_side,
+  describe_book_query,
+} from '../core/mysync_core.js'
 import { core } from '../api.js'
+import { Files } from '../files/files.js'
 import { Synced } from '../sync.js'
 import { today } from '../tasks/tasks.js'
 
@@ -28,19 +32,30 @@ export function describeBookQuery(query) {
   return JSON.parse(describe_book_query(JSON.stringify(query)))
 }
 
+/** The kinds of picture a photo of a book can be, as the core has them. */
+const PHOTO_KINDS = /^image\/(jpeg|png|webp|gif|heic|heif|avif)$/
+/** How much of a photo is sealed and sent at a time: a chunk, as a file's. */
+const CHUNK = 4 * 1024 * 1024
+
 /**
  * Makes a picture a cover: no longer than the core's side, a JPEG light
  * enough for it. `picture` is a Blob. Fails when it is no picture this
  * browser can read.
  */
-export async function coverOf(picture) {
+export const coverOf = (picture) => small(picture, book_cover_side(), book_cover_limit(), 'a cover')
+
+/** The small picture of a photo, the one a grid shows: made the same way, smaller. */
+const thumbOf = (picture) => small(picture, book_thumb_side(), book_thumb_limit(), 'a grid')
+
+async function small(picture, side, limit, what) {
   let bitmap
   try {
-    bitmap = await createImageBitmap(picture)
+    // As the camera held it: a phone's photo says which way is up beside the picture.
+    bitmap = await createImageBitmap(picture, { imageOrientation: 'from-image' })
   } catch {
     throw new Error('That file is not a picture this browser can read.')
   }
-  const scale = Math.min(1, book_cover_side() / Math.max(bitmap.width, bitmap.height))
+  const scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height))
   const canvas = document.createElement('canvas')
   canvas.width = Math.max(1, Math.round(bitmap.width * scale))
   canvas.height = Math.max(1, Math.round(bitmap.height * scale))
@@ -52,9 +67,9 @@ export async function coverOf(picture) {
   bitmap.close?.()
   for (const quality of [0.82, 0.7, 0.55, 0.4, 0.25]) {
     const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality))
-    if (blob && blob.size <= book_cover_limit()) return new Uint8Array(await blob.arrayBuffer())
+    if (blob && blob.size <= limit) return new Uint8Array(await blob.arrayBuffer())
   }
-  throw new Error('That picture cannot be made small enough for a cover.')
+  throw new Error(`That picture cannot be made small enough for ${what}.`)
 }
 
 /** A cover's bytes as an address a page can show. */
@@ -69,6 +84,21 @@ export class Books extends Synced {
     super(options)
     /** The covers shown so far, by the name the core gives each (`book.cover`). */
     this.covers = new Map()
+    /** The small pictures of the photos shown so far, by photo. A photo is never changed. */
+    this.thumbs = new Map()
+    /** What sends, fetches and removes a photo's chunks: the same as a file's. */
+    this.chunks = new Files(this)
+  }
+
+  /** The account's settings, the same on every device: `{ halfStars, … }`. */
+  settings() {
+    return JSON.parse(this.replica.settings())
+  }
+
+  /** Whether a book can be given half a star. Turned off again, the halves that books have stay. */
+  setHalfStars(on) {
+    this.replica.set_setting('halfStars', JSON.stringify(!!on), Date.now())
+    this.changed()
   }
 
   book(id) {
@@ -140,7 +170,7 @@ export class Books extends Synced {
     return JSON.parse(this.replica.book_bin())
   }
 
-  /** How many books stand where: `{ want, reading, read, quotes, binned }`. */
+  /** How many books stand where: `{ want, reading, read, quotes, photos, binned }`. */
   counts() {
     return JSON.parse(this.replica.book_counts())
   }
@@ -192,7 +222,7 @@ export class Books extends Synced {
     this.changed()
   }
 
-  /** Gives a book one to five stars; 0 takes them away. */
+  /** Gives a book half a star to five stars (3.5); 0 takes them away. */
   rate(id, stars) {
     core(() => this.replica.rate_book(id, stars, Date.now()))
     this.changed()
@@ -210,9 +240,162 @@ export class Books extends Synced {
 
   /** Deletes what is in the bin for good. Returns how many books and quotes went. */
   emptyBin() {
+    const photos = this.bin().flatMap((book) => this.photosOf(book.id)).map((photo) => this.photoManifest(photo.id))
     const gone = this.replica.empty_book_bin(Date.now())
     this.changed()
+    for (const manifest of photos) this.forgetPhoto(manifest)
     return gone
+  }
+
+  /**
+   * The photos kept with a book, in the order they were added:
+   * `[{ id, book, bookTitle, mime, size, createdAt, unsent }]`.
+   */
+  photosOf(book) {
+    return JSON.parse(this.replica.photos_of(book))
+  }
+
+  /** Every photo of a book that is not in the bin, the newest first. */
+  photos() {
+    return JSON.parse(this.replica.book_photos())
+  }
+
+  /** The small picture of a photo as an address a page can show. It is on this device with the photo's entry. */
+  thumb(id) {
+    if (!this.thumbs.has(id)) this.thumbs.set(id, this.replica.book_photo_thumb(id) || null)
+    return this.thumbs.get(id)
+  }
+
+  /** Where a photo's chunks are, with its key: not to leave this page. */
+  photoManifest(id) {
+    return JSON.parse(core(() => this.replica.book_photo_manifest(id)))
+  }
+
+  /**
+   * Keeps a photo with a book, as it was taken: `file` is a File or a
+   * Blob. Its bytes are sealed and sent to the server chunk by chunk,
+   * which needs the server; `progress` is told how many bytes went. Says
+   * which photo it is.
+   */
+  async addPhoto(book, file, progress = () => {}) {
+    if (this.stopped) throw Error('Session ended')
+    if (!PHOTO_KINDS.test(file.type) || !file.size) throw Error('A photo is a JPEG, PNG, WebP, GIF, HEIC or AVIF picture.')
+    if (file.size > book_photo_limit()) throw Error(`A photo takes ${Math.round(book_photo_limit() / 1024 / 1024)} MB at most.`)
+    const thumb = await thumbOf(file)
+    // Before anything is sent: a book that is gone keeps no photo.
+    if (!this.book(book)) throw Error('The book is no longer there.')
+    const upload = new FileUpload(BigInt(file.size), file.type)
+    // What is sent is written down first, and stored: chunks that end up
+    // with no photo (the server is full, the connection drops, the book
+    // went meanwhile, the page is closed) are on the server all the same,
+    // and it is asked to remove them.
+    const sending = core(() => this.replica.begin_upload())
+    let kept = false
+    try {
+      for (let offset = 0; offset < file.size; offset += CHUNK) {
+        const bytes = await file.slice(offset, offset + CHUNK).arrayBuffer()
+        const sealed = upload.push(new Uint8Array(bytes))
+        if (this.stopped) throw Error('Session ended')
+        core(() => this.replica.upload_sends(sending, upload.last_hash()))
+        // Not sent unless that is stored: a chunk the server took and this
+        // browser has no record of could never be asked to be removed.
+        if (!(await this.persist())) throw Error(`${this.storageProblem || 'Changes cannot be saved in this browser.'} A photo is not sent while that is so.`)
+        if (this.stopped) throw Error('Session ended')
+        await this.chunks.request(upload.last_hash(), sealed)
+        progress(Math.min(offset + CHUNK, file.size))
+      }
+      if (this.stopped) throw Error('Session ended')
+      const id = core(() => this.replica.add_book_photo(book, upload.manifest(), thumb, Date.now()))
+      kept = true
+      return id
+    } catch (error) {
+      // A photo is sent when it is added: there is nowhere to keep it meanwhile.
+      if (error instanceof TypeError) throw Error('The server could not be reached. A photo is sent to it when it is added: try again when you are online.')
+      throw error
+    } finally {
+      upload.free()
+      this.replica.end_upload(sending, kept)
+      if (kept) this.changed()
+      else if (!this.stopped) {
+        // Asked at once where the server can be: what it kept of this counts toward the account's limit.
+        this.persist()
+        this.removeDeletedPhotos()
+      }
+    }
+  }
+
+  /**
+   * A photo itself: fetched from the server chunk by chunk and opened
+   * here. What was fetched is kept, sealed, so that the photo shows again
+   * without the server, where this browser has room for it: a browser
+   * that has none shows the photo all the same. Gives `{ picture, kept }`,
+   * a Blob and whether it is here for offline; `signal` gives the
+   * fetching up.
+   */
+  async photo(id, signal) {
+    const manifest = this.photoManifest(id)
+    const parts = []
+    const { kept } = await this.chunks.stream(manifest, { pin: 'try', signal, write: (bytes) => parts.push(bytes) })
+    return { picture: new Blob(parts, { type: manifest.mime }), kept }
+  }
+
+  /** Deletes a photo, for good. What the server keeps of it goes after the next sync. */
+  deletePhoto(id) {
+    const manifest = this.photoManifest(id)
+    core(() => this.replica.delete_book_photo(id, Date.now()))
+    this.thumbs.delete(id)
+    this.changed()
+    this.forgetPhoto(manifest)
+  }
+
+  /** Drops what this browser kept of a photo that is deleted. */
+  forgetPhoto(manifest) {
+    if (globalThis.caches) this.chunks.removeOffline(manifest).catch(() => {})
+  }
+
+  /**
+   * Has the server remove what it keeps of the photos deleted for good:
+   * only a device can say which chunks those are, and only once the
+   * server has taken the deletions. Asked after a sync that left nothing
+   * to fetch.
+   */
+  async removeDeletedPhotos() {
+    const waiting = () => JSON.parse(this.replica.file_removals()).length
+    const before = waiting()
+    await this.chunks.removeDeleted()
+    // Room was made on the server: what waited for it, as a photo the
+    // account was too full to take, is sent again at once.
+    if (!this.stopped && waiting() < before && this.replica.unsent() > 0) this.syncSoon(0)
+  }
+
+  /**
+   * For when the server answered a sync and would not take it, as it does
+   * when the account is full. What an upload that stopped left on the
+   * server may be what fills it, and nothing here syncs until that is
+   * gone: so the server is asked to remove it now, and not only after a
+   * sync that worked. Only what uploads left behind is asked about while
+   * something is unsent; the photos deleted for good wait as always.
+   */
+  reclaimAfterRefusal() {
+    if (this.stopped) return
+    // The server answers again: a try that found it unreachable is no reason to wait.
+    if (Number.isFinite(this.chunks.removeAfter)) this.chunks.removeAfter = 0
+    return this.removeDeletedPhotos()
+  }
+
+  /**
+   * For after a sync that left nothing to fetch. A cover or a photo that
+   * was added here to a book another device deleted for good meanwhile
+   * shows nowhere: it goes, now that this device has seen the deletion.
+   * Then the server is asked to remove what it keeps of deleted photos.
+   */
+  tidyAfterSync() {
+    if (this.stopped) return
+    if (core(() => this.replica.drop_lost_book_parts(Date.now())) > 0) {
+      this.thumbs.clear()
+      this.changed()
+    }
+    return this.removeDeletedPhotos()
   }
 
   quote(id) {

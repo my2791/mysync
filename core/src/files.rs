@@ -27,6 +27,22 @@ fn invalid() -> Error {
     Error::Invalid("Invalid file or incomplete upload".into())
 }
 
+/// Whether an item of this kind keeps data in chunks on the server, named
+/// by a manifest in its `data`: a file, and a photo of a book.
+pub(crate) fn holds_data(kind: &str) -> bool {
+    kind == "file" || crate::books::holds_data(kind)
+}
+
+/// How the list of an upload's chunks is named, among the lists of the
+/// files deleted for good: no item is called so.
+const UPLOAD: &str = "upload-";
+
+/// Whether a list of chunks to remove is that of an upload that was begun
+/// here ([`Replica::begin_upload`]) and not that of a file.
+pub(crate) fn is_upload(id: &str) -> bool {
+    id.starts_with(UPLOAD)
+}
+
 /// The chunks a file's fields name, where they name any.
 fn chunks(fields: &Fields) -> impl Iterator<Item = &str> {
     let list = fields.get("data").and_then(|data| data.get("chunks")).and_then(Value::as_array);
@@ -219,14 +235,68 @@ impl Replica {
     // The server keeps a file's chunks until a device says they can go, and
     // only a device can read which they are. What this version has is noted
     // here, for a file the server never saw; the older versions are read
-    // from the server's history once it has taken the deletion.
-    fn delete_for_good(&mut self, id: &str, now: i64) -> Result<()> {
+    // from the server's history once it has taken the deletion. The same
+    // goes for whatever else keeps its data as a file does (`holds_data`).
+    pub(crate) fn delete_for_good(&mut self, id: &str, now: i64) -> Result<()> {
         let item = self.get(id).ok_or_else(invalid)?.content;
         self.delete(id, now)?;
-        if item.fields.contains_key("data") {
+        if holds_data(&item.kind) && item.fields.contains_key("data") {
             self.set_removal(id, Some(chunks(&item.fields).map(str::to_owned).collect()));
         }
         Ok(())
+    }
+
+    // An upload sends its chunks before there is an item to name them. One
+    // that stops half way (the server is full, the connection drops, the
+    // app is closed) would leave what it sent on the server with nothing
+    // on any device to say so, counted toward the account's limit for
+    // good. So an upload writes down each chunk before it sends it, under
+    // a name of its own, where the chunks of files deleted for good are
+    // written down: what is listed there is asked to be removed, less what
+    // an item uses. While the upload runs its list is left alone.
+    //
+    // Such a list does not wait for unsent files as a file's does. That
+    // wait is for chunks the server's version of a file may still use
+    // while this device already has another. An upload's chunks are new,
+    // sealed under a key of their own: no version on the server names
+    // them, only an item made here from this very upload could, and what
+    // an item here uses is never removed. And it must not wait: the chunks
+    // of an upload that stopped may be what leaves the account no room to
+    // take the unsent file.
+
+    /// Begins an upload whose chunks are written down as they are sent.
+    /// Says under which name. Follow with [`Replica::upload_sends`] before
+    /// each chunk, and with [`Replica::end_upload`] however it ends.
+    pub fn begin_upload(&mut self) -> Result<String> {
+        let id = format!("{UPLOAD}{}", crate::crypto::new_id()?);
+        self.set_uploading(&id, true);
+        Ok(id)
+    }
+
+    /// Writes down a chunk that the upload is about to send. Store the
+    /// replica before sending it: what is not stored is not known after
+    /// the app was closed.
+    pub fn upload_sends(&mut self, upload: &str, chunk: &str) -> Result<()> {
+        if !self.uploading(upload) || !is_digest(chunk) {
+            return Err(invalid());
+        }
+        let mut sent = self.removals().get(upload).cloned().unwrap_or_default();
+        if !sent.iter().any(|known| known == chunk) {
+            sent.push(chunk.into());
+            self.set_removal(upload, Some(sent));
+        }
+        Ok(())
+    }
+
+    /// The upload is over. With `kept`, an item names its chunks now, and
+    /// the list is forgotten. Without, it stopped before that: its chunks
+    /// stay listed, and are removed from the server like those of a file
+    /// deleted for good ([`Replica::file_removals`]).
+    pub fn end_upload(&mut self, upload: &str, kept: bool) {
+        self.set_uploading(upload, false);
+        if kept {
+            self.set_removal(upload, None);
+        }
     }
 
     /// The files deleted for good whose data the server can remove now: it
@@ -239,7 +309,8 @@ impl Replica {
     /// the files as they are here, and the server's version of such a file
     /// is another: a file whose content was replaced here still has its
     /// old chunks as its current version there, for every other device,
-    /// until the replacement has synced. They wait for that sync.
+    /// until the replacement has synced. They wait for that sync. What an
+    /// upload that stopped has sent does not wait ([`Replica::begin_upload`]).
     pub fn file_removals(&mut self) -> Vec<String> {
         let ids: Vec<String> = self.removals().keys().cloned().collect();
         let mut ready = Vec::new();
@@ -247,11 +318,14 @@ impl Replica {
             match self.presence(&id) {
                 Presence::Live => self.set_removal(&id, None),
                 Presence::Leaving => {}
+                // An upload under way: what it sent is still wanted.
+                Presence::Gone if self.uploading(&id) => {}
                 Presence::Gone => ready.push(id),
             }
         }
         if self.unsent_files() {
-            ready.clear();
+            // The lists of uploads do not wait for that: see `begin_upload`.
+            ready.retain(|id| is_upload(id));
         }
         ready
     }
@@ -279,13 +353,14 @@ impl Replica {
         let mut found: BTreeSet<String> = self.removals().get(id).into_iter().flatten().cloned().collect();
         for revision in revisions.iter().filter(|revision| !revision.deleted) {
             if let Ok(content) = self.decrypt(id, &revision.blob) {
-                if content.kind == "file" {
+                if holds_data(&content.kind) {
                     found.extend(chunks(&content.fields).map(str::to_owned));
                 }
             }
         }
         let live = self.live_items().map(|(other, item, _)| (other, item));
-        for (_, item) in live.chain(self.leaving_items()).filter(|(other, item)| *other != id && item.kind == "file") {
+        for (_, item) in live.chain(self.leaving_items()).filter(|(other, item)| *other != id && holds_data(&item.kind))
+        {
             for chunk in chunks(&item.fields) {
                 found.remove(chunk);
             }

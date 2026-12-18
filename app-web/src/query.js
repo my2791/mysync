@@ -23,6 +23,7 @@ export const newGroup = () => ({ kind: 'group', op: 'and', not: false, items: [n
  * @param {object} options
  * @param {[string, string][]} options.fields what a line can look at, each with its name
  * @param {Record<string, string>} options.counts the fields that compare a number, each with what the number counts
+ * @param {string[]} options.halves those of them whose number may have a half in it: "3.5"
  * @param {Record<string, { label: string, choose: string, none: string, options: () => [string, string][] }>} options.choices
  *   the fields whose value is chosen from a list: what the list is called, what it says while nothing is
  *   chosen and when it is empty, and its entries, each with its name
@@ -31,7 +32,7 @@ export const newGroup = () => ({ kind: 'group', op: 'and', not: false, items: [n
  *   is deeper than this it does not take. A group is only offered where a line still fits into it.
  * @param {() => void} options.onChange
  */
-export function createQueryBuilder({ fields, counts = {}, choices = {}, things, depth = DEPTH, onChange }) {
+export function createQueryBuilder({ fields, counts = {}, halves = [], choices = {}, things, depth = DEPTH, onChange }) {
   let query = newGroup()
   const element = h('div.query')
 
@@ -58,11 +59,14 @@ export function createQueryBuilder({ fields, counts = {}, choices = {}, things, 
     if (node.field in counts) {
       comparison = h('select.q-cmp', { 'aria-label': 'How to compare', onchange: () => { node.cmp = comparison.value; onChange() } },
         COMPARISONS.map(([cmp, sign, title]) => h('option', { value: cmp, title, selected: cmp === (node.cmp ?? 'eq') }, sign)))
+      const half = halves.includes(node.field)
       value = h('input.q-value', {
-        type: 'text', inputmode: 'numeric', pattern: '[0-9]*', value: node.value, placeholder: 'Number', 'aria-label': counts[node.field], autocomplete: 'off',
+        type: 'text', inputmode: half ? 'decimal' : 'numeric', pattern: half ? '[0-9]*[.,]?[0-9]*' : '[0-9]*', value: node.value, placeholder: 'Number', 'aria-label': counts[node.field], autocomplete: 'off',
         oninput: () => {
-          // Only digits: anything else would make the line say nothing.
-          const digits = value.value.replace(/\D/g, '')
+          // Only digits, and one point where a half can be written: anything else would make the line say nothing.
+          const digits = half
+            ? value.value.replace(/[^\d.,]/g, '').replace(',', '.').replace(/[.,]/g, (point, at, all) => (all.indexOf('.') === at ? '.' : ''))
+            : value.value.replace(/\D/g, '')
           if (digits !== value.value) value.value = digits
           node.value = digits
           onChange()

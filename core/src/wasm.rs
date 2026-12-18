@@ -160,6 +160,24 @@ pub fn book_cover_limit() -> u32 {
     books::COVER_LIMIT as u32
 }
 
+/// The longer side of the small picture of a photo, in pixels.
+#[wasm_bindgen]
+pub fn book_thumb_side() -> u32 {
+    books::THUMB_SIDE
+}
+
+/// The most the small picture of a photo may weigh, in bytes.
+#[wasm_bindgen]
+pub fn book_thumb_limit() -> u32 {
+    books::THUMB_LIMIT as u32
+}
+
+/// The most a photo of a book may weigh, in bytes.
+#[wasm_bindgen]
+pub fn book_photo_limit() -> f64 {
+    books::PHOTO_LIMIT as f64
+}
+
 /// A search of the books in words, and whether it says anything yet:
 /// `{ description, blank }`.
 #[wasm_bindgen]
@@ -882,9 +900,9 @@ impl Replica {
         self.0.set_book_page(id, Some(page), now as i64).map_err(|error| fail(error.into()))
     }
 
-    /// Gives a book one to five stars; 0 takes them away.
-    pub fn rate_book(&mut self, id: &str, stars: u8, now: f64) -> JsResult<()> {
-        self.0.rate_book(id, Some(stars), now as i64).map_err(|error| fail(error.into()))
+    /// Gives a book half a star to five stars (`3.5`); 0 takes them away.
+    pub fn rate_book(&mut self, id: &str, stars: f64, now: f64) -> JsResult<()> {
+        self.0.rate_book(id, Some(books::Stars::of(stars)), now as i64).map_err(|error| fail(error.into()))
     }
 
     pub fn trash_book(&mut self, id: &str, now: f64) -> JsResult<()> {
@@ -947,6 +965,68 @@ impl Replica {
 
     pub fn remove_book_cover(&mut self, book: &str, now: f64) -> JsResult<()> {
         Ok(self.0.remove_book_cover(book, now as i64)?)
+    }
+
+    /// The photos kept with a book, in the order they were added:
+    /// `[{ id, book, bookTitle, mime, size, createdAt, unsent }]`.
+    pub fn photos_of(&self, book: &str) -> JsResult<String> {
+        to_json(&self.0.photos_of(book))
+    }
+
+    /// Every photo of a book that is not in the bin, the newest first.
+    pub fn book_photos(&self) -> JsResult<String> {
+        to_json(&self.0.book_photos())
+    }
+
+    /// The small picture of a photo as an address a page can show.
+    pub fn book_photo_thumb(&self, id: &str) -> Option<String> {
+        self.0.book_photo_thumb(id).map(|thumb| thumb.data_url())
+    }
+
+    /// What `FileDownload` reads the photo itself with. It holds the
+    /// photo's key: it is not to leave the page.
+    pub fn book_photo_manifest(&self, id: &str) -> JsResult<String> {
+        to_json(&self.0.book_photo_manifest(id)?)
+    }
+
+    /// Keeps a photo with a book: `manifest_json` is what `FileUpload`
+    /// gave once the photo's chunks were sent, `thumb` the small picture
+    /// of it the page made. Says which photo it is.
+    pub fn add_book_photo(&mut self, book: &str, manifest_json: &str, thumb: &[u8], now: f64) -> JsResult<String> {
+        let manifest: crate::files::Manifest = serde_json::from_str(manifest_json)?;
+        self.0.add_book_photo(book, &manifest, thumb, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    /// Deletes a photo for good. What the server keeps of it goes with
+    /// `file_removals`, once the deletion has synced.
+    pub fn delete_book_photo(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.delete_book_photo(id, now as i64)?)
+    }
+
+    /// Deletes for good the covers and photos of books whose deletion this
+    /// device has seen the server take or hand out; says how many went.
+    /// For after a sync.
+    pub fn drop_lost_book_parts(&mut self, now: f64) -> JsResult<u32> {
+        Ok(self.0.drop_lost_book_parts(now as i64)? as u32)
+    }
+
+    /// Begins an upload whose chunks are written down as they are sent, so
+    /// that the server can be asked to remove them if it never finishes.
+    /// Says under which name.
+    pub fn begin_upload(&mut self) -> JsResult<String> {
+        Ok(self.0.begin_upload()?)
+    }
+
+    /// Writes down a chunk the upload is about to send. Store the replica
+    /// before sending it.
+    pub fn upload_sends(&mut self, upload: &str, chunk: &str) -> JsResult<()> {
+        Ok(self.0.upload_sends(upload, chunk)?)
+    }
+
+    /// The upload is over; `kept` when an item names its chunks now.
+    /// Otherwise they are removed with `file_removals`.
+    pub fn end_upload(&mut self, upload: &str, kept: bool) {
+        self.0.end_upload(upload, kept)
     }
 
     /// Reads Open Library's answers to `book_lookup_requests`, a list in the

@@ -331,9 +331,10 @@ private struct BookQueryLine: View {
                 }
                 .labelsHidden()
                 .fixedSize()
-                // Only digits: anything else would make the line say nothing.
-                TextField("Number", text: Binding(get: { node.value }, set: { node.value = $0.filter { "0123456789".contains($0) }; changed() }))
-                    .keyboardType(.numberPad)
+                // Only digits, and for stars a point, where a half can be written:
+                // anything else would make the line say nothing.
+                TextField("Number", text: Binding(get: { node.value }, set: { node.value = number($0, halves: node.field == "rating"); changed() }))
+                    .keyboardType(node.field == "rating" ? .decimalPad : .numberPad)
                     .textFieldStyle(.roundedBorder)
                     .frame(minWidth: 44)
                     .accessibilityLabel(countNames[node.field] ?? "Number")
@@ -404,4 +405,20 @@ private struct RemoveButton: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Remove")
     }
+}
+
+/// What was typed for a number, with only what a number has: digits, and
+/// with `halves` one point, which a comma is taken for.
+private func number(_ typed: String, halves: Bool) -> String {
+    var pointed = false
+    var kept = ""
+    for letter in typed {
+        if letter.isASCII, letter.isNumber {
+            kept.append(letter)
+        } else if halves, !pointed, letter == "." || letter == "," {
+            kept.append(".")
+            pointed = true
+        }
+    }
+    return kept
 }
