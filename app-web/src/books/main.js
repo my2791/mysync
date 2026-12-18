@@ -847,9 +847,12 @@ async function openBooks(session) {
      * Writes the book, its shelf if it is new, and its cover. Gives the
      * book's id, or nothing when it is not written: the core refuses it, or
      * something changed here was changed on another device too while the
-     * form was open, which is said once unless `sure`.
+     * form was open. That is said once, and written over only when the
+     * reader saves again. With `unasked`, when the form is left without
+     * the reader's say, nobody can be asked: what the other device made of
+     * those fields stays, and the rest of what was typed is written.
      */
-    const save = (sure = false) => {
+    const save = (unasked = false) => {
       const now = typed()
       message.textContent = ''
       if (book) {
@@ -857,10 +860,14 @@ async function openBooks(session) {
         now.untouched = BOOK_FIELDS.map(([field]) => field).filter((field) => same(now[field], opened[field]))
         const current = books.book(id)
         const both = BOOK_FIELDS.filter(([field]) =>
-          current && !now.untouched.includes(field) && !same(current[field], book[field]) && !same(current[field], now[field])).map(([, name]) => name)
-        if (both.length && !sure && warned !== both.join()) {
-          warned = both.join()
-          message.textContent = changedElsewhere(both)
+          current && !now.untouched.includes(field) && !same(current[field], book[field]) && !same(current[field], now[field]))
+        const names = both.map(([, name]) => name).join(', ')
+        if (unasked) {
+          // Also after the warning: it was read, perhaps, but it was not answered.
+          now.untouched.push(...both.map(([field]) => field))
+        } else if (both.length && warned !== names) {
+          warned = names
+          message.textContent = changedElsewhere(both.map(([, name]) => name))
           return null
         }
       }
@@ -889,7 +896,8 @@ async function openBooks(session) {
       dialog,
       changed,
       // Leaves the form without the user's say (the page closes, the site
-      // is signed out): what was typed is kept if the core will take it.
+      // is signed out): what was typed is kept if the core will take it,
+      // but not over what another device changed meanwhile.
       close: () => {
         if (changed()) save(true)
         close()

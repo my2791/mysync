@@ -452,6 +452,32 @@ try {
   await a.page.locator('dialog.bookform').waitFor({ state: 'detached' })
   const merged = await model(a.page, 'book', middlemarch.id)
   assert.deepEqual([merged.publisher, merged.tags, merged.notes, merged.genres], ['Blackwood', ['victorian'], 'Written here.', GENRES_OF_MIDDLEMARCH])
+  // A form that is left without a word, as when the page closes, keeps what
+  // was typed, but nobody said to write over the other device: what both
+  // changed stays as that device left it, warned of or not.
+  for (const warn of [false, true]) {
+    const there = `Written there, ${warn ? 'again' : 'once more'}.`
+    // The other device has all there is before it writes: this is about the form, not about two edits at once.
+    await saved(a.page)
+    await sync(b.page)
+    await eventually(async () => assert.deepEqual((await model(b.page, 'book', middlemarch.id)).tags, ['victorian']), 'the other device is up to date')
+    await a.page.getByRole('button', { name: 'Edit', exact: true }).click()
+    await model(b.page, 'saveBook', middlemarch.id, { notes: there, untouched: all.filter((field) => field !== 'notes') })
+    await saved(b.page)
+    await sync(a.page)
+    await eventually(async () => assert.equal((await model(a.page, 'book', middlemarch.id)).notes, there), 'the notes are here')
+    await field(a.page, 'notes').fill('Typed here, and left.')
+    await field(a.page, 'year').fill(warn ? '1872' : '1871')
+    await field(a.page, 'publisher').fill(warn ? 'Blackwood and Sons' : 'Blackwood & Sons')
+    if (warn) {
+      await a.page.getByRole('button', { name: 'Save', exact: true }).click()
+      await a.page.locator('dialog.bookform .message', { hasText: 'Changed on another device while this form was open: the notes.' }).waitFor()
+    }
+    await a.page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+    await a.page.locator('dialog.bookform').waitFor({ state: 'detached' })
+    const left = await model(a.page, 'book', middlemarch.id)
+    assert.deepEqual([left.notes, left.year, left.publisher, left.tags], [there, warn ? '1872' : '1871', warn ? 'Blackwood and Sons' : 'Blackwood & Sons', ['victorian']])
+  }
   await a.page.locator('button.up').click()
   // The same of a view: renamed here while its search was changed there, it has the new name and the new search.
   await view(a.page, 'Long Austen')
