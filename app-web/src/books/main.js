@@ -101,6 +101,8 @@ async function openBooks(session) {
   let sending = 0
   /** While a photo is looked at: `{ refresh, close }`. */
   let viewer = null
+  /** The settings while they are open: `{ dialog, refresh }`. */
+  let settingsShown = null
   books.hasDraft = () => (editing?.changed?.() ?? false) || !!quoteText.value.trim() || sending > 0
   /** The day the screen was last drawn for; it is drawn again when the day turns. */
   let drawnOn = today()
@@ -478,6 +480,8 @@ async function openBooks(session) {
     renderViews()
     renderPane()
     viewer?.refresh()
+    if (editing?.dialog.isConnected) editing.refresh?.()
+    if (settingsShown?.dialog.isConnected) settingsShown.refresh()
   }
 
   /**
@@ -587,8 +591,10 @@ async function openBooks(session) {
       note.replaceChildren(`Fetching the photo (${weight(shown.size)})…`)
       const mine = (request = new AbortController())
       try {
-        const blob = await books.photo(shown.id, mine.signal)
+        const { picture: blob, kept } = await books.photo(shown.id, mine.signal)
         if (mine.signal.aborted) return
+        // It shows and downloads either way; what is missing is the copy for when there is no network.
+        const unkept = kept ? '' : 'This browser has no room to keep the photo for offline: it is fetched again next time.'
         url = URL.createObjectURL(blob)
         download.href = url
         download.download = `${shown.bookTitle || 'photo'} ${at + 1}.${photoEnding(shown.mime)}`
@@ -604,8 +610,8 @@ async function openBooks(session) {
         if (shows) {
           picture.src = url
           picture.classList.remove('small')
-          note.replaceChildren()
-        } else note.replaceChildren('This browser cannot show this kind of picture. Download it to open it in another app.')
+          note.replaceChildren(unkept)
+        } else note.replaceChildren(`This browser cannot show this kind of picture. Download it to open it in another app. ${unkept}`.trim())
       } catch (error) {
         if (mine.signal.aborted) return
         const offline = error instanceof TypeError
@@ -620,8 +626,10 @@ async function openBooks(session) {
       load()
     }
     function deletePhoto() {
-      if (!confirm('Delete this photo for good?\n\nA photo does not go to the bin. This cannot be undone.')) return
+      // The one that was asked about, whatever is shown when the answer comes.
       const id = ids[at]
+      if (!confirm('Delete this photo for good?\n\nA photo does not go to the bin. This cannot be undone.')) return
+      if (!all().has(id)) return
       if (!attempt(() => books.deletePhoto(id))) return
       say('The photo is deleted.')
     }
@@ -955,8 +963,20 @@ async function openBooks(session) {
     showGenres()
     const tags = h('input', { type: 'text', name: 'tags', value: from.tags.join(' '), autocomplete: 'off', autocapitalize: 'none' })
     // Half stars are offered where the account has them; a half the book has already is there either way.
-    const steps = [5, 4.5, 4, 3.5, 3, 2.5, 2, 1.5, 1, 0.5].filter((n) => Number.isInteger(n) || books.settings().halfStars || n === from.rating)
-    const rating = h('select', { name: 'rating' }, h('option', { value: '0' }, 'Not rated'), steps.map((n) => h('option', { value: String(n), selected: n === from.rating }, `${starsText(n)}  ${n}`)))
+    // The setting is the account's, and can change on another device while the form is open: then the
+    // choices follow it. What is chosen stays chosen, and so stays a choice.
+    const rating = h('select', { name: 'rating' })
+    const showRatings = (chosen) => {
+      const has = book ? books.book(book.id)?.rating : null
+      const halves = books.settings().halfStars
+      const steps = [5, 4.5, 4, 3.5, 3, 2.5, 2, 1.5, 1, 0.5].filter((n) => Number.isInteger(n) || halves || n === from.rating || n === has || n === chosen)
+      // Only when they differ: a list that is open is not to close under the hand.
+      if (rating.dataset.steps === steps.join()) return
+      rating.dataset.steps = steps.join()
+      rating.replaceChildren(h('option', { value: '0' }, 'Not rated'), ...steps.map((n) => h('option', { value: String(n) }, `${starsText(n)}  ${n}`)))
+      rating.value = String(chosen || 0)
+    }
+    showRatings(from.rating)
     const notes = h('textarea', { name: 'notes', rows: '4' }, from.notes)
     // Only a new book is put on a shelf here: one that is there has its readings below.
     const shelf = h('select', { name: 'shelf' }, h('option', { value: 'want' }, 'To read'), h('option', { value: 'reading' }, 'Reading, from today'), h('option', { value: 'read' }, 'Read, some day'))
@@ -1105,6 +1125,8 @@ async function openBooks(session) {
     editing = {
       dialog,
       changed,
+      // After a sync: half stars may have been turned on or off elsewhere.
+      refresh: () => showRatings(Number(rating.value)),
       // Leaves the form without the user's say (the page closes, the site
       // is signed out): what was typed is kept if the core will take it,
       // but not over what another device changed meanwhile.
@@ -1147,6 +1169,8 @@ async function openBooks(session) {
     const close = () => dialog.remove()
     const halves = h('input', { type: 'checkbox', name: 'halfStars', onchange: () => attempt(() => books.setHalfStars(halves.checked)) })
     halves.checked = books.settings().halfStars
+    // The setting is the account's: another device may change it while this is open.
+    settingsShown = { dialog, refresh: () => { halves.checked = books.settings().halfStars } }
     dialog.append(
       h('header.bar', {}, h('strong', {}, 'Settings'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')),
       h('div.body', {},
@@ -1202,7 +1226,7 @@ async function openBooks(session) {
     render()
     if (outcome.book_notice) say(outcome.book_notice)
     // The server has the deletions now: it can let go of the photos that went with them.
-    if (!outcome.more) books.removeDeletedPhotos()
+    if (!outcome.more) books.tidyAfterSync()
   })
   books.addEventListener('signedout', async () => {
     // The session ended on the server, as it does when the password is

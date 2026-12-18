@@ -252,6 +252,14 @@ pub struct Replica {
     /// Files whose removal was put off the last time it was prepared; see
     /// `put_off_removal`. Not kept.
     removals_put_off: BTreeSet<String>,
+    /// Uploads under way: what they have sent is listed in `removals` in
+    /// case they never finish, and is not to be removed while they run;
+    /// see `files`. Not kept: one that the app was closed on has stopped.
+    uploads: BTreeSet<String>,
+    /// Items that were here and that the server has as deleted: it took
+    /// this device's deletion, or handed out another's. Not kept. An item
+    /// that is merely not here proves nothing: it may not be fetched yet.
+    seen_deleted: BTreeSet<String>,
     pending: Option<BTreeMap<String, Pushed>>,
     /// What last went out for an item that still waits for its answer, and
     /// how it was sealed: it goes out again just so for as long as the item
@@ -292,6 +300,8 @@ impl Replica {
             removals: BTreeMap::new(),
             removals_touched: BTreeSet::new(),
             removals_put_off: BTreeSet::new(),
+            uploads: BTreeSet::new(),
+            seen_deleted: BTreeSet::new(),
             pending: None,
             sealed: BTreeMap::new(),
             touched: BTreeSet::new(),
@@ -475,6 +485,29 @@ impl Replica {
         self.removals_put_off.remove(id)
     }
 
+    /// Whether an item that was on this device is deleted on the server,
+    /// as far as this device has seen since it was opened: the server took
+    /// its deletion from here, or handed out one made elsewhere. `false`
+    /// says nothing: an item that is not here may be one that was deleted
+    /// before this device was opened, or one that is not fetched yet.
+    pub(crate) fn seen_deleted(&self, id: &str) -> bool {
+        self.seen_deleted.contains(id) && !self.entries.contains_key(id)
+    }
+
+    /// Whether an upload is under way under this name: see `files`.
+    pub(crate) fn uploading(&self, id: &str) -> bool {
+        self.uploads.contains(id)
+    }
+
+    /// Notes that an upload is under way, or that it has stopped.
+    pub(crate) fn set_uploading(&mut self, id: &str, on: bool) {
+        if on {
+            self.uploads.insert(id.into());
+        } else {
+            self.uploads.remove(id);
+        }
+    }
+
     /// The files deleted for good whose chunks the server may still have.
     pub(crate) fn removals(&self) -> &BTreeMap<String, Vec<String>> {
         &self.removals
@@ -625,6 +658,7 @@ impl Replica {
                 entry.base = (!pushed.deleted).then(|| pushed.content.clone());
             } else if entry.deleted {
                 self.entries.remove(&accepted.id);
+                self.seen_deleted.insert(accepted.id.clone());
             } else {
                 entry.dirty = false;
                 entry.base = None;
@@ -730,6 +764,7 @@ impl Replica {
                 self.entries.insert(id.clone(), entry);
             } else if entry.deleted {
                 self.entries.remove(id);
+                self.seen_deleted.insert(id.clone());
             } else {
                 entry.dirty = false;
                 entry.base = None;
@@ -769,6 +804,7 @@ impl Replica {
                 }
                 Remote::Gone(version) if version > known => {
                     self.entries.remove(id);
+                    self.seen_deleted.insert(id.clone());
                     outcome.changed.push(id.clone());
                 }
                 // A deletion from before this version, or one nobody sealed.
@@ -787,6 +823,7 @@ impl Replica {
             // Deleted on both sides.
             (true, Remote::Gone(_) | Remote::Unproven) => {
                 self.entries.remove(id);
+                self.seen_deleted.insert(id.clone());
             }
             // Deleted here, and the server is behind what was deleted: an
             // old version handed out again brings nothing back. It may as

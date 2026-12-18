@@ -271,9 +271,28 @@ final class BooksModel: SyncedModel {
         }
         // Before anything is sent: a book that is gone keeps no photo.
         guard replica.book(id: book) != nil else { throw PhotoProblem(text: "The book is no longer there.") }
-        let manifest = try await PhotoChunks(info: info).send(ready.bytes, mime: ready.mime)
+        // What is sent is written down first, and stored: chunks that end
+        // up with no photo (the server is full, the connection drops, the
+        // book went meanwhile, the app is closed) are on the server all
+        // the same, and it is asked to remove them.
+        let upload = try replica.beginUpload()
+        var kept = false
+        defer {
+            replica.endUpload(upload: upload, kept: kept)
+            if kept {
+                stored()
+            } else {
+                // Asked at once where the server can be: what it kept of this counts toward the account's limit.
+                storeQuietly()
+                removeDeleted()
+            }
+        }
+        let manifest = try await PhotoChunks(info: info).send(ready.bytes, mime: ready.mime) { [self] hash in
+            try replica.uploadSends(upload: upload, chunk: hash)
+            storeQuietly()
+        }
         _ = try replica.addBookPhoto(book: book, manifest: manifest, thumb: ready.thumb, now: now())
-        stored()
+        kept = true
     }
 
     /// A photo itself: fetched from the server chunk by chunk and opened
@@ -490,8 +509,16 @@ final class BooksModel: SyncedModel {
     /// Only what touched a book or a quote is this app's to say.
     override func synced(_ outcome: SyncOutcome) {
         if !outcome.bookNotice.isEmpty { notice = outcome.bookNotice }
+        guard !outcome.more else { return }
+        // A cover or a photo that was added here to a book another device
+        // deleted for good meanwhile shows nowhere: it goes, now that this
+        // device has seen the deletion.
+        if let dropped = try? replica.dropLostBookParts(now: now()), dropped > 0 {
+            thumbs.removeAllObjects()
+            stored()
+        }
         // The server has the deletions now: it can let go of the photos that went with them.
-        if !outcome.more { removeDeleted() }
+        removeDeleted()
     }
 }
 

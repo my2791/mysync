@@ -236,6 +236,50 @@ impl Replica {
         Ok(())
     }
 
+    // An upload sends its chunks before there is an item to name them. One
+    // that stops half way (the server is full, the connection drops, the
+    // app is closed) would leave what it sent on the server with nothing
+    // on any device to say so, counted toward the account's limit for
+    // good. So an upload writes down each chunk before it sends it, under
+    // a name of its own, where the chunks of files deleted for good are
+    // written down: what is listed there is asked to be removed, less what
+    // an item uses. While the upload runs its list is left alone.
+
+    /// Begins an upload whose chunks are written down as they are sent.
+    /// Says under which name. Follow with [`Replica::upload_sends`] before
+    /// each chunk, and with [`Replica::end_upload`] however it ends.
+    pub fn begin_upload(&mut self) -> Result<String> {
+        let id = crate::crypto::new_id()?;
+        self.set_uploading(&id, true);
+        Ok(id)
+    }
+
+    /// Writes down a chunk that the upload is about to send. Store the
+    /// replica before sending it: what is not stored is not known after
+    /// the app was closed.
+    pub fn upload_sends(&mut self, upload: &str, chunk: &str) -> Result<()> {
+        if !self.uploading(upload) || !is_digest(chunk) {
+            return Err(invalid());
+        }
+        let mut sent = self.removals().get(upload).cloned().unwrap_or_default();
+        if !sent.iter().any(|known| known == chunk) {
+            sent.push(chunk.into());
+            self.set_removal(upload, Some(sent));
+        }
+        Ok(())
+    }
+
+    /// The upload is over. With `kept`, an item names its chunks now, and
+    /// the list is forgotten. Without, it stopped before that: its chunks
+    /// stay listed, and are removed from the server like those of a file
+    /// deleted for good ([`Replica::file_removals`]).
+    pub fn end_upload(&mut self, upload: &str, kept: bool) {
+        self.set_uploading(upload, false);
+        if kept {
+            self.set_removal(upload, None);
+        }
+    }
+
     /// The files deleted for good whose data the server can remove now: it
     /// has taken the deletion, or the file never left this device. One that
     /// is back, because an edit made on another device won over the
@@ -254,6 +298,8 @@ impl Replica {
             match self.presence(&id) {
                 Presence::Live => self.set_removal(&id, None),
                 Presence::Leaving => {}
+                // An upload under way: what it sent is still wanted.
+                Presence::Gone if self.uploading(&id) => {}
                 Presence::Gone => ready.push(id),
             }
         }

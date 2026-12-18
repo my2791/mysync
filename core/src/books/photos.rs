@@ -90,7 +90,8 @@ impl Replica {
     /// Every photo of a book that is not in the bin, the newest first.
     /// One whose book is gone, deleted for good on another device while
     /// the photo was added on this one, shows nowhere, as its cover does
-    /// not: it goes when the bin is next emptied.
+    /// not: it goes once this device has seen the book's deletion
+    /// ([`Replica::drop_lost_book_parts`]).
     pub fn book_photos(&self) -> Vec<Photo> {
         let mut photos = self.photos_where(|_, book| book.is_some_and(|book| book.trashed_at.is_none()));
         photos.sort_by_cached_key(|photo| (std::cmp::Reverse(photo.created_at), photo.id.clone()));
@@ -266,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn a_photo_added_to_a_book_deleted_elsewhere_goes_with_the_next_bin() {
+    fn a_photo_added_to_a_book_deleted_elsewhere_goes_once_that_is_seen() {
         let mut server = MemoryServer::default();
         let (mut a, mut b) = (Replica::new([7; 32]), Replica::new([7; 32]));
         let id = book(&mut a, "Dune", 1);
@@ -274,15 +275,119 @@ mod tests {
         sync(&mut b, &mut server);
         a.trash_book(&id, 2).unwrap();
         a.empty_book_bin(3).unwrap();
-        let photo = b.add_book_photo(&id, &taken(b"a page", "image/jpeg"), JPEG, 4).unwrap();
+        let page = taken(b"a page", "image/jpeg");
+        let photo = b.add_book_photo(&id, &page, JPEG, 4).unwrap();
+        // Until it has synced the book is there, as far as this device knows.
+        assert_eq!((b.drop_lost_book_parts(4).unwrap(), b.photos_of(&id).len()), (0, 1));
         sync(&mut a, &mut server);
         sync(&mut b, &mut server);
-        sync(&mut a, &mut server);
         for replica in [&a, &b] {
             assert!(replica.book(&id).is_none() && replica.book_photos().is_empty());
         }
-        a.empty_book_bin(5).unwrap();
+        // The device that added it was handed the book's deletion: the
+        // photo shows nowhere, and it has the server remove its chunks.
+        assert_eq!(b.drop_lost_book_parts(5).unwrap(), 1);
+        assert!(b.file_removals().is_empty(), "the server has not taken the deletion yet");
+        sync(&mut b, &mut server);
+        assert_eq!(b.file_removals(), std::slice::from_ref(&photo));
+        assert_eq!(b.file_removal_chunks(&photo, &[]), page.chunks);
+    }
+
+    #[test]
+    fn a_photo_stays_while_its_book_is_not_fetched_yet() {
+        let mut server = MemoryServer::default();
+        let mut a = Replica::new([7; 32]);
+        let (kept, binned) = (book(&mut a, "Dune", 1), book(&mut a, "Emma", 2));
         sync(&mut a, &mut server);
-        assert_eq!(a.file_removals(), [photo]);
+        let photo = a.add_book_photo(&kept, &taken(b"a page", "image/jpeg"), JPEG, 3).unwrap();
+        a.set_book_cover(&kept, JPEG, 3).unwrap();
+        a.trash_book(&binned, 4).unwrap();
+        sync(&mut a, &mut server);
+        // Changed after that: the server hands the book out after its photo.
+        a.rate_book(&kept, Some(super::super::Stars::of(4.0)), 5).unwrap();
+        sync(&mut a, &mut server);
+
+        // A device that has just signed in, and got the first page only:
+        // the photo, the cover and the book in the bin. The photo's book
+        // is not here yet, which is no sign that it was deleted.
+        let mut b = Replica::new([7; 32]);
+        server.page = 3;
+        let request = b.begin_sync().unwrap();
+        assert!(b.finish_sync(&server.sync(&request)).unwrap().more);
+        assert!(b.book(&kept).is_none() && b.book_bin().len() == 1);
+        assert_eq!(b.live_items().filter(|(_, content, _)| content.kind == PHOTO).count(), 1);
+        assert_eq!(b.empty_book_bin(6).unwrap(), 1);
+        assert_eq!(b.drop_lost_book_parts(6).unwrap(), 0);
+        sync(&mut b, &mut server);
+        sync(&mut a, &mut server);
+        assert_eq!(b.drop_lost_book_parts(7).unwrap(), 0);
+        for replica in [&mut a, &mut b] {
+            assert!(replica.book(&binned).is_none());
+            let photos = replica.photos_of(&kept);
+            assert_eq!((photos.len(), photos[0].id.as_str()), (1, photo.as_str()));
+            assert!(replica.book_cover(&kept).is_some());
+            assert!(replica.file_removals().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_upload_that_stops_leaves_its_chunks_to_be_removed() {
+        let mut server = MemoryServer::default();
+        let mut replica = Replica::new([7; 32]);
+        let id = book(&mut replica, "Dune", 1);
+        sync(&mut replica, &mut server);
+        let page = taken(&vec![7; crate::files::CHUNK + 1], "image/jpeg");
+        assert_eq!(page.chunks.len(), 2);
+
+        // The second chunk is refused: the server is full. The first is there.
+        let stopped = replica.begin_upload().unwrap();
+        replica.upload_sends(&stopped, &page.chunks[0]).unwrap();
+        replica.upload_sends(&stopped, &page.chunks[1]).unwrap();
+        assert!(replica.upload_sends(&stopped, "not a chunk").is_err());
+        assert!(replica.file_removals().is_empty(), "it is still under way");
+        replica.end_upload(&stopped, false);
+        assert_eq!(replica.file_removals(), std::slice::from_ref(&stopped));
+        assert_eq!(replica.file_removal_chunks(&stopped, &[]), sorted(&page.chunks));
+        // That is kept: the app may be closed before the server is asked.
+        let kept = replica.drain_persist().unwrap();
+        assert!(kept.iter().any(|op| op.key == format!("removal:{stopped}") && op.value.is_some()));
+        replica.file_removed(&stopped);
+        assert!(replica.upload_sends(&stopped, &page.chunks[0]).is_err(), "it is over");
+
+        // One that ends with a photo has nothing to remove.
+        let done = replica.begin_upload().unwrap();
+        for chunk in &page.chunks {
+            replica.upload_sends(&done, chunk).unwrap();
+        }
+        let photo = replica.add_book_photo(&id, &page, JPEG, 2).unwrap();
+        replica.end_upload(&done, true);
+        sync(&mut replica, &mut server);
+        assert!(replica.file_removals().is_empty());
+
+        // One that the app was closed on: the list was stored, and after
+        // that the upload is not known as under way any more.
+        let closed = replica.begin_upload().unwrap();
+        let other = taken(b"another page", "image/png");
+        replica.upload_sends(&closed, &other.chunks[0]).unwrap();
+        let records = replica.drain_persist().unwrap();
+        let stored = records.iter().filter_map(|op| Some((op.key.as_str(), op.value.as_deref()?)));
+        let mut reopened = Replica::load([7; 32], stored).unwrap();
+        assert_eq!(reopened.file_removals(), std::slice::from_ref(&closed));
+        assert_eq!(reopened.file_removal_chunks(&closed, &[]), other.chunks);
+
+        // And one that was closed on after the photo was kept: what a
+        // photo uses is never removed, whatever a list says.
+        replica.add_book_photo(&id, &other, JPEG, 3).unwrap();
+        replica.end_upload(&closed, false);
+        sync(&mut replica, &mut server);
+        assert_eq!(replica.file_removals(), std::slice::from_ref(&closed));
+        assert!(replica.file_removal_chunks(&closed, &[]).is_empty());
+        assert_eq!(replica.photos_of(&id)[0].id, photo);
+    }
+
+    fn sorted(chunks: &[String]) -> Vec<String> {
+        let mut chunks = chunks.to_vec();
+        chunks.sort();
+        chunks
     }
 }

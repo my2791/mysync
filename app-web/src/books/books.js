@@ -282,19 +282,28 @@ export class Books extends Synced {
     if (!PHOTO_KINDS.test(file.type) || !file.size) throw Error('A photo is a JPEG, PNG, WebP, GIF, HEIC or AVIF picture.')
     if (file.size > book_photo_limit()) throw Error(`A photo takes ${Math.round(book_photo_limit() / 1024 / 1024)} MB at most.`)
     const thumb = await thumbOf(file)
+    // Before anything is sent: a book that is gone keeps no photo.
+    if (!this.book(book)) throw Error('The book is no longer there.')
     const upload = new FileUpload(BigInt(file.size), file.type)
+    // What is sent is written down first, and stored: chunks that end up
+    // with no photo (the server is full, the connection drops, the book
+    // went meanwhile, the page is closed) are on the server all the same,
+    // and it is asked to remove them.
+    const sending = core(() => this.replica.begin_upload())
+    let kept = false
     try {
-      // Before anything is sent: a book that is gone keeps no photo.
-      if (!this.book(book)) throw Error('The book is no longer there.')
       for (let offset = 0; offset < file.size; offset += CHUNK) {
         const bytes = await file.slice(offset, offset + CHUNK).arrayBuffer()
         const sealed = upload.push(new Uint8Array(bytes))
+        if (this.stopped) throw Error('Session ended')
+        core(() => this.replica.upload_sends(sending, upload.last_hash()))
+        await this.persist()
         await this.chunks.request(upload.last_hash(), sealed)
         progress(Math.min(offset + CHUNK, file.size))
       }
       if (this.stopped) throw Error('Session ended')
       const id = core(() => this.replica.add_book_photo(book, upload.manifest(), thumb, Date.now()))
-      this.changed()
+      kept = true
       return id
     } catch (error) {
       // A photo is sent when it is added: there is nowhere to keep it meanwhile.
@@ -302,19 +311,29 @@ export class Books extends Synced {
       throw error
     } finally {
       upload.free()
+      this.replica.end_upload(sending, kept)
+      if (kept) this.changed()
+      else if (!this.stopped) {
+        // Asked at once where the server can be: what it kept of this counts toward the account's limit.
+        this.persist()
+        this.removeDeletedPhotos()
+      }
     }
   }
 
   /**
-   * A photo itself, as a Blob: fetched from the server chunk by chunk and
-   * opened here. What was fetched is kept, sealed, so that the photo
-   * shows again without the server; `signal` gives the fetching up.
+   * A photo itself: fetched from the server chunk by chunk and opened
+   * here. What was fetched is kept, sealed, so that the photo shows again
+   * without the server, where this browser has room for it: a browser
+   * that has none shows the photo all the same. Gives `{ picture, kept }`,
+   * a Blob and whether it is here for offline; `signal` gives the
+   * fetching up.
    */
   async photo(id, signal) {
     const manifest = this.photoManifest(id)
     const parts = []
-    await this.chunks.stream(manifest, { pin: !!globalThis.caches, signal, write: (bytes) => parts.push(bytes) })
-    return new Blob(parts, { type: manifest.mime })
+    const { kept } = await this.chunks.stream(manifest, { pin: 'try', signal, write: (bytes) => parts.push(bytes) })
+    return { picture: new Blob(parts, { type: manifest.mime }), kept }
   }
 
   /** Deletes a photo, for good. What the server keeps of it goes after the next sync. */
@@ -339,6 +358,21 @@ export class Books extends Synced {
    */
   removeDeletedPhotos() {
     return this.chunks.removeDeleted()
+  }
+
+  /**
+   * For after a sync that left nothing to fetch. A cover or a photo that
+   * was added here to a book another device deleted for good meanwhile
+   * shows nowhere: it goes, now that this device has seen the deletion.
+   * Then the server is asked to remove what it keeps of deleted photos.
+   */
+  tidyAfterSync() {
+    if (this.stopped) return
+    if (core(() => this.replica.drop_lost_book_parts(Date.now())) > 0) {
+      this.thumbs.clear()
+      this.changed()
+    }
+    return this.removeDeletedPhotos()
   }
 
   quote(id) {

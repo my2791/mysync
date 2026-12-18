@@ -125,8 +125,12 @@ struct PhotoChunks {
     }
 
     /// Seals a photo and sends it, chunk by chunk. Gives its manifest, for
-    /// the core to keep with the photo's entry.
-    func send(_ photo: Data, mime: String) async throws -> String {
+    /// the core to keep with the photo's entry. `sending` is told each
+    /// chunk before it goes, to write it down: one that is sent and ends
+    /// up with no photo is to be removed from the server again.
+    func send(
+        _ photo: Data, mime: String, sending: @MainActor @Sendable (String) throws -> Void
+    ) async throws -> String {
         let upload = try FileUpload(size: UInt64(photo.count), mime: mime)
         var sent = 0
         while sent < photo.count {
@@ -134,6 +138,7 @@ struct PhotoChunks {
             let from = photo.startIndex + sent
             let sealed = try upload.push(bytes: photo.subdata(in: from..<(from + count)))
             guard let hash = upload.lastHash() else { throw URLError(.cannotDecodeContentData) }
+            try await sending(hash)
             _ = try await transfer(hash, body: sealed)
             sent += count
         }
@@ -284,6 +289,9 @@ struct PhotoViewer: View {
     /// The photo on the screen, by its id; empty until the first is.
     @State private var current = ""
     @State private var confirming = false
+    /// The photo a deletion is being asked about: the one that was on the
+    /// screen when Delete was tapped, whatever is on it by the answer.
+    @State private var asked: String?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -307,6 +315,7 @@ struct PhotoViewer: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button(role: .destructive) {
+                        asked = current
                         confirming = true
                     } label: {
                         Label("Delete", systemImage: "trash")
@@ -326,7 +335,8 @@ struct PhotoViewer: View {
                 }
             }
             .confirmationDialog("Delete this photo for good?", isPresented: $confirming, titleVisibility: .visible) {
-                Button("Delete photo", role: .destructive) { delete(here) }
+                // The one that was asked about, by its id: never the one that is shown now.
+                Button("Delete photo", role: .destructive) { deleteAsked() }
             } message: {
                 Text("A photo does not go to the bin. This cannot be undone.")
             }
@@ -335,6 +345,12 @@ struct PhotoViewer: View {
             if current.isEmpty, !ids.isEmpty { current = ids[min(max(start, 0), ids.count - 1)] }
         }
         .onChange(of: here.map(\.id)) { left in
+            // The photo that was asked about went, deleted on another
+            // device: the question goes with it, and deletes nothing.
+            if let gone = asked, !left.contains(gone) {
+                asked = nil
+                confirming = false
+            }
             // The one on the screen went: the next takes its place, or the last; with none left there is nothing to show.
             if left.isEmpty {
                 dismiss()
@@ -345,10 +361,12 @@ struct PhotoViewer: View {
         }
     }
 
-    /// Deletes the photo on the screen.
-    private func delete(_ here: [BookPhoto]) {
-        guard here.contains(where: { $0.id == current }) else { return }
-        books.deletePhoto(current)
+    /// Deletes the photo that was asked about, if it is still there.
+    private func deleteAsked() {
+        guard let id = asked else { return }
+        asked = nil
+        guard books.photos.contains(where: { $0.id == id }) else { return }
+        books.deletePhoto(id)
         books.say("Photo deleted.")
     }
 }

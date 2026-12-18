@@ -127,17 +127,27 @@ export class Files {
   }
 
   // Await each write before fetching the next chunk. Pinning verifies
-  // the same stream without retaining plaintext.
+  // the same stream without retaining plaintext. With `pin: 'try'` the
+  // sealed chunks are kept for offline use where the browser has room, and
+  // the stream goes on where it has none. Resolves to `{ kept }`: whether
+  // every chunk is in this browser now.
   async stream(data, { pin = false, signal, write } = {}) {
-    const cache = globalThis.caches && await offline()
-    if (!cache && pin) throw Error('Offline storage unavailable')
+    const trying = pin === 'try'
+    let cache = null
+    try {
+      cache = globalThis.caches ? await offline() : null
+    } catch (error) {
+      if (!trying) throw error
+    }
+    if (!cache && pin && !trying) throw Error('Offline storage unavailable')
+    let kept = !!cache
     data = this.manifest(data)
     const reader = new FileDownload(JSON.stringify(data))
     let count = 0
     try {
       for (const [index, hash] of data.chunks.entries()) {
         const key = new URL('./offline/' + hash, location.href).href
-        const cached = await cache?.match(key)
+        const cached = await (trying ? cache?.match(key).catch(() => undefined) : cache?.match(key))
         signal?.throwIfAborted()
         if (this.stopped) throw Error('Session ended')
         const bytes = new Uint8Array(cached ? await cached.arrayBuffer() : await this.request(hash, undefined, signal))
@@ -145,15 +155,20 @@ export class Files {
         try {
           plain = reader.read(index, bytes)
         } catch (error) {
-          if (cached) await cache.delete(key)
+          if (cached) await cache.delete(key).catch(() => {})
           throw error
         }
         if (this.stopped) throw Error('Session ended')
-        if (pin && !cached) await cache.put(key, new Response(bytes))
+        if (cache && pin && !cached) {
+          // A browser that is out of room refuses: what was read is good all the same.
+          if (trying) await cache.put(key, new Response(bytes)).catch(() => { kept = false })
+          else await cache.put(key, new Response(bytes))
+        } else if (!cached) kept = false
         count += plain.length
         await write?.(plain, count)
       }
       if (count !== data.size || this.stopped) throw Error('Incomplete download')
+      return { kept }
     } finally {
       reader.free()
     }

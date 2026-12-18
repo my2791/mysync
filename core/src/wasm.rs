@@ -1003,6 +1003,32 @@ impl Replica {
         Ok(self.0.delete_book_photo(id, now as i64)?)
     }
 
+    /// Deletes for good the covers and photos of books whose deletion this
+    /// device has seen the server take or hand out; says how many went.
+    /// For after a sync.
+    pub fn drop_lost_book_parts(&mut self, now: f64) -> JsResult<u32> {
+        Ok(self.0.drop_lost_book_parts(now as i64)? as u32)
+    }
+
+    /// Begins an upload whose chunks are written down as they are sent, so
+    /// that the server can be asked to remove them if it never finishes.
+    /// Says under which name.
+    pub fn begin_upload(&mut self) -> JsResult<String> {
+        Ok(self.0.begin_upload()?)
+    }
+
+    /// Writes down a chunk the upload is about to send. Store the replica
+    /// before sending it.
+    pub fn upload_sends(&mut self, upload: &str, chunk: &str) -> JsResult<()> {
+        Ok(self.0.upload_sends(upload, chunk)?)
+    }
+
+    /// The upload is over; `kept` when an item names its chunks now.
+    /// Otherwise they are removed with `file_removals`.
+    pub fn end_upload(&mut self, upload: &str, kept: bool) {
+        self.0.end_upload(upload, kept)
+    }
+
     /// Reads Open Library's answers to `book_lookup_requests`, a list in the
     /// order of the questions: `[{ title, authors, publisher, year, pages,
     /// isbn, language, genres, coverUrl, known }]`, `known` being the id of a book

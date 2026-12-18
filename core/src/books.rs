@@ -999,22 +999,33 @@ impl Replica {
         for quote in &quotes {
             self.delete(&quote.id, now)?;
         }
-        // A cover whose book was deleted for good on another device, while
-        // the cover was set on this one, shows nowhere: it goes too. So
-        // does a photo that was added to such a book.
-        let here: Vec<String> = self.every_book().into_iter().map(|book| book.id).collect();
+        self.drop_lost_book_parts(now)?;
+        Ok(books.len() + quotes.len())
+    }
+
+    /// Deletes for good the covers and photos of books that were deleted
+    /// for good on another device while this one still added to them: they
+    /// show nowhere, and a photo's chunks would stay on the server. Says
+    /// how many went. Call it after a sync, and with the bin's emptying.
+    ///
+    /// Only what this device has seen counts: the book was here, and the
+    /// server took or handed out its deletion ([`Replica::seen_deleted`]).
+    /// A book that is merely not here is no reason. On a device that is
+    /// still fetching, the photo of a book can be here before the book is,
+    /// and it is the book's all the same.
+    pub fn drop_lost_book_parts(&mut self, now: i64) -> Result<usize> {
         let lost: Vec<String> = self
             .live_items()
             .filter(|(_, content, _)| content.kind == COVER || content.kind == photos::PHOTO)
             .filter(|(_, content, _)| {
-                !content.fields.get(OF).and_then(Value::as_str).is_some_and(|book| here.iter().any(|id| id == book))
+                content.fields.get(OF).and_then(Value::as_str).is_some_and(|book| self.seen_deleted(book))
             })
             .map(|(id, _, _)| id.to_string())
             .collect();
-        for id in lost {
-            self.delete_for_good(&id, now)?;
+        for id in &lost {
+            self.delete_for_good(id, now)?;
         }
-        Ok(books.len() + quotes.len())
+        Ok(lost.len())
     }
 
     // ---- quotes ----
@@ -2178,7 +2189,9 @@ mod tests {
             assert_eq!((kept.len(), kept[0].id.as_str(), kept[0].book_title.as_str()), (1, quote.as_str(), ""));
         }
         assert!(a.export_books_json().contains("\"quotesWithoutBook\": [\n    {"));
-        // The cover shows nowhere, and goes when the bin is next emptied.
+        // The cover shows nowhere. The device that set it was handed the
+        // book's deletion, and drops it; so does the one that deleted the book.
+        assert_eq!(b.drop_lost_book_parts(6).unwrap(), 1);
         a.empty_book_bin(6).unwrap();
         assert!(a.live_items().all(|(_, content, _)| content.kind != COVER));
         assert_eq!(a.quotes("").len(), 1);

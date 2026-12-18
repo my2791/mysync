@@ -30,6 +30,8 @@ struct BookView: View {
     @State private var problem: String?
     /// The pictures chosen from the library, until they are taken in.
     @State private var picked: [PhotosPickerItem] = []
+    /// How many of the pictures that were chosen are still to be read.
+    @State private var waiting = 0
     /// The camera is open.
     @State private var shooting = false
     /// The photos that are looked at, large.
@@ -127,7 +129,7 @@ struct BookView: View {
                 shooting = false
                 // As the camera took it, at the weight of a photo.
                 guard let picture = image?.jpegData(compressionQuality: 0.92) else { return }
-                Task { await add([picture]) }
+                Task { await add(picture) }
             }
             .ignoresSafeArea()
         }
@@ -248,10 +250,10 @@ struct BookView: View {
                     Label("Take a photo", systemImage: "camera")
                 }
             }
-            if books.sendingPhotos > 0 {
+            if books.sendingPhotos + waiting > 0 {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("Sending \(howManyPhotos(books.sendingPhotos))…").foregroundStyle(.secondary)
+                    Text("Sending \(howManyPhotos(books.sendingPhotos + waiting))…").foregroundStyle(.secondary)
                 }
             }
         } header: {
@@ -261,33 +263,38 @@ struct BookView: View {
         }
     }
 
-    /// Takes in the pictures chosen from the library, one after another.
+    /// Takes in the pictures chosen from the library one at a time: each is
+    /// read, sent and let go before the next is read, so that twenty of
+    /// them weigh no more on the phone than one.
     private func take(_ items: [PhotosPickerItem]) async {
-        var pictures: [Data] = []
-        var unread = 0
+        waiting += items.count
+        var (failed, why) = (0, "")
         for item in items {
-            if let picture = try? await item.loadTransferable(type: Data.self) {
-                pictures.append(picture)
-            } else {
-                unread += 1
-            }
-        }
-        await add(pictures, unread: unread)
-    }
-
-    /// Keeps pictures with this book, and says how that went.
-    private func add(_ pictures: [Data], unread: Int = 0) async {
-        var failed = unread
-        var why = unread > 0 ? "A picture could not be read." : ""
-        for picture in pictures {
+            let picture = try? await item.loadTransferable(type: Data.self)
+            waiting -= 1
             do {
+                guard let picture else { throw PhotoProblem(text: "A picture could not be read.") }
                 try await books.addPhoto(to: id, picture: picture)
             } catch {
                 failed += 1
                 why = photoProblem(error)
             }
         }
-        let all = pictures.count + unread
+        report(all: items.count, failed: failed, why: why)
+    }
+
+    /// Keeps one picture with this book: the one the camera took.
+    private func add(_ picture: Data) async {
+        do {
+            try await books.addPhoto(to: id, picture: picture)
+            report(all: 1, failed: 0, why: "")
+        } catch {
+            report(all: 1, failed: 1, why: photoProblem(error))
+        }
+    }
+
+    /// Says how adding photos went.
+    private func report(all: Int, failed: Int, why: String) {
         if failed == 0 {
             books.say(all == 1 ? "Photo added." : "\(all) photos added.")
         } else {

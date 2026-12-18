@@ -160,7 +160,7 @@ const shot = async (page, name) => shots && page.screenshot({ path: join(shots, 
 // What the server keeps of the photos: the sealed chunks, as files.
 const chunks = () => (existsSync(join(dir, 'objects')) ? readdirSync(join(dir, 'objects'), { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => readFileSync(join(entry.parentPath, entry.name))) : [])
 // The bytes of a photo as a device opens it, and how wide the picture the viewer shows is.
-const opened = (page, id) => page.evaluate(async (id) => [...new Uint8Array(await (await window.mybooks.books.photo(id)).arrayBuffer())], id)
+const opened = (page, id) => page.evaluate(async (id) => [...new Uint8Array(await (await window.mybooks.books.photo(id)).picture.arrayBuffer())], id)
 const shownWidth = (page) => page.locator('dialog.photo img:not(.small)').evaluate((img) => img.decode().then(() => img.naturalWidth))
 
 try {
@@ -613,20 +613,36 @@ try {
   await saved(a.page)
   await sync(b.page)
   await eventually(async () => assert.equal((await model(b.page, 'settings')).halfStars, true), 'the other device gives half stars too')
+  // A form that is open then offers what the account allows now, and keeps what was typed in it.
+  const ratings = () => field(a.page, 'rating').locator('option').evaluateAll((options) => options.map((option) => option.value))
+  await a.page.locator('.books button.what').click()
+  await a.page.getByRole('button', { name: 'Edit', exact: true }).click()
+  assert.deepEqual(await ratings(), ['0', '5', '4.5', '4', '3.5', '3', '2.5', '2', '1.5', '1', '0.5'])
+  await field(a.page, 'publisher').fill('Typed meanwhile')
   await model(b.page, 'setHalfStars', false)
   await saved(b.page)
   await sync(a.page)
   // Whole stars only, then; but the half the book has stays, and is shown.
-  await a.page.locator('.books button.what').click()
+  await eventually(async () => assert.deepEqual(await ratings(), ['0', '5', '4.5', '4', '3', '2', '1']), 'the open form offers whole stars only')
+  assert.deepEqual([await field(a.page, 'rating').inputValue(), await field(a.page, 'publisher').inputValue()], ['4.5', 'Typed meanwhile'])
   await eventually(async () => assert.equal(await a.page.locator('.book .rate button').count(), 5), 'a star is one button again')
   assert.deepEqual([(await model(a.page, 'book', book.id)).rating, await a.page.locator('.book .rate .half').count()], [4.5, 1])
-  await a.page.getByRole('button', { name: 'Edit', exact: true }).click()
-  assert.deepEqual(await field(a.page, 'rating').locator('option').evaluateAll((options) => options.map((option) => option.value)), ['0', '5', '4.5', '4', '3', '2', '1'])
-  assert.equal(await field(a.page, 'rating').inputValue(), '4.5')
   // A form that changes something else leaves the half as it is.
   await field(a.page, 'publisher').fill('Penguin')
   await a.page.getByRole('button', { name: 'Save', exact: true }).click()
   await eventually(async () => assert.deepEqual([(await model(a.page, 'book', book.id)).publisher, (await model(a.page, 'book', book.id)).rating], ['Penguin', 4.5]), 'the half star is kept')
+  // The settings, while they are open, show the setting as another device leaves it.
+  await a.page.getByRole('button', { name: 'Settings' }).click()
+  assert.equal(await a.page.getByLabel('Half stars').isChecked(), false)
+  await model(b.page, 'setHalfStars', true)
+  await saved(b.page)
+  await sync(a.page)
+  await eventually(async () => assert.equal(await a.page.getByLabel('Half stars').isChecked(), true), 'the open settings follow')
+  await model(b.page, 'setHalfStars', false)
+  await saved(b.page)
+  await sync(a.page)
+  await eventually(async () => assert.equal(await a.page.getByLabel('Half stars').isChecked(), false), 'and follow back')
+  await a.page.locator('dialog.settings').getByRole('button', { name: 'Close' }).click()
 
   // Photos are kept with a book as they were taken. What is no picture is not.
   const wide = readFileSync(join(root, 'app-web/src/books/icon-512.png'))
@@ -685,6 +701,20 @@ try {
   assert.equal(await shownWidth(b.page), 192)
   assert.deepEqual(await opened(b.page, first.id), [...picture])
   await b.page.locator('dialog.photo').getByRole('button', { name: 'Close' }).click()
+  // A browser that has no room to keep a photo for offline shows it all the same, and says what is missing.
+  await b.page.evaluate(async () => {
+    await caches.delete('mysync-offline-files')
+    window.cachePut = Cache.prototype.put
+    Cache.prototype.put = () => Promise.reject(new DOMException('No room', 'QuotaExceededError'))
+  })
+  await b.page.locator('.photos.all .thumb').first().click()
+  assert.equal(await shownWidth(b.page), 512)
+  assert.match(await b.page.locator('dialog.photo .hint').innerText(), /^This browser has no room to keep the photo for offline/)
+  assert.match(await b.page.locator('dialog.photo a.button').getAttribute('href'), /^blob:/)
+  assert.deepEqual(await b.page.evaluate(async (id) => (await window.mybooks.books.photo(id)).kept, second.id), false)
+  await b.page.evaluate(() => { Cache.prototype.put = window.cachePut })
+  assert.deepEqual(await b.page.evaluate(async (id) => (await window.mybooks.books.photo(id)).kept, second.id), true)
+  await b.page.locator('dialog.photo').getByRole('button', { name: 'Close' }).click()
 
   // A photo is deleted for good, and the server lets go of what it kept of it.
   await a.page.getByRole('button', { name: 'Photo 1 of 2' }).click()
@@ -696,6 +726,18 @@ try {
   assert.equal(await a.page.locator('.book .photos .thumb').count(), 1)
   await saved(a.page)
   await eventually(async () => assert.deepEqual(chunks().map((chunk) => chunk.length), [wide.length + 41]), 'the deleted photo is gone from the server')
+  // An upload that the server stops half way leaves nothing there: what it took of it is removed again.
+  let posted = 0
+  const stopping = (route) => (route.request().method() === 'POST' && ++posted >= 2
+    ? route.fulfill({ status: 507, headers: { 'access-control-allow-origin': '*' }, body: '' })
+    : route.continue())
+  await a.page.route('**/v1/objects/*', stopping)
+  await a.page.getByLabel('Photos to add').setInputFiles([{ name: 'large.png', mimeType: 'image/png', buffer: Buffer.concat([wide, Buffer.alloc(4 * 1024 * 1024)]) }])
+  await eventually(async () => assert.match(await a.page.locator('.photobar .message').innerText(), /^large\.png was not added: File storage unavailable or damaged \(HTTP 507\)/), 'the upload is stopped')
+  assert.equal(posted, 2)
+  await a.page.unroute('**/v1/objects/*', stopping)
+  await eventually(async () => assert.deepEqual(chunks().map((chunk) => chunk.length), [wide.length + 41]), 'what the server took of the stopped upload is removed')
+  assert.deepEqual([await a.page.locator('.book .photos .thumb').count(), JSON.parse(await a.page.evaluate(() => window.mybooks.books.replica.file_removals()))], [1, []])
   await sync(b.page)
   await eventually(async () => assert.equal(await b.page.locator('.photos.all .thumb').count(), 1), 'and from the other device')
   await view(b.page, 'All books')

@@ -2499,6 +2499,32 @@ impl Replica {
         Ok(lock(&self.0).delete_book_photo(&id, now)?)
     }
 
+    /// Deletes for good the covers and photos of books whose deletion this
+    /// device has seen the server take or hand out; says how many went.
+    /// For after a sync.
+    pub fn drop_lost_book_parts(&self, now: i64) -> Result<u32> {
+        Ok(lock(&self.0).drop_lost_book_parts(now)? as u32)
+    }
+
+    /// Begins an upload whose chunks are written down as they are sent, so
+    /// that the server can be asked to remove them if it never finishes.
+    /// Says under which name.
+    pub fn begin_upload(&self) -> Result<String> {
+        Ok(lock(&self.0).begin_upload()?)
+    }
+
+    /// Writes down a chunk the upload is about to send. Store the replica
+    /// before sending it.
+    pub fn upload_sends(&self, upload: String, chunk: String) -> Result<()> {
+        Ok(lock(&self.0).upload_sends(&upload, &chunk)?)
+    }
+
+    /// The upload is over; `kept` when an item names its chunks now.
+    /// Otherwise they are removed with `file_removals`.
+    pub fn end_upload(&self, upload: String, kept: bool) {
+        lock(&self.0).end_upload(&upload, kept)
+    }
+
     /// Reads Open Library's answers to [`book_lookup_requests`], in the order
     /// of the questions: the books it found, the likeliest first.
     pub fn read_book_lookup(&self, responses: Vec<Response>) -> Result<Vec<FoundBook>> {
