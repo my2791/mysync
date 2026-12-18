@@ -160,6 +160,14 @@ pub fn book_cover_limit() -> u32 {
     books::COVER_LIMIT as u32
 }
 
+/// A search of the books in words, and whether it says anything yet:
+/// `{ description, blank }`.
+#[wasm_bindgen]
+pub fn describe_book_query(json: &str) -> JsResult<String> {
+    let query = books::Query::parse(json).ok_or_else(|| JsError::new("not a search"))?;
+    to_json(&json!({ "description": query.describe(), "blank": query.is_blank() }))
+}
+
 /// A shelf as the app names it: "want", "reading", "read", or "" for all books.
 fn shelf(name: &str) -> JsResult<Option<books::Status>> {
     Ok(if name.is_empty() { None } else { Some(serde_json::from_value(name.into())?) })
@@ -773,6 +781,49 @@ impl Replica {
         to_json(&self.0.books(shelf(shelf_name)?, tag, text))
     }
 
+    /// The books that are not in the bin and fit `listing_json`, in its
+    /// order: `{ shelf, tag, genre, text, query, sort, descending }`, each
+    /// of them optional. `sort` is "shelf" (the shelf's own order),
+    /// "title", "author", "year", "pages", "rating", "added" or "finished";
+    /// `query` is a search as `describe_book_query` takes one.
+    pub fn list_books(&self, listing_json: &str) -> JsResult<String> {
+        let listing = books::Listing::parse(listing_json).map_err(|error| fail(error.into()))?;
+        to_json(&self.0.list_books(&listing))
+    }
+
+    /// The genres the books are of, by name: `[{ genre, count }]`.
+    pub fn book_genres(&self) -> JsResult<String> {
+        to_json(&self.0.book_genres())
+    }
+
+    /// The saved searches, by name: `[{ id, name, query, description,
+    /// count, sort, descending }]`.
+    pub fn book_views(&self) -> JsResult<String> {
+        to_json(&self.0.book_views())
+    }
+
+    /// Saves a search under a name, with the order its books are shown in;
+    /// a new view when `id` is empty. Says which view it is.
+    pub fn save_book_view(
+        &mut self,
+        id: &str,
+        name: &str,
+        query_json: &str,
+        sort: &str,
+        descending: bool,
+        now: f64,
+    ) -> JsResult<String> {
+        let id = Some(id).filter(|id| !id.is_empty());
+        self.0
+            .save_book_view(id, name, query_json, books::Sort::named(sort), descending, now as i64)
+            .map_err(|error| fail(error.into()))
+    }
+
+    /// Deletes a view for good; the books it shows are not touched.
+    pub fn delete_book_view(&mut self, id: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.delete_book_view(id, now as i64)?)
+    }
+
     pub fn book_bin(&self) -> JsResult<String> {
         to_json(&self.0.book_bin())
     }
@@ -788,7 +839,7 @@ impl Replica {
     }
 
     /// Writes a book, a new one when `id` is empty; `typed_json` is
-    /// `{ title, authors, publisher, year, pages, isbn, language, tags,
+    /// `{ title, authors, publisher, year, pages, isbn, language, genres, tags,
     /// rating, notes, readings: [{ id, start, finish, done }] }`, and without `readings`
     /// they stay as they are. Says which book it is.
     pub fn save_book(&mut self, id: &str, typed_json: &str, now: f64) -> JsResult<String> {
@@ -892,7 +943,7 @@ impl Replica {
 
     /// Reads Open Library's answers to `book_lookup_requests`, a list in the
     /// order of the questions: `[{ title, authors, publisher, year, pages,
-    /// isbn, language, coverUrl, known }]`, `known` being the id of a book
+    /// isbn, language, genres, coverUrl, known }]`, `known` being the id of a book
     /// here that is the same one.
     pub fn read_book_lookup(&self, responses: &str) -> JsResult<String> {
         let responses: Vec<client::Response> = serde_json::from_str(responses)?;

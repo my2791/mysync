@@ -138,7 +138,7 @@ pub enum Cmp {
 }
 
 impl Cmp {
-    fn holds(self, have: usize, wanted: usize) -> bool {
+    pub(crate) fn holds(self, have: usize, wanted: usize) -> bool {
         match self {
             Cmp::Eq => have == wanted,
             Cmp::Lt => have < wanted,
@@ -148,7 +148,7 @@ impl Cmp {
         }
     }
 
-    fn sign(self) -> &'static str {
+    pub(crate) fn sign(self) -> &'static str {
         match self {
             Cmp::Eq => "=",
             Cmp::Lt => "<",
