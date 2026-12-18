@@ -385,6 +385,54 @@ mod tests {
         assert_eq!(replica.photos_of(&id)[0].id, photo);
     }
 
+    #[test]
+    fn a_stopped_upload_is_removed_while_another_photo_waits_to_sync() {
+        use crate::client::{Response, Session};
+        let mut server = MemoryServer::default();
+        let mut replica = Replica::new([7; 32]);
+        let id = book(&mut replica, "Dune", 1);
+        sync(&mut replica, &mut server);
+        // One photo is kept and not sent yet: the server has its chunks, and not its entry.
+        let first = taken(b"a page", "image/jpeg");
+        let photo = replica.add_book_photo(&id, &first, JPEG, 2).unwrap();
+        // The next upload stops after a chunk: the server is full.
+        let second = taken(b"another page", "image/png");
+        let stopped = replica.begin_upload().unwrap();
+        replica.upload_sends(&stopped, &second.chunks[0]).unwrap();
+        replica.end_upload(&stopped, false);
+
+        // That chunk does not wait for the first photo to sync: it may be
+        // what leaves the server no room to take the photo's entry.
+        assert!(replica.unsent() > 0);
+        assert_eq!(replica.file_removals(), std::slice::from_ref(&stopped));
+        let session = Session {
+            server: "https://s.example".into(),
+            username: "me".into(),
+            token: "t".into(),
+            master_key: crate::crypto::encode(&[7; 32]),
+        };
+        let none = Response { status: 200, body: "{\"revisions\":[]}".into() };
+        let requests = session.file_removal_requests(&mut replica, &stopped, &none).unwrap();
+        assert_eq!(requests.len(), 1);
+        let asked = requests[0].body.clone().unwrap_or_default();
+        assert!(asked.contains(&second.chunks[0]) && !asked.contains(&first.chunks[0]));
+        let done = Response { status: 204, body: String::new() };
+        assert_eq!(session.finish_file_removal(&mut replica, &stopped, &[done]), Ok(true));
+        assert!(replica.file_removals().is_empty());
+
+        // A photo that is deleted for good while another is not sent yet
+        // waits as before: only what an upload left behind goes ahead.
+        sync(&mut replica, &mut server);
+        let third = replica.add_book_photo(&id, &second, JPEG, 3).unwrap();
+        replica.delete_book_photo(&photo, 4).unwrap();
+        let gone = Response { status: 200, body: "{\"revisions\":[]}".into() };
+        assert!(replica.file_removals().is_empty());
+        assert!(session.file_removal_requests(&mut replica, &photo, &gone).unwrap().is_empty());
+        sync(&mut replica, &mut server);
+        assert_eq!(replica.file_removals(), std::slice::from_ref(&photo));
+        assert_eq!(replica.photos_of(&id)[0].id, third);
+    }
+
     fn sorted(chunks: &[String]) -> Vec<String> {
         let mut chunks = chunks.to_vec();
         chunks.sort();

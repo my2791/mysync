@@ -726,8 +726,28 @@ try {
   assert.equal(await a.page.locator('.book .photos .thumb').count(), 1)
   await saved(a.page)
   await eventually(async () => assert.deepEqual(chunks().map((chunk) => chunk.length), [wide.length + 41]), 'the deleted photo is gone from the server')
-  // An upload that the server stops half way leaves nothing there: what it took of it is removed again.
+  // Nothing of a photo is sent while this browser cannot store which chunks it sends: they could never be removed again.
   let posted = 0
+  const counting = (route) => {
+    if (route.request().method() === 'POST') posted += 1
+    return route.continue()
+  }
+  await a.page.route('**/v1/objects/*', counting)
+  await a.page.evaluate(() => {
+    const { records } = window.mybooks.books
+    window.applyRecords = records.apply
+    records.apply = () => Promise.reject(Error('no room'))
+  })
+  await a.page.getByLabel('Photos to add').setInputFiles([{ name: 'unsaved.png', mimeType: 'image/png', buffer: picture }])
+  await eventually(async () => assert.match(await a.page.locator('.photobar .message').innerText(), /^unsaved\.png was not added: Changes cannot be saved in this browser \(no room\)\. A photo is not sent while that is so\.$/), 'the photo is not sent')
+  assert.deepEqual([posted, chunks().length, await a.page.locator('.book .photos .thumb').count()], [0, 1, 1])
+  await a.page.evaluate(() => {
+    window.mybooks.books.records.apply = window.applyRecords
+    return window.mybooks.books.persist()
+  })
+  await a.page.unroute('**/v1/objects/*', counting)
+  // An upload that the server stops half way leaves nothing there: what it took of it is removed again.
+  posted = 0
   const stopping = (route) => (route.request().method() === 'POST' && ++posted >= 2
     ? route.fulfill({ status: 507, headers: { 'access-control-allow-origin': '*' }, body: '' })
     : route.continue())

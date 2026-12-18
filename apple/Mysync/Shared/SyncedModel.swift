@@ -101,6 +101,12 @@ class SyncedModel: ObservableObject {
         syncSoon(after: Self.editSyncDelay)
     }
 
+    /// Stores what the replica wants stored, and throws where that fails:
+    /// for what must not go on unless it is on disk. No sync follows.
+    func storeOrThrow() throws {
+        try store.save(replica)
+    }
+
     /// Stores what the replica keeps beside its items, which is nothing to
     /// send: no sync follows.
     func storeQuietly() {

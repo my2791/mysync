@@ -33,6 +33,16 @@ pub(crate) fn holds_data(kind: &str) -> bool {
     kind == "file" || crate::books::holds_data(kind)
 }
 
+/// How the list of an upload's chunks is named, among the lists of the
+/// files deleted for good: no item is called so.
+const UPLOAD: &str = "upload-";
+
+/// Whether a list of chunks to remove is that of an upload that was begun
+/// here ([`Replica::begin_upload`]) and not that of a file.
+pub(crate) fn is_upload(id: &str) -> bool {
+    id.starts_with(UPLOAD)
+}
+
 /// The chunks a file's fields name, where they name any.
 fn chunks(fields: &Fields) -> impl Iterator<Item = &str> {
     let list = fields.get("data").and_then(|data| data.get("chunks")).and_then(Value::as_array);
@@ -244,12 +254,21 @@ impl Replica {
     // a name of its own, where the chunks of files deleted for good are
     // written down: what is listed there is asked to be removed, less what
     // an item uses. While the upload runs its list is left alone.
+    //
+    // Such a list does not wait for unsent files as a file's does. That
+    // wait is for chunks the server's version of a file may still use
+    // while this device already has another. An upload's chunks are new,
+    // sealed under a key of their own: no version on the server names
+    // them, only an item made here from this very upload could, and what
+    // an item here uses is never removed. And it must not wait: the chunks
+    // of an upload that stopped may be what leaves the account no room to
+    // take the unsent file.
 
     /// Begins an upload whose chunks are written down as they are sent.
     /// Says under which name. Follow with [`Replica::upload_sends`] before
     /// each chunk, and with [`Replica::end_upload`] however it ends.
     pub fn begin_upload(&mut self) -> Result<String> {
-        let id = crate::crypto::new_id()?;
+        let id = format!("{UPLOAD}{}", crate::crypto::new_id()?);
         self.set_uploading(&id, true);
         Ok(id)
     }
@@ -290,7 +309,8 @@ impl Replica {
     /// the files as they are here, and the server's version of such a file
     /// is another: a file whose content was replaced here still has its
     /// old chunks as its current version there, for every other device,
-    /// until the replacement has synced. They wait for that sync.
+    /// until the replacement has synced. They wait for that sync. What an
+    /// upload that stopped has sent does not wait ([`Replica::begin_upload`]).
     pub fn file_removals(&mut self) -> Vec<String> {
         let ids: Vec<String> = self.removals().keys().cloned().collect();
         let mut ready = Vec::new();
@@ -304,7 +324,8 @@ impl Replica {
             }
         }
         if self.unsent_files() {
-            ready.clear();
+            // The lists of uploads do not wait for that: see `begin_upload`.
+            ready.retain(|id| is_upload(id));
         }
         ready
     }

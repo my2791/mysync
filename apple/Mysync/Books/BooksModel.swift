@@ -289,7 +289,13 @@ final class BooksModel: SyncedModel {
         }
         let manifest = try await PhotoChunks(info: info).send(ready.bytes, mime: ready.mime) { [self] hash in
             try replica.uploadSends(upload: upload, chunk: hash)
-            storeQuietly()
+            // Not sent unless that is stored: a chunk the server took and
+            // this device has no record of could never be asked to be removed.
+            do {
+                try storeOrThrow()
+            } catch {
+                throw PhotoProblem(text: "Changes cannot be saved on this device (\(words(error))), so the photo was not sent.")
+            }
         }
         _ = try replica.addBookPhoto(book: book, manifest: manifest, thumb: ready.thumb, now: now())
         kept = true

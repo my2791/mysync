@@ -637,7 +637,8 @@ impl Session {
     /// [`Session::finish_file_removal`] as always, it knows.
     pub fn file_removal_requests(&self, replica: &mut Replica, id: &str, history: &Response) -> Result<Vec<Request>> {
         let revisions = history.revision_page()?.revisions;
-        let unsent = replica.unsent_files();
+        // What an upload that stopped has sent is no file's: it does not wait.
+        let unsent = replica.unsent_files() && !crate::files::is_upload(id);
         replica.put_off_removal(id, unsent);
         if unsent {
             return Ok(Vec::new());

@@ -297,7 +297,10 @@ export class Books extends Synced {
         const sealed = upload.push(new Uint8Array(bytes))
         if (this.stopped) throw Error('Session ended')
         core(() => this.replica.upload_sends(sending, upload.last_hash()))
-        await this.persist()
+        // Not sent unless that is stored: a chunk the server took and this
+        // browser has no record of could never be asked to be removed.
+        if (!(await this.persist())) throw Error(`${this.storageProblem || 'Changes cannot be saved in this browser.'} A photo is not sent while that is so.`)
+        if (this.stopped) throw Error('Session ended')
         await this.chunks.request(upload.last_hash(), sealed)
         progress(Math.min(offset + CHUNK, file.size))
       }
