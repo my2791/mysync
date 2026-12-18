@@ -196,12 +196,22 @@ fn number(fields: &Fields, name: &str) -> Option<u32> {
     fields.get(name).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
 }
 
+/// The ingredients as they are stored: a line of text each, in their order.
+/// Text merges line by line and keeps the order of its lines, which a list
+/// does not: a list merges as a set, and a line changed on one device
+/// would leave its place, and the heading it stands under, for the end.
+fn ingredient_lines(ingredients: &[Ingredient]) -> String {
+    // Plain structs of strings: there is nothing in them JSON cannot say,
+    // and JSON writes no line break into one.
+    ingredients.iter().filter_map(|entry| serde_json::to_string(entry).ok()).map(|line| line + "\n").collect()
+}
+
 /// The ingredients a recipe's fields hold, each told from the others: two
-/// devices changing the same line at once leave it twice under one name.
+/// devices each adding a line at once can leave two under one name.
 fn ingredients_of(fields: &Fields) -> Vec<Ingredient> {
-    let stored = fields.get(INGREDIENTS).and_then(Value::as_array).cloned().unwrap_or_default();
+    let stored = fields.get(INGREDIENTS).and_then(Value::as_str).unwrap_or_default();
     let mut ingredients: Vec<Ingredient> = Vec::new();
-    for mut entry in stored.into_iter().filter_map(|entry| serde_json::from_value::<Ingredient>(entry).ok()) {
+    for mut entry in stored.lines().filter_map(|line| serde_json::from_str::<Ingredient>(line).ok()) {
         while entry.id.is_empty() || ingredients.iter().any(|known| known.id == entry.id) {
             entry.id.push('+');
         }
@@ -330,11 +340,17 @@ fn tidy_ingredients(typed: &[Ingredient]) -> Result<Vec<Ingredient>> {
         if name.chars().count() > NAME_LENGTH || note.chars().count() > NAME_LENGTH {
             return Err(too_long("an ingredient", NAME_LENGTH));
         }
+        // A new line takes a name no other line has, those further down
+        // too: a line that is there keeps its name, and so stays the same
+        // line of text, whatever is put in before it.
         let mut id = one_line(&entry.id);
         let mut at = ingredients.len();
         while id.is_empty() || ingredients.iter().any(|known| known.id == id) {
             id = format!("i{at}");
             at += 1;
+            if typed.iter().any(|other| one_line(&other.id) == id) {
+                id.clear();
+            }
         }
         ingredients.push(if entry.heading {
             Ingredient { id, heading: true, name, ..Ingredient::default() }
@@ -437,12 +453,10 @@ impl Typed {
                 None => fields.remove(name),
             };
         }
-        // Once there, a list stays, empty or not: two devices changing it
-        // at once then merge entry by entry.
+        // Once there, a field stays, empty or not: two devices changing it
+        // at once then merge line by line, or entry by entry.
         if touched("ingredients") {
-            // Plain structs of strings: there is nothing in them JSON cannot say.
-            let stored = serde_json::to_value(&self.ingredients).unwrap_or_else(|_| Value::Array(Vec::new()));
-            fields.insert(INGREDIENTS.into(), stored);
+            fields.insert(INGREDIENTS.into(), ingredient_lines(&self.ingredients).into());
         }
         if touched("tags") {
             fields.insert("tags".into(), self.tags.clone().into());
@@ -723,18 +737,44 @@ impl Replica {
 
     // ---- settings ----
 
-    /// The settings are one encrypted item, synced like a note. Should two
-    /// devices each have created one, the older is the one that counts.
-    fn recipe_settings_item(&self) -> Option<(&str, &Content)> {
-        self.live_items()
+    /// The settings are one encrypted item, synced like a note. Two devices
+    /// that each set something before they first met have each made one,
+    /// and then there are two until the next setting is made: these are
+    /// all of them, the oldest first.
+    fn recipe_settings_items(&self) -> Vec<(&str, &Content)> {
+        let mut items: Vec<(&str, &Content)> = self
+            .live_items()
             .filter(|(_, content, _)| content.kind == SETTINGS)
             .map(|(id, content, _)| (id, content))
-            .min_by(|(a, one), (b, other)| one.created_at.cmp(&other.created_at).then_with(|| a.cmp(b)))
+            .collect();
+        items.sort_by(|(a, one), (b, other)| one.created_at.cmp(&other.created_at).then_with(|| a.cmp(b)));
+        items
+    }
+
+    /// What the settings items say together: of each setting, what the
+    /// oldest item that says anything says. A language set on one device
+    /// and a key set on another are both set; and a key that is kept is a
+    /// key that is used and shown, never one that waits unseen behind an
+    /// item that has none.
+    fn recipe_settings_said(&self) -> Fields {
+        let mut said = Fields::new();
+        for (_, content) in self.recipe_settings_items() {
+            for (name, value) in &content.fields {
+                let open = match said.get(name) {
+                    None => true,
+                    Some(Value::String(known)) => known.is_empty(),
+                    Some(_) => false,
+                };
+                if open {
+                    said.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        said
     }
 
     fn recipe_setting(&self, name: &str) -> String {
-        let said = self.recipe_settings_item().and_then(|(_, content)| content.fields.get(name));
-        said.and_then(Value::as_str).unwrap_or_default().to_string()
+        self.recipe_settings_said().get(name).and_then(Value::as_str).unwrap_or_default().to_string()
     }
 
     /// The key recipes are read with; empty without one.
@@ -757,14 +797,22 @@ impl Replica {
         }
     }
 
+    /// Sets one setting, and leaves one item that holds them all: what
+    /// other items said is taken into the oldest, and they are deleted.
+    /// A key that is forgotten is so kept in none of them.
     fn set_recipe_setting(&mut self, name: &str, value: &str, now: i64) -> Result<()> {
-        match self.recipe_settings_item().map(|(id, content)| (id.to_string(), content.fields.clone())) {
-            Some((id, mut fields)) => {
-                fields.insert(name.into(), value.into());
-                self.update(&id, fields, now)?;
+        let mut fields = self.recipe_settings_said();
+        fields.insert(name.into(), value.into());
+        let ids: Vec<String> = self.recipe_settings_items().into_iter().map(|(id, _)| id.to_string()).collect();
+        match ids.split_first() {
+            Some((kept, others)) => {
+                self.update(kept, fields, now)?;
+                for id in others {
+                    self.delete(id, now)?;
+                }
             }
             None => {
-                self.create(SETTINGS, [(name.to_string(), Value::from(value))].into_iter().collect(), now)?;
+                self.create(SETTINGS, fields, now)?;
             }
         }
         Ok(())
@@ -1082,6 +1130,163 @@ mod tests {
             assert_eq!(merged.ingredients.len(), 1);
             assert!(merged.conflict_of.is_none());
         }
+    }
+
+    #[test]
+    fn ingredients_changed_on_two_devices_keep_their_places() {
+        let mut server = MemoryServer::default();
+        let (mut phone, mut laptop) = (Replica::new([7; 32]), Replica::new([7; 32]));
+        let lines = |flour: &str, apples: &str| {
+            vec![heading("Dough"), line(flour, "g", "flour"), heading("Filling"), line(apples, "", "apples")]
+        };
+        let id = phone.save_recipe(None, &Typed { ingredients: lines("250", "4"), ..typed("Pie") }, 1).unwrap();
+        sync(&mut phone, &mut server);
+        sync(&mut laptop, &mut server);
+
+        // Each device sends back the lines as it has them, with their names.
+        let changed = |replica: &Replica, at: usize, amount: &str| {
+            let mut ingredients = replica.recipe(&id).unwrap().ingredients;
+            ingredients[at].amount = amount.into();
+            Typed { ingredients, ..typed("Pie") }
+        };
+        phone.save_recipe(Some(&id), &changed(&phone, 1, "300"), 2).unwrap();
+        laptop.save_recipe(Some(&id), &changed(&laptop, 3, "6"), 3).unwrap();
+        sync(&mut phone, &mut server);
+        sync(&mut laptop, &mut server);
+        sync(&mut phone, &mut server);
+        for replica in [&phone, &laptop] {
+            let merged = replica.recipe(&id).unwrap();
+            let shown: Vec<(bool, &str, &str)> = merged
+                .ingredients
+                .iter()
+                .map(|line| (line.heading, line.amount.as_str(), line.name.as_str()))
+                .collect();
+            // The flour is still the dough's, and the apples the filling's.
+            assert_eq!(
+                shown,
+                [(true, "", "Dough"), (false, "300", "flour"), (true, "", "Filling"), (false, "6", "apples")]
+            );
+            assert!(merged.conflict_of.is_none());
+            assert_eq!(replica.recipes("", "").len(), 1);
+        }
+
+        // The same line changed on both is no line to choose for anyone: both recipes are kept.
+        phone.save_recipe(Some(&id), &changed(&phone, 1, "350"), 4).unwrap();
+        laptop.save_recipe(Some(&id), &changed(&laptop, 1, "400"), 5).unwrap();
+        sync(&mut phone, &mut server);
+        sync(&mut laptop, &mut server);
+        sync(&mut phone, &mut server);
+        for replica in [&phone, &laptop] {
+            let recipes = replica.recipes("", "");
+            assert_eq!(recipes.len(), 2);
+            let mut flour: Vec<&str> = recipes.iter().map(|recipe| recipe.ingredients[1].amount.as_str()).collect();
+            flour.sort_unstable();
+            assert_eq!(flour, ["350", "400"]);
+            // In both, every line is where it was.
+            for recipe in &recipes {
+                let names: Vec<&str> = recipe.ingredients.iter().map(|line| line.name.as_str()).collect();
+                assert_eq!(names, ["Dough", "flour", "Filling", "apples"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_put_in_leaves_the_other_lines_their_names() {
+        let mut replica = Replica::new([7; 32]);
+        let recipe = Typed { ingredients: vec![line("1", "", "onion"), line("2", "", "carrots")], ..typed("Soup") };
+        let id = replica.save_recipe(None, &recipe, 1).unwrap();
+        let before = replica.recipe(&id).unwrap().ingredients;
+        let mut ingredients = before.clone();
+        ingredients.insert(1, line("1", "", "leek"));
+        ingredients.insert(0, line("", "", "oil"));
+        replica.save_recipe(Some(&id), &Typed { ingredients, ..typed("Soup") }, 2).unwrap();
+        let after = replica.recipe(&id).unwrap().ingredients;
+        assert_eq!(
+            after.iter().map(|line| line.name.as_str()).collect::<Vec<_>>(),
+            ["oil", "onion", "leek", "carrots"]
+        );
+        assert_eq!((&after[1], &after[3]), (&before[0], &before[1]));
+        let mut ids: Vec<&str> = after.iter().map(|line| line.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 4);
+    }
+
+    #[test]
+    fn settings_made_on_two_devices_before_they_met_are_all_kept() {
+        let mut server = MemoryServer::default();
+        let (mut phone, mut laptop) = (Replica::new([7; 32]), Replica::new([7; 32]));
+        phone.set_recipe_language("Italiano", 1).unwrap();
+        laptop.set_recipe_key("sk-ant-api03-abcdefghij1234", 2).unwrap();
+        sync(&mut phone, &mut server);
+        sync(&mut laptop, &mut server);
+        sync(&mut phone, &mut server);
+        let items = |replica: &Replica| replica.live_items().filter(|(_, content, _)| content.kind == SETTINGS).count();
+        for replica in [&phone, &laptop] {
+            let settings = replica.recipe_settings();
+            assert_eq!(settings.language, "Italiano");
+            assert_eq!((settings.has_key, settings.key_ending.as_str()), (true, "1234"));
+            assert_eq!(items(replica), 2);
+        }
+
+        // The next setting leaves one item that says it all.
+        phone.set_recipe_model("claude-haiku-5-5", 3).unwrap();
+        assert_eq!(items(&phone), 1);
+        sync(&mut phone, &mut server);
+        sync(&mut laptop, &mut server);
+        for replica in [&phone, &laptop] {
+            let settings = replica.recipe_settings();
+            assert_eq!((settings.language.as_str(), settings.model.as_str()), ("Italiano", "claude-haiku-5-5"));
+            assert_eq!((settings.has_key, items(replica)), (true, 1));
+        }
+    }
+
+    #[test]
+    fn a_forgotten_key_is_kept_in_no_settings_item() {
+        let mut server = MemoryServer::default();
+        let (mut phone, mut laptop) = (Replica::new([7; 32]), Replica::new([7; 32]));
+        phone.set_recipe_key("sk-ant-api03-phonephone1111", 1).unwrap();
+        laptop.set_recipe_key("sk-ant-api03-laptoplaptop2222", 2).unwrap();
+        sync(&mut phone, &mut server);
+        sync(&mut laptop, &mut server);
+        sync(&mut phone, &mut server);
+        // The older of two keys is the one that is used, on both.
+        for replica in [&phone, &laptop] {
+            assert_eq!(replica.recipe_settings().key_ending, "1111");
+        }
+        let keys = |replica: &Replica| -> Vec<String> {
+            replica
+                .live_items()
+                .filter(|(_, content, _)| content.kind == SETTINGS)
+                .filter_map(|(_, content, _)| content.fields.get("key").and_then(Value::as_str).map(String::from))
+                .filter(|key| !key.is_empty())
+                .collect()
+        };
+        assert_eq!(keys(&laptop).len(), 2);
+
+        laptop.set_recipe_key("", 3).unwrap();
+        sync(&mut laptop, &mut server);
+        sync(&mut phone, &mut server);
+        for replica in [&phone, &laptop] {
+            assert!(!replica.recipe_settings().has_key);
+            assert!(keys(replica).is_empty());
+        }
+
+        // Forgotten on a device that had not seen the other's yet: the key
+        // that is left is one that shows, and can be forgotten in its turn.
+        let (mut tablet, mut desk) = (Replica::new([8; 32]), Replica::new([8; 32]));
+        let mut other = MemoryServer::default();
+        tablet.set_recipe_key("sk-ant-api03-tablettablet3333", 1).unwrap();
+        tablet.set_recipe_key("", 2).unwrap();
+        desk.set_recipe_key("sk-ant-api03-deskdeskdesk4444", 3).unwrap();
+        sync(&mut tablet, &mut other);
+        sync(&mut desk, &mut other);
+        sync(&mut tablet, &mut other);
+        assert_eq!(tablet.recipe_settings().key_ending, "4444");
+        tablet.set_recipe_key("", 4).unwrap();
+        sync(&mut tablet, &mut other);
+        sync(&mut desk, &mut other);
+        assert!(!desk.recipe_settings().has_key && keys(&desk).is_empty());
     }
 
     #[test]

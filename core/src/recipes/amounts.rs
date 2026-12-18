@@ -60,10 +60,18 @@ fn fraction(text: &str) -> Option<(f64, usize)> {
     (under > 0.0).then(|| (over / under, length + 1 + more))
 }
 
-/// The number at the start of `text`, how it is written and how many bytes it takes.
-fn number(text: &str) -> Option<(f64, Style, usize)> {
+/// The number at the start of `text`, how it is written and how many bytes
+/// it takes. `opening` says that no letter and no digit stands right before
+/// it: only there is ".5" a half, and not the end of "ca.5".
+fn number(text: &str, opening: bool) -> Option<(f64, Style, usize)> {
     if let Some((value, length)) = fraction(text) {
         return Some((value, Style::Plain, length));
+    }
+    // ".5" and ",5": a number may start at its point.
+    if let Some(mark) = text.chars().next().filter(|c| opening && (*c == '.' || *c == ',')) {
+        let (_, more) = digits(&text[1..])?;
+        let value = format!("0.{}", &text[1..1 + more]).parse().ok()?;
+        return Some((value, Style::Decimal(mark), 1 + more));
     }
     let (whole, length) = digits(text)?;
     let rest = &text[length..];
@@ -134,10 +142,15 @@ pub fn scaled(amount: &str, from: u32, to: u32) -> String {
     let by = f64::from(to) / f64::from(from);
     let mut out = String::new();
     let mut rest = amount;
+    // What stands right before the rest: nothing, at the start.
+    let mut before: Option<char> = None;
     while let Some(c) = rest.chars().next() {
-        match number(rest) {
+        let opening = !before.is_some_and(char::is_alphanumeric);
+        before = Some(c);
+        match number(rest, opening) {
             Some((value, style, length)) => {
                 out.push_str(&shown(value * by, style));
+                before = rest[..length].chars().next_back();
                 rest = &rest[length..];
             }
             // Digits that are no amount are kept whole, not read in part.
@@ -177,6 +190,16 @@ mod tests {
         assert_eq!(scaled("0.5", 2, 3), "0.75");
         assert_eq!(scaled("0,5", 2, 4), "1");
         assert_eq!(scaled("1,5", 2, 3), "2,25");
+        // One that starts at its point or its comma is one number, not two.
+        assert_eq!(scaled(".5", 1, 2), "1");
+        assert_eq!(scaled(",5", 1, 2), "1");
+        assert_eq!(scaled(".5", 2, 3), "0.75");
+        assert_eq!(scaled(",25", 1, 3), "0,75");
+        assert_eq!(scaled(".25 to .5", 1, 2), "0.5 to 1");
+        assert_eq!(scaled("1-.5", 1, 4), "4-2");
+        // A point after a word, or after a number, starts none.
+        assert_eq!(scaled("ca.100", 4, 2), "ca.50");
+        assert_eq!(scaled("1.5.5", 1, 2), "3.10");
         // Every number of a range, and the words around them.
         assert_eq!(scaled("2-3", 4, 6), "3-4 ½");
         assert_eq!(scaled("ca. 100", 4, 2), "ca. 50");

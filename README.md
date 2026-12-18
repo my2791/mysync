@@ -284,7 +284,8 @@ from photos of it on paper (handwritten, printed, a page of a book; up to
 eight pages), suggests one from a photo of a finished dish, or reads one
 from a pasted text or from the address of a web page. What comes back
 fills the form in, with what Claude was not certain of listed on top, and
-nothing is stored until you have looked at it and saved. A recipe suggested
+nothing is stored until you have looked at it and saved: a page that is
+closed with that form open leaves no recipe. A recipe suggested
 from a photo of a dish stays marked as that: it is a guess at how the dish
 is made, not the recipe it was cooked from. A recipe can also be typed in,
 which asks nobody.
@@ -319,13 +320,18 @@ Three things are settings of the account, the same on every device: the
 key, the language (every recipe is written in it when it is read, whatever
 language it was in), and which model reads: Claude Opus, the default, which
 reads handwriting and guesses dishes best, Sonnet at about half the price,
-or Haiku at a small fraction of it.
+or Haiku at a small fraction of it. Set on two devices before they first
+synced, they are all kept (of two keys, the one typed first); and a key
+that is forgotten is in no item of the account any more.
 
 Ingredients are kept as lines of an amount, a unit, a name and a note, with
 headings over groups of them, so a recipe can be shown for more or fewer
 servings (`core/src/recipes/amounts.rs`): every number in an amount is
 worked out again, fractions come out as a cook measures them (1 ½, not
-1.5), and what is no number stays as written. What a serving holds (kcal,
+1.5), and what is no number stays as written. Each line is stored as a
+line of text, so two devices that change different lines at once both keep
+their change and every line its place under its heading; the same line
+changed on both keeps both recipes. What a serving holds (kcal,
 protein, carbohydrates, fat) is Claude's estimate from the ingredients and
 is marked as one until a number is changed by hand.
 
