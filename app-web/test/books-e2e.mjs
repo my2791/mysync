@@ -72,8 +72,12 @@ const byIsbn = {
   },
 }
 const byWords = {
+  // What an ISBN is also asked of: the search, which knows the language of that edition.
+  [`isbn:${pride}`]: [
+    { title: 'Pride and Prejudice', author_name: ['Jane Austen'], language: ['fre', 'eng', 'ita'], editions: { docs: [{ title: 'Pride and Prejudice', language: ['eng'], isbn: [pride] }] } },
+  ],
   'middlemarch eliot': [
-    { title: 'Middlemarch', author_name: ['George Eliot'], first_publish_year: 1871, number_of_pages_median: 880, editions: { docs: [{ title: 'Middlemarch', isbn: ['0141439548', '9780141439549'], publisher: ['Penguin'] }] } },
+    { title: 'Middlemarch', author_name: ['George Eliot'], first_publish_year: 1871, number_of_pages_median: 880, language: ['eng', 'ger'], editions: { docs: [{ title: 'Middlemarch', isbn: ['0141439548', '9780141439549'], publisher: ['Penguin'], language: ['eng'] }] } },
     { title: 'Middlemarch in the Twenty-First Century', author_name: ['Karen Chase'], first_publish_year: 2006 },
   ],
 }
@@ -180,16 +184,22 @@ try {
   await a.page.locator('dialog.lookup .message', { hasText: 'is no ISBN' }).waitFor()
   assert.equal(asked.length, 0)
   await lookUp(a.page, '978-0-14-143951-8')
+  // What it found says which language the book is in.
+  assert.match(await a.page.locator('.found button', { hasText: 'Pride and Prejudice' }).innerText(), /Jane Austen · 2002 · Penguin Classics · English/)
+  // The ISBN was asked of two places: the book, and the search, for its language.
+  assert.deepEqual(asked.map((request) => request.url.replace(/&fields=.*/, '')).sort(), [
+    `https://openlibrary.org/api/books?bibkeys=ISBN:${pride}&format=json&jscmd=data`,
+    `https://openlibrary.org/search.json?q=isbn:${pride}&limit=1`,
+  ])
+  for (const request of asked) for (const header of ['authorization', 'cookie', 'referer']) assert.equal(request.headers[header], undefined, header)
   await a.page.locator('.found button', { hasText: 'Pride and Prejudice' }).click()
-  assert.equal(asked.length >= 1, true)
-  assert.equal(asked[0].url, `https://openlibrary.org/api/books?bibkeys=ISBN:${pride}&format=json&jscmd=data`)
-  for (const header of ['authorization', 'cookie', 'referer']) assert.equal(asked[0].headers[header], undefined, header)
   assert.equal(await field(a.page, 'title').inputValue(), 'Pride and Prejudice')
   assert.equal(await field(a.page, 'authors').inputValue(), 'Jane Austen')
   assert.equal(await field(a.page, 'publisher').inputValue(), 'Penguin Classics')
   assert.equal(await field(a.page, 'year').inputValue(), '2002')
   assert.equal(await field(a.page, 'pages').inputValue(), '480')
   assert.equal(await field(a.page, 'isbn').inputValue(), pride)
+  assert.equal(await field(a.page, 'language').inputValue(), 'English')
   // Its cover is fetched, and made small in the browser.
   await a.page.locator('dialog.bookform .preview img.cover').waitFor()
   assert.equal(asked.at(-1).url, 'https://covers.openlibrary.org/b/id/8739161-L.jpg')
@@ -200,10 +210,10 @@ try {
   // The new book is open, with what was looked up.
   assert.equal(await a.page.locator('.book .info .title').innerText(), 'Pride and Prejudice')
   assert.equal(await standing(a.page), 'To read')
-  assert.match(await a.page.locator('.book .facts').innerText(), /Penguin Classics · 2002 · 480 pages · ISBN 9780141439518/)
+  assert.match(await a.page.locator('.book .facts').innerText(), /Penguin Classics · 2002 · 480 pages · English · ISBN 9780141439518/)
   assert.match(await a.page.locator('.book .info img.cover').getAttribute('src'), /^data:image\/jpeg;base64,/)
   const [book] = await model(a.page, 'books', '', '', '')
-  assert.deepEqual([book.title, book.status, book.tags, book.pages], ['Pride and Prejudice', 'want', ['classics', 'english'], 480])
+  assert.deepEqual([book.title, book.status, book.tags, book.pages, book.language], ['Pride and Prejudice', 'want', ['classics', 'english'], 480, 'English'])
   assert.deepEqual(await counts(a.page), { Reading: '', 'To read': '1', Read: '', 'All books': '1', Quotes: '', '#classics': '1', '#english': '1' })
 
   // Reading it: the day it began, the page it is at, and a passage out of it.
@@ -244,6 +254,9 @@ try {
   assert.equal(new URL(asked.at(-1).url).searchParams.get('q'), 'middlemarch eliot')
   await a.page.locator('.found button', { hasText: 'George Eliot' }).click()
   assert.deepEqual([await field(a.page, 'year').inputValue(), await field(a.page, 'pages').inputValue(), await field(a.page, 'isbn').inputValue()], ['1871', '880', '9780141439549'])
+  // The language of the edition that was found, not every one the work was put into.
+  assert.equal(await field(a.page, 'language').inputValue(), 'English')
+  await field(a.page, 'language').fill('')
   await a.page.getByRole('button', { name: 'Add the book' }).click()
   await a.page.locator('.book .info .title', { hasText: 'Middlemarch' }).waitFor()
   assert.equal(await a.page.locator('.book .info .cover.none').innerText(), 'M')
@@ -259,6 +272,9 @@ try {
   await a.page.locator('dialog.bookform .message', { hasText: 'a book needs a title' }).waitFor()
   await field(a.page, 'title').fill('Emma')
   await field(a.page, 'authors').fill('Jane Austen')
+  // The form offers the languages the other books are in, and takes any other.
+  assert.deepEqual(await a.page.locator('dialog.bookform datalist option').evaluateAll((options) => options.map((option) => option.value)), ['English'])
+  await field(a.page, 'language').fill('Italiano')
   await field(a.page, 'shelf').selectOption('read')
   await a.page.getByRole('button', { name: 'Add the book' }).click()
   await a.page.locator('.book .info .title', { hasText: 'Emma' }).waitFor()
@@ -269,6 +285,8 @@ try {
   assert.deepEqual(await titles(a.page), ['Emma', 'Middlemarch', 'Pride and Prejudice'])
   await a.page.getByLabel('Search').fill('austen')
   assert.deepEqual(await titles(a.page), ['Emma', 'Pride and Prejudice'])
+  await a.page.getByLabel('Search').fill('italiano')
+  assert.deepEqual(await titles(a.page), ['Emma'])
   await a.page.getByLabel('Search').fill('')
   await shot(a.page, 'all')
   await saved(a.page)
@@ -380,7 +398,7 @@ try {
 
   // The export has every book, readable without mysync.
   const exported = JSON.parse(await model(a.page, 'exportJson'))
-  assert.deepEqual([exported.format, exported.version, exported.books.map((each) => [each.title, each.status])], ['mybooks', 1, [['Emma', 'read'], ['Middlemarch', 'want']]])
+  assert.deepEqual([exported.format, exported.version, exported.books.map((each) => [each.title, each.status, each.language])], ['mybooks', 1, [['Emma', 'read', 'Italiano'], ['Middlemarch', 'want', '']]])
 
   // A narrow screen shows the shelves or the books, one at a time.
   await b.page.setViewportSize({ width: 390, height: 780 })

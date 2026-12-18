@@ -45,6 +45,9 @@ const COVER: &str = "cover";
 const READINGS: &str = "readings";
 /// The page a book that is being read has been read to.
 const PAGE: &str = "page";
+const LANGUAGE: &str = "language";
+/// The longest a language's name may be.
+const LANGUAGE_LENGTH: usize = 60;
 /// On a quote and on a cover: the id of the book it belongs to.
 const OF: &str = "book";
 
@@ -167,6 +170,9 @@ pub struct Book {
     pub pages: Option<u32>,
     /// Thirteen digits, or the ten of an older book; empty for none.
     pub isbn: String,
+    /// The language it is written in, as its reader names it: "Italian".
+    /// Empty when not said.
+    pub language: String,
     pub tags: Vec<String>,
     /// Where it stands, worked out from its readings.
     pub status: Status,
@@ -231,6 +237,7 @@ impl Book {
             year: string("year"),
             pages: number(fields, "pages"),
             isbn: string("isbn"),
+            language: string(LANGUAGE),
             tags: strings(fields, "tags"),
             status,
             rating: number(fields, "rating").and_then(|n| u8::try_from(n).ok()).filter(|n| *n <= 5),
@@ -259,6 +266,7 @@ impl Book {
             year: self.year.clone(),
             pages: self.pages,
             isbn: self.isbn.clone(),
+            language: self.language.clone(),
             tags: self.tags.clone(),
             rating: self.rating,
             notes: self.notes.clone(),
@@ -268,7 +276,7 @@ impl Book {
 
     /// Whether every word of a search is somewhere in the book.
     fn has(&self, words: &[String]) -> bool {
-        let mut all = vec![&self.title, &self.publisher, &self.year, &self.isbn, &self.notes];
+        let mut all = vec![&self.title, &self.publisher, &self.year, &self.isbn, &self.language, &self.notes];
         all.extend(&self.authors);
         all.extend(&self.tags);
         let all = all.into_iter().map(|text| text.to_lowercase()).collect::<Vec<_>>().join("\n");
@@ -292,6 +300,8 @@ pub struct Typed {
     pub year: String,
     pub pages: Option<u32>,
     pub isbn: String,
+    /// The language it is written in, in the reader's own words.
+    pub language: String,
     pub tags: Vec<String>,
     /// One to five stars; none, or 0, for no rating.
     pub rating: Option<u8>,
@@ -400,6 +410,10 @@ impl Typed {
         } else {
             isbn_of(&self.isbn).ok_or_else(|| Error::Refused("an ISBN has 10 or 13 digits".into()))?
         };
+        let language = one_line(&self.language);
+        if language.chars().count() > LANGUAGE_LENGTH {
+            return Err(Error::Refused(format!("a language is named in {LANGUAGE_LENGTH} letters at most")));
+        }
         let rating = self.rating.filter(|stars| *stars > 0);
         if rating.is_some_and(|stars| stars > 5) {
             return Err(Error::Refused("a book is given one to five stars".into()));
@@ -411,6 +425,7 @@ impl Typed {
             year: year.into(),
             pages,
             isbn,
+            language,
             tags,
             rating,
             notes: self.notes.trim_end().into(),
@@ -423,6 +438,13 @@ impl Typed {
             [("title", &self.title), ("publisher", &self.publisher), ("year", &self.year), ("isbn", &self.isbn)]
         {
             fields.insert(name.into(), value.clone().into());
+        }
+        // A book of before there were languages has none, and gets none
+        // written until one is named: saving it changes nothing else.
+        if self.language.is_empty() {
+            fields.remove(LANGUAGE);
+        } else {
+            fields.insert(LANGUAGE.into(), self.language.clone().into());
         }
         fields.insert("notes".into(), self.notes.clone().into());
         // Once there, a list stays, empty or not: two devices changing it
@@ -542,6 +564,7 @@ struct ExportedBook {
     year: String,
     pages: Option<u32>,
     isbn: String,
+    language: String,
     tags: Vec<String>,
     status: Status,
     rating: Option<u8>,
@@ -1039,11 +1062,11 @@ impl Replica {
 
     // ---- looking a book up ----
 
-    /// Reads Open Library's answer to [`lookup_request`]: the books it
-    /// found, the likeliest first; none when it knows of none. Each says
-    /// whether a book like it is here already.
-    pub fn read_book_lookup(&self, response: &Response) -> client::Result<Vec<Found>> {
-        let mut found = read_lookup(response)?;
+    /// Reads Open Library's answers to [`lookup_requests`], in the order of
+    /// the questions: the books it found, the likeliest first; none when it
+    /// knows of none. Each says whether a book like it is here already.
+    pub fn read_book_lookup(&self, responses: &[Response]) -> client::Result<Vec<Found>> {
+        let mut found = read_lookup(responses)?;
         let here: Vec<Book> = self.every_book().into_iter().filter(|book| book.trashed_at.is_none()).collect();
         for book in &mut found {
             let same = |known: &&Book| {
@@ -1086,6 +1109,7 @@ impl Replica {
                 year: book.year,
                 pages: book.pages,
                 isbn: book.isbn,
+                language: book.language,
                 tags: book.tags,
                 status: book.status,
                 rating: book.rating,
@@ -1137,7 +1161,7 @@ const COVERS: &str = "https://covers.openlibrary.org/";
 /// What a search by words asks of every book it finds, and of the edition
 /// of it that fits the words best.
 const SEARCHED: &str = "key,title,author_name,first_publish_year,number_of_pages_median,cover_i,editions,\
-editions.title,editions.isbn,editions.publisher,editions.cover_i";
+editions.title,editions.isbn,editions.publisher,editions.cover_i,editions.language";
 /// How many books a search by words brings.
 const FOUND_AT_MOST: usize = 12;
 
@@ -1154,6 +1178,9 @@ pub struct Found {
     pub pages: Option<u32>,
     /// Thirteen digits, or empty.
     pub isbn: String,
+    /// The language of that edition, by its English name: "Italian".
+    /// Empty when Open Library does not say.
+    pub language: String,
     /// Where its cover is, on Open Library's own server; empty when it has none.
     pub cover_url: String,
     /// The id of a book here that is the same one: the same ISBN, or the
@@ -1171,30 +1198,114 @@ impl Found {
             year: self.year.clone(),
             pages: self.pages,
             isbn: self.isbn.clone(),
+            language: self.language.clone(),
             ..Typed::default()
         }
     }
 }
 
-/// The question to send to Open Library for what was typed: an ISBN asks
-/// for that very book, anything else searches titles and authors. Only
-/// what was typed is in it; nothing says who asks.
-pub fn lookup_request(typed: &str) -> Result<Request> {
+/// The questions to send to Open Library for what was typed. Some words
+/// search titles and authors: one question. An ISBN asks for that very
+/// book, and a second question asks the search for the same ISBN, which is
+/// where Open Library says what language the edition is in. Only what was
+/// typed is in them; nothing says who asks.
+pub fn lookup_requests(typed: &str) -> Result<Vec<Request>> {
     let typed = one_line(typed);
     if typed.is_empty() {
         return Err(Error::Refused("type an ISBN, or some words of the title".into()));
     }
-    let url = match isbn_of(&typed) {
-        Some(isbn) if isbn_checks(&isbn) => {
-            format!("{OPEN_LIBRARY}/api/books?bibkeys=ISBN:{isbn}&format=json&jscmd=data")
-        }
+    let urls = match isbn_of(&typed) {
+        Some(isbn) if isbn_checks(&isbn) => vec![
+            format!("{OPEN_LIBRARY}/api/books?bibkeys=ISBN:{isbn}&format=json&jscmd=data"),
+            format!("{OPEN_LIBRARY}/search.json?q=isbn:{isbn}&limit=1&fields={SEARCHED}"),
+        ],
         Some(_) => return Err(Error::Refused(format!("“{typed}” is no ISBN: one of its digits is wrong"))),
-        None => format!(
+        None => vec![format!(
             "{OPEN_LIBRARY}/search.json?q={}&limit={FOUND_AT_MOST}&fields={SEARCHED}",
             client::percent_encode(&typed)
-        ),
+        )],
     };
-    Ok(Request { method: "GET", url, token: None, body: None })
+    Ok(urls.into_iter().map(|url| Request { method: "GET", url, token: None, body: None }).collect())
+}
+
+/// The languages a library says a book is in, as Open Library writes them
+/// ("ita", "eng": the codes of MARC), by their English names: "Italian".
+/// A code this does not know stays as it is; "undetermined" says nothing.
+fn languages_in(value: Option<&Value>) -> String {
+    const NAMES: &[(&str, &str)] = &[
+        ("afr", "Afrikaans"),
+        ("alb", "Albanian"),
+        ("ara", "Arabic"),
+        ("arm", "Armenian"),
+        ("baq", "Basque"),
+        ("ben", "Bengali"),
+        ("bul", "Bulgarian"),
+        ("cat", "Catalan"),
+        ("chi", "Chinese"),
+        ("cze", "Czech"),
+        ("dan", "Danish"),
+        ("dut", "Dutch"),
+        ("eng", "English"),
+        ("epo", "Esperanto"),
+        ("est", "Estonian"),
+        ("fin", "Finnish"),
+        ("fre", "French"),
+        ("geo", "Georgian"),
+        ("ger", "German"),
+        ("gle", "Irish"),
+        ("glg", "Galician"),
+        ("grc", "Ancient Greek"),
+        ("gre", "Greek"),
+        ("heb", "Hebrew"),
+        ("hin", "Hindi"),
+        ("hrv", "Croatian"),
+        ("hun", "Hungarian"),
+        ("ice", "Icelandic"),
+        ("ind", "Indonesian"),
+        ("ita", "Italian"),
+        ("jpn", "Japanese"),
+        ("kor", "Korean"),
+        ("lat", "Latin"),
+        ("lav", "Latvian"),
+        ("lit", "Lithuanian"),
+        ("may", "Malay"),
+        ("mul", "Several languages"),
+        ("nor", "Norwegian"),
+        ("per", "Persian"),
+        ("pol", "Polish"),
+        ("por", "Portuguese"),
+        ("roh", "Romansh"),
+        ("rum", "Romanian"),
+        ("rus", "Russian"),
+        ("san", "Sanskrit"),
+        ("slo", "Slovak"),
+        ("slv", "Slovenian"),
+        ("spa", "Spanish"),
+        ("srp", "Serbian"),
+        ("swa", "Swahili"),
+        ("swe", "Swedish"),
+        ("tam", "Tamil"),
+        ("tha", "Thai"),
+        ("tur", "Turkish"),
+        ("ukr", "Ukrainian"),
+        ("urd", "Urdu"),
+        ("vie", "Vietnamese"),
+        ("wel", "Welsh"),
+        ("yid", "Yiddish"),
+    ];
+    let mut names: Vec<String> = Vec::new();
+    for code in value.and_then(Value::as_array).into_iter().flatten().map(|code| text_in(Some(code))) {
+        let name = match NAMES.iter().find(|(known, _)| *known == code) {
+            Some((_, name)) => (*name).to_string(),
+            None if code.is_empty() || code == "und" || code == "zxx" => continue,
+            None => code,
+        };
+        // A library may name many; three say enough.
+        if !names.contains(&name) && names.len() < 3 {
+            names.push(name);
+        }
+    }
+    names.join(", ")
 }
 
 /// The first run of four digits: the year in "March 1, 2003".
@@ -1248,6 +1359,8 @@ fn found_by_isbn(asked: &str, said: &Value) -> Option<Found> {
         year: year_in(said.get("publish_date").and_then(Value::as_str).unwrap_or_default()),
         pages: pages_in(said.get("number_of_pages")),
         isbn: isbn_of(asked.trim_start_matches("ISBN:")).map(|isbn| isbn13(&isbn)).unwrap_or_default(),
+        // This answer has no word on the language: the search says it (`read_lookup`).
+        language: String::new(),
         // Only a picture on Open Library's own server is fetched.
         cover_url: Some(cover).filter(|cover| cover.starts_with(COVERS)).unwrap_or_default().to_string(),
         known: None,
@@ -1276,12 +1389,35 @@ fn found_by_words(doc: &Value) -> Option<Found> {
         year: doc.get("first_publish_year").and_then(Value::as_u64).map(|year| year.to_string()).unwrap_or_default(),
         pages: pages_in(doc.get("number_of_pages_median")),
         isbn: isbn_in(of_edition("isbn")),
+        // Of that edition only: the work lists every language it was put into.
+        language: languages_in(of_edition("language")),
         cover_url: cover.map(|cover| format!("{COVERS}b/id/{cover}-L.jpg")).unwrap_or_default(),
         known: None,
     })
 }
 
-fn read_lookup(response: &Response) -> client::Result<Vec<Found>> {
+/// Reads the answers to [`lookup_requests`], in their order. The first is
+/// the one that counts: what it fails with is what failed. The second, where
+/// an ISBN was asked of two places, adds the language, and is the book
+/// itself when the first knows none; when it fails, the language stays open.
+fn read_lookup(responses: &[Response]) -> client::Result<Vec<Found>> {
+    let Some((first, more)) = responses.split_first() else {
+        return Err(failure(0, "Open Library cannot be reached. Try again later, or type the book in.".into()));
+    };
+    let mut found = read_answer(first)?;
+    if let Some(searched) =
+        more.first().and_then(|second| read_answer(second).ok()).and_then(|books| books.into_iter().next())
+    {
+        match found.first_mut() {
+            Some(book) if book.language.is_empty() => book.language = searched.language,
+            Some(_) => {}
+            None => found.push(searched),
+        }
+    }
+    Ok(found)
+}
+
+fn read_answer(response: &Response) -> client::Result<Vec<Found>> {
     if response.status == 0 {
         return Err(failure(0, "Open Library cannot be reached. Try again later, or type the book in.".into()));
     }
@@ -1352,6 +1488,7 @@ mod tests {
             year: " 1974 ".into(),
             pages: Some(341),
             isbn: "0-06-012563-2".into(),
+            language: "  English ".into(),
             tags: vec!["#SciFi".into(), "scifi".into(), "to lend".into()],
             rating: Some(5),
             notes: "Anarres and Urras.\n\n".into(),
@@ -1363,6 +1500,7 @@ mod tests {
         assert_eq!(book.authors, ["Ursula K. Le Guin"]);
         assert_eq!((book.publisher.as_str(), book.year.as_str(), book.pages), ("Harper & Row", "1974", Some(341)));
         assert_eq!(book.isbn, "0060125632");
+        assert_eq!(book.language, "English");
         assert_eq!(book.tags, ["scifi", "to-lend"]);
         assert_eq!((book.rating, book.notes.as_str()), (Some(5), "Anarres and Urras."));
         assert_eq!((book.status, book.times_read, book.unsent), (Status::Want, 0, true));
@@ -1379,6 +1517,8 @@ mod tests {
         assert_eq!(replica.book_fields(&id).unwrap()["shelf"], "attic");
 
         assert_eq!(refused(replica.save_book(None, &typed("  "), 1)), "a book needs a title");
+        let wordy = Typed { language: "x".repeat(61), ..typed("T") };
+        assert_eq!(refused(replica.save_book(None, &wordy, 1)), "a language is named in 60 letters at most");
         for (wrong, why) in [
             (Typed { year: "74 AD".into(), ..typed("x") }, "the year a book came out is written like 1998"),
             (Typed { isbn: "12345".into(), ..typed("x") }, "an ISBN has 10 or 13 digits"),
@@ -1528,6 +1668,10 @@ mod tests {
         assert_eq!(titles(&replica.books(Some(Status::Reading), "classic", "")), ["Dune", "Emma"]);
         assert_eq!(titles(&replica.books(None, "", "dick")), ["Bleak House", "Ubik"]);
         assert_eq!(titles(&replica.books(None, "", "LEM solar")), ["Solaris"]);
+        // The language a book is in finds it too.
+        let polish = Typed { language: "Polish".into(), ..replica.book(&solaris).unwrap().typed() };
+        replica.save_book(Some(&solaris), &polish, 6).unwrap();
+        assert_eq!(titles(&replica.books(None, "", "polish")), ["Solaris"]);
         assert_eq!(titles(&replica.books(None, "scifi", "herbert")), ["Dune"]);
         let tags: Vec<(String, usize)> = replica.book_tags().into_iter().map(|t| (t.tag, t.count)).collect();
         assert_eq!(tags, [("classic".to_string(), 2), ("scifi".to_string(), 3)]);
@@ -1759,22 +1903,35 @@ mod tests {
 
     #[test]
     fn a_book_is_looked_up_by_isbn_or_by_words() {
-        let request = lookup_request(" 978-0-14-044913-6 ").unwrap();
+        // An ISBN is asked of two places: the book itself, and the search, for its language.
+        let requests = lookup_requests(" 978-0-14-044913-6 ").unwrap();
+        assert_eq!(requests.len(), 2);
+        let request = &requests[0];
         assert_eq!(
-            (request.method, request.url.as_str(), request.token, request.body),
-            ("GET", "https://openlibrary.org/api/books?bibkeys=ISBN:9780140449136&format=json&jscmd=data", None, None)
+            (request.method, request.url.as_str(), &request.token, &request.body),
+            (
+                "GET",
+                "https://openlibrary.org/api/books?bibkeys=ISBN:9780140449136&format=json&jscmd=data",
+                &None,
+                &None
+            )
         );
-        assert!(lookup_request("0-14-044913-2").unwrap().url.contains("ISBN:0140449132&"));
-        assert!(lookup_request("080442957x").unwrap().url.contains("ISBN:080442957X&"));
-        assert_eq!(refused(lookup_request("9780140449137")), "“9780140449137” is no ISBN: one of its digits is wrong");
-        let request = lookup_request("  crime &  punishment ").unwrap();
-        assert!(request
+        assert!(requests[1]
+            .url
+            .starts_with("https://openlibrary.org/search.json?q=isbn:9780140449136&limit=1&fields="));
+        assert!(requests[1].url.ends_with(",editions.language"));
+        assert!(lookup_requests("0-14-044913-2").unwrap()[0].url.contains("ISBN:0140449132&"));
+        assert!(lookup_requests("080442957x").unwrap()[0].url.contains("ISBN:080442957X&"));
+        assert_eq!(refused(lookup_requests("9780140449137")), "“9780140449137” is no ISBN: one of its digits is wrong");
+        let requests = lookup_requests("  crime &  punishment ").unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0]
             .url
             .starts_with("https://openlibrary.org/search.json?q=crime%20%26%20punishment&limit=12&fields=key,title,"));
-        assert_eq!(refused(lookup_request("  ")), "type an ISBN, or some words of the title");
+        assert_eq!(refused(lookup_requests("  ")), "type an ISBN, or some words of the title");
 
         let mut replica = replica();
-        let answer = |body: &str| Response { status: 200, body: body.into() };
+        let answer = |body: &str| [Response { status: 200, body: body.into() }];
         let by_isbn = r#"{"ISBN:0140449132": {"title": "Crime and punishment", "subtitle": " a novel ",
             "authors": [{"url": "x", "name": "Fyodor Dostoyevsky"}, {"name": " David  McDuff"}],
             "number_of_pages": 671, "publishers": [{"name": "Penguin"}, {"name": "Other"}],
@@ -1790,10 +1947,36 @@ mod tests {
                 year: "2003".into(),
                 pages: Some(671),
                 isbn: "9780140449136".into(),
+                language: String::new(),
                 cover_url: "https://covers.openlibrary.org/b/id/1-L.jpg".into(),
                 known: None,
             }]
         );
+        // The search says which language that edition is in; where it does
+        // not answer, the book is found all the same.
+        let searched = |language: &str| Response {
+            status: 200,
+            body: format!(
+                r#"{{"docs": [{{"title": "Преступление и наказание", "language": ["rus", "eng", "ita"],
+                    "editions": {{"docs": [{{"title": "Crime and Punishment", "language": {language}}}]}}}}]}}"#
+            ),
+        };
+        let both = |second: Response| replica.read_book_lookup(&[answer(by_isbn)[0].clone(), second]).unwrap();
+        let with_language = both(searched(r#"["eng"]"#));
+        assert_eq!((with_language.len(), with_language[0].language.as_str()), (1, "English"));
+        assert_eq!(with_language[0].title, "Crime and punishment: a novel");
+        assert_eq!(both(searched(r#"["ita", "ger", "ita", "und", "xyz", "fre"]"#))[0].language, "Italian, German, xyz");
+        assert_eq!(both(searched("[]"))[0].language, "");
+        assert_eq!(both(Response { status: 503, body: String::new() })[0].language, "");
+        assert_eq!(both(Response { status: 0, body: String::new() })[0].title, "Crime and punishment: a novel");
+        // A book only the search knows is the one it found.
+        let only_searched = replica.read_book_lookup(&[answer("{}")[0].clone(), searched(r#"["rus"]"#)]).unwrap();
+        assert_eq!(
+            (only_searched.len(), only_searched[0].title.as_str(), only_searched[0].language.as_str()),
+            (1, "Crime and Punishment", "Russian")
+        );
+        assert_eq!(found[0].typed().language, "");
+        assert_eq!(with_language[0].typed().language, "English");
         // What it found fills in the form of a new book, and is known from then on.
         let id = replica.save_book(None, &found[0].typed(), 1).unwrap();
         assert_eq!(replica.book(&id).unwrap().isbn, "9780140449136");
@@ -1808,7 +1991,8 @@ mod tests {
             {"author_name": ["Фёдор Достоевский", "Фёдор Достоевский"], "cover_i": 9411873, "first_publish_year": 1866,
              "key": "/works/OL166894W", "number_of_pages_median": 520, "title": "Преступление и наказание",
              "editions": {"numFound": 1181, "docs": [{"title": "Crime and Punishment", "cover_i": 12622046,
-               "publisher": ["Standard Ebooks"], "isbn": ["0140449132", "9780140449136", "nonsense"]}]}},
+               "publisher": ["Standard Ebooks"], "isbn": ["0140449132", "9780140449136", "nonsense"],
+               "language": ["eng"]}]}, "language": ["rus", "eng", "fre"]},
             {"title": "Crime and Punishment Notes", "author_name": ["James L. Roberts"]},
             {"author_name": ["Nobody"]}]}"#;
         let found = replica.read_book_lookup(&answer(by_words)).unwrap();
@@ -1826,6 +2010,7 @@ mod tests {
             ("9780140449136", "https://covers.openlibrary.org/b/id/12622046-L.jpg")
         );
         assert_eq!(found[0].known.as_deref(), Some(id.as_str()), "the same ISBN");
+        assert_eq!(found[0].language, "English", "the edition's, not every language of the work");
         assert_eq!(
             found[1],
             Found {
@@ -1847,12 +2032,13 @@ mod tests {
         assert_eq!(replica.read_book_lookup(&answer(by_words)).unwrap()[1].known, None);
 
         let failed =
-            |status: u16, body: &str| replica.read_book_lookup(&Response { status, body: body.into() }).unwrap_err();
+            |status: u16, body: &str| replica.read_book_lookup(&[Response { status, body: body.into() }]).unwrap_err();
         let offline = failed(0, "");
         assert!(offline.unreachable && offline.message.starts_with("Open Library cannot be reached."));
         assert_eq!(failed(503, "").message, "Open Library answered with an error (503).");
         assert_eq!(failed(200, "<html>").message, "Open Library’s answer could not be read.");
         assert_eq!(failed(200, "[]").message, "Open Library’s answer could not be read.");
+        assert!(replica.read_book_lookup(&[]).unwrap_err().unreachable);
     }
 
     #[test]
@@ -1885,6 +2071,7 @@ mod tests {
             year: "1965".into(),
             pages: Some(412),
             isbn: "9780441172719".into(),
+            language: "English".into(),
             tags: vec!["scifi".into()],
             rating: Some(4),
             notes: "Spice.".into(),
@@ -1914,6 +2101,7 @@ mod tests {
                     "year": "1965",
                     "pages": 412,
                     "isbn": "9780441172719",
+                    "language": "English",
                     "tags": ["scifi"],
                     "status": "reading",
                     "rating": 4,

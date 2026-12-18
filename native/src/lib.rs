@@ -1046,6 +1046,8 @@ pub struct Book {
     pub pages: Option<u32>,
     /// Thirteen digits, or the ten of an older book; empty for none.
     pub isbn: String,
+    /// The language it is written in, as its reader names it; empty when not said.
+    pub language: String,
     pub tags: Vec<String>,
     /// Where it stands, worked out from its readings.
     pub status: BookStatus,
@@ -1087,6 +1089,7 @@ impl From<books::Book> for Book {
             year: book.year,
             pages: book.pages,
             isbn: book.isbn,
+            language: book.language,
             tags: book.tags,
             status: book.status.into(),
             rating: book.rating,
@@ -1121,6 +1124,8 @@ pub struct TypedBook {
     pub year: String,
     pub pages: Option<u32>,
     pub isbn: String,
+    /// The language it is written in, in the reader's own words.
+    pub language: String,
     pub tags: Vec<String>,
     /// One to five stars; none for no rating.
     pub rating: Option<u8>,
@@ -1138,6 +1143,7 @@ impl From<TypedBook> for books::Typed {
             year: typed.year,
             pages: typed.pages,
             isbn: typed.isbn,
+            language: typed.language,
             tags: typed.tags,
             rating: typed.rating,
             notes: typed.notes,
@@ -1221,18 +1227,22 @@ pub struct FoundBook {
     pub pages: Option<u32>,
     /// Thirteen digits, or empty.
     pub isbn: String,
+    /// The language of that edition, by its English name; empty when Open
+    /// Library does not say.
+    pub language: String,
     /// Where its cover is, on Open Library's own server; empty when it has none.
     pub cover_url: String,
     /// The id of a book here that is the same one.
     pub known: Option<String>,
 }
 
-/// The question to send to Open Library for what was typed: an ISBN asks
-/// for that very book, anything else searches titles and authors. Fails,
-/// with the reason, when nothing was typed or an ISBN has a wrong digit.
+/// The questions to send to Open Library for what was typed. Some words
+/// search titles and authors: one question. An ISBN asks for that very
+/// book, and a second question asks for the language of that edition.
+/// Fails, with the reason, when nothing was typed or an ISBN has a wrong digit.
 #[uniffi::export]
-pub fn book_lookup_request(typed: String) -> Result<Request> {
-    Ok(books::lookup_request(&typed)?.into())
+pub fn book_lookup_requests(typed: String) -> Result<Vec<Request>> {
+    Ok(books::lookup_requests(&typed)?.into_iter().map(Request::from).collect())
 }
 
 /// The longer side of a cover as the app stores it, in pixels.
@@ -2203,10 +2213,11 @@ impl Replica {
         Ok(lock(&self.0).remove_book_cover(&book, now)?)
     }
 
-    /// Reads Open Library's answer to [`book_lookup_request`]: the books it
-    /// found, the likeliest first.
-    pub fn read_book_lookup(&self, response: Response) -> Result<Vec<FoundBook>> {
-        let found = lock(&self.0).read_book_lookup(&response.into())?;
+    /// Reads Open Library's answers to [`book_lookup_requests`], in the order
+    /// of the questions: the books it found, the likeliest first.
+    pub fn read_book_lookup(&self, responses: Vec<Response>) -> Result<Vec<FoundBook>> {
+        let responses: Vec<client::Response> = responses.into_iter().map(Into::into).collect();
+        let found = lock(&self.0).read_book_lookup(&responses)?;
         Ok(found
             .into_iter()
             .map(|book| FoundBook {
@@ -2216,6 +2227,7 @@ impl Replica {
                 year: book.year,
                 pages: book.pages,
                 isbn: book.isbn,
+                language: book.language,
                 cover_url: book.cover_url,
                 known: book.known,
             })

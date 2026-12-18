@@ -255,17 +255,21 @@ final class BooksModel: SyncedModel {
     // ---------------------------------------------------------- Open Library
 
     /// Asks Open Library for what was typed, an ISBN or some words of a
-    /// title, and gives back the books it found. What was typed is all that
-    /// is sent. Throws, in words, when nothing was typed, an ISBN has a
+    /// title, and gives back the books it found, each with its language
+    /// where Open Library says it. What was typed is all that is sent. Throws, in words, when nothing was typed, an ISBN has a
     /// wrong digit or Open Library cannot be reached.
     func lookUp(_ typed: String) async throws -> [FoundBook] {
         try await Self.found(replica, typed)
     }
 
     private nonisolated static func found(_ replica: Replica, _ typed: String) async throws -> [FoundBook] {
-        let request = try bookLookupRequest(typed: typed)
-        let answer = await send(request, with: outside)
-        return try replica.readBookLookup(response: answer)
+        // One question for some words; two for an ISBN, the second for the
+        // language of that edition. The answers go back in the same order.
+        var answers: [Response] = []
+        for request in try bookLookupRequests(typed: typed) {
+            answers.append(await send(request, with: outside))
+        }
+        return try replica.readBookLookup(responses: answers)
     }
 
     /// Fetches the cover Open Library has for a book it found, made small

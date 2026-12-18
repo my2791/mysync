@@ -3,7 +3,7 @@
 // looked up at Open Library, straight from this browser and only when the
 // user asks: the core writes the question and reads the answer.
 
-import { book_cover_limit, book_cover_side, book_lookup_request } from '../core/mysync_core.js'
+import { book_cover_limit, book_cover_side, book_lookup_requests } from '../core/mysync_core.js'
 import { core } from '../api.js'
 import { Synced } from '../sync.js'
 import { today } from '../tasks/tasks.js'
@@ -87,7 +87,7 @@ export class Books extends Synced {
 
   /**
    * Writes a book, a new one without `id`; `typed` is `{ title, authors,
-   * publisher, year, pages, isbn, tags, rating, notes, readings }`, and
+   * publisher, year, pages, isbn, language, tags, rating, notes, readings }`, and
    * without `readings` they stay as they are. Says which book it is.
    */
   saveBook(id, typed) {
@@ -209,19 +209,23 @@ export class Books extends Synced {
 
   /**
    * Asks Open Library for what was typed, an ISBN or some words of a
-   * title: `[{ title, authors, publisher, year, pages, isbn, coverUrl,
+   * title: `[{ title, authors, publisher, year, pages, isbn, language, coverUrl,
    * known }]`, `known` being the id of a book here that is the same one.
    * Fails with the reason in words.
    */
   async lookUp(typed) {
-    const request = JSON.parse(core(() => book_lookup_request(typed)))
+    // One question for some words; two for an ISBN, the second for the language of that edition.
+    const requests = JSON.parse(core(() => book_lookup_requests(typed)))
     // Open Library is told what was typed and no more: no cookie, and not the page this came from.
-    let answer = { status: 0, body: '' }
-    try {
-      const response = await fetch(request.url, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' })
-      answer = { status: response.status, body: await response.text() }
-    } catch {}
-    return JSON.parse(core(() => this.replica.read_book_lookup(JSON.stringify(answer))))
+    const answers = await Promise.all(requests.map(async (request) => {
+      try {
+        const response = await fetch(request.url, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' })
+        return { status: response.status, body: await response.text() }
+      } catch {
+        return { status: 0, body: '' }
+      }
+    }))
+    return JSON.parse(core(() => this.replica.read_book_lookup(JSON.stringify(answers))))
   }
 
   /** Fetches the cover Open Library has for a book it found, made small; nothing when it cannot be had. */

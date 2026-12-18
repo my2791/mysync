@@ -226,7 +226,7 @@ async function openBooks(session) {
   function renderBook() {
     const book = books.book(openId)
     if (!book) return
-    const facts = [book.publisher, book.year, book.pages && howMany(book.pages, 'page'), book.isbn && `ISBN ${book.isbn}`].filter(Boolean)
+    const facts = [book.publisher, book.year, book.pages && howMany(book.pages, 'page'), book.language, book.isbn && `ISBN ${book.isbn}`].filter(Boolean)
     let standing
     let actions
     if (book.status === 'reading') {
@@ -453,7 +453,7 @@ async function openBooks(session) {
         found.replaceChildren(...results.map((book) =>
           h('li', {}, h('button', { type: 'button', onclick: () => { close(); edit(null, book) } },
             h('span.title', {}, book.title),
-            h('span.hint', {}, [book.authors.join(', '), book.year, book.publisher].filter(Boolean).join(' · ')),
+            h('span.hint', {}, [book.authors.join(', '), book.year, book.publisher, book.language].filter(Boolean).join(' · ')),
             book.known && h('span.badge', {}, 'Already in your books')))))
         if (!results.length) found.replaceChildren(h('li.none', {}, 'Open Library knows no such book. Try other words, or type it in.'))
       } catch (error) {
@@ -489,7 +489,7 @@ async function openBooks(session) {
     const book = id ? books.book(id) : null
     if (id && !book) return
     editing?.close()
-    const from = book || { title: '', authors: [], publisher: '', year: '', pages: null, isbn: '', tags: [], rating: null, notes: '', ...filled }
+    const from = book || { title: '', authors: [], publisher: '', year: '', pages: null, isbn: '', language: '', tags: [], rating: null, notes: '', ...filled }
     const dialog = h('dialog.settings.task.bookform')
     const title = h('input', { type: 'text', name: 'title', value: from.title, maxlength: '500', autocomplete: 'off' })
     const authors = h('input', { type: 'text', name: 'authors', value: from.authors.join(', '), autocomplete: 'off' })
@@ -497,6 +497,10 @@ async function openBooks(session) {
     const year = h('input', { type: 'text', name: 'year', value: from.year, inputmode: 'numeric', maxlength: '4', autocomplete: 'off' })
     const pages = h('input', { type: 'number', name: 'pages', value: from.pages || '', min: '1', max: '99999', inputmode: 'numeric' })
     const isbn = h('input', { type: 'text', name: 'isbn', value: from.isbn, autocomplete: 'off' })
+    // The languages the other books are in are offered, so that one is always named the same way.
+    const spoken = [...new Set(books.books('', '', '').map((each) => each.language).filter(Boolean))].sort((a, b) => a.localeCompare(b))
+    const languages = h('datalist', { id: 'book-languages' }, spoken.map((name) => h('option', { value: name })))
+    const language = h('input', { type: 'text', name: 'language', value: from.language, maxlength: '60', autocomplete: 'off', list: 'book-languages' })
     const tags = h('input', { type: 'text', name: 'tags', value: from.tags.join(' '), autocomplete: 'off', autocapitalize: 'none' })
     const rating = h('select', { name: 'rating' }, h('option', { value: '0' }, 'Not rated'), [5, 4, 3, 2, 1].map((n) => h('option', { value: String(n), selected: n === from.rating }, stars(n))))
     const notes = h('textarea', { name: 'notes', rows: '4' }, from.notes)
@@ -573,6 +577,7 @@ async function openBooks(session) {
       year: year.value,
       pages: Number(pages.value) || null,
       isbn: isbn.value,
+      language: language.value,
       tags: splitTags(tags.value),
       rating: Number(rating.value) || null,
       notes: notes.value,
@@ -629,7 +634,7 @@ async function openBooks(session) {
         h('label', {}, 'Title', title),
         h('label', {}, 'Authors', authors, h('span.hint', {}, 'Several: with a comma between them.')),
         h('div.cols', {}, h('label', {}, 'Publisher', publisher), h('label.narrow', {}, 'Year', year), h('label.narrow', {}, 'Pages', pages)),
-        h('label', {}, 'ISBN', isbn),
+        h('div.cols', {}, h('label', {}, 'ISBN', isbn), h('label', {}, 'Language', language, languages)),
         h('label', {}, 'Tags', tags, h('span.hint', {}, 'Several: with a space between them.')),
         !book && h('label', {}, 'Shelf', shelf),
         h('label', {}, 'Rating', rating),

@@ -189,8 +189,8 @@ Provider extension; see `apple/README.md`.
 
 **Books.** `books/` is a reading log (`core/src/books.rs`): the books you
 want to read, are reading and have read. A book has a title, authors,
-publisher, year, pages and ISBN, tags, a rating of one to five stars, notes,
-and a cover. Which of the three shelves it is on is not stored: it follows
+publisher, year, pages, ISBN and language, tags, a rating of one to five
+stars, notes, and a cover. Which of the three shelves it is on is not stored: it follows
 from its readings. Every time a book is read is kept, with the day it began
 and the day it was finished, so reading it again adds to the list; started
 on two devices at once it is being read once, and finished on one device
@@ -201,7 +201,9 @@ together. A deleted book waits in the bin with its quotes; emptying the bin
 takes them and the cover for good.
 
 A book is added by its ISBN or by some words of its title, looked up at
-[Open Library](https://openlibrary.org), or typed in. The lookup goes
+[Open Library](https://openlibrary.org), or typed in. What is found says
+which language the edition is in, where Open Library knows; an ISBN is
+asked of two of its addresses for that, the book and the search. The lookup goes
 straight from your device to openlibrary.org, which is not your server: it
 is sent what you typed in the lookup field and, as with any website, sees
 your network address; a browser also names the site the request comes from.

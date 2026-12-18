@@ -208,10 +208,11 @@ struct BookView: View {
         }
     }
 
-    /// Who brought it out, when, and how long it is, in one line.
+    /// Who brought it out, when, how long it is and in which language, in one line.
     private func facts(_ book: Book) -> String {
         var parts = [book.publisher, book.year].filter { !$0.isEmpty }
         if let pages = book.pages, pages > 0 { parts.append("\(pages) pages") }
+        if !book.language.isEmpty { parts.append(book.language) }
         return parts.joined(separator: " · ")
     }
 
