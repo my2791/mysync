@@ -127,20 +127,21 @@ MYSYNC_TEST_SERVER=http://127.0.0.1:3199 swift test
 
 ## The iOS apps
 
-`Mysync/` holds seven apps in one Xcode project: **Mysync**, the notes,
+`Mysync/` holds eight apps in one Xcode project: **Mysync**, the notes,
 **Myvault**, the password vault, **Mytasks**, the tasks, **Mycontacts**,
 the contacts, **Myrepos**, the overview of git repositories, **Myfiles**,
-encrypted file storage, and **Mybooks**, the reading log. All are SwiftUI,
+encrypted file storage, **Mybooks**, the reading log, and **Myrecipes**, the
+recipes that Claude reads from a photo, a text or a link. All are SwiftUI,
 iOS 16 or later. The project file is written by hand (no generator): it names
 its folders, so a new Swift file needs no change to it.
 
 - `Notes/` is the notes app, `Vault/` the vault, `Tasks/` the tasks,
   `Contacts/` the contacts, `Repos/` the repositories, `Files/` the encrypted files,
-  and `Books/` the books.
-- `Shared/` is in all seven: the replica on this device and its sync
+  `Books/` the books and `Recipes/` the recipes.
+- `Shared/` is in all eight: the replica on this device and its sync
   (`SyncedModel`, under each app's own model), the sign-in screen, the account screen (password,
   two-step sign-in, signing out) and the colours.
-- `Store/` is in all seven and in the three extensions: the Keychain and
+- `Store/` is in all eight and in the three extensions: the Keychain and
   the record store.
 - `FileProvider/` adds the myfiles location to Apple Files. `FileLibrary/` shares
   the account check and encrypted transfers with Myfiles.
@@ -150,7 +151,7 @@ its folders, so a new Swift file needs no change to it.
   Safari and in other apps; see below.
 
 Build the package first, then open `Mysync/Mysync.xcodeproj`, choose the
-scheme (Mysync, Myvault, Mytasks, Mycontacts, Myrepos, Myfiles or Mybooks) and run it on a simulator, or:
+scheme (Mysync, Myvault, Mytasks, Mycontacts, Myrepos, Myfiles, Mybooks or Myrecipes) and run it on a simulator, or:
 
 ```sh
 xcodebuild build -project apple/Mysync/Mysync.xcodeproj -scheme Myvault \
@@ -319,6 +320,38 @@ and WebP pictures are kept as they are; anything else, such as HEIC, becomes
 a JPEG of the same size, which the web app can show too. **Photos** in the
 sidebar has every book's photos in one grid, each leading to its book.
 
+The recipes app opens on all the recipes. **+** adds one, and what it is for
+is having Claude read it: from photos of a recipe on paper (up to eight
+pages, from the photo library or the camera), from a photo of a finished
+dish, from a text or from the address of a web page. What is read fills the
+form in, with what Claude was not certain of said on top, and nothing is
+stored until the form is saved; a recipe can also be typed in. A recipe
+suggested from a photo of a dish is marked as that: it is a guess at how
+the dish is made.
+
+Reading needs an API key for Claude of your own (Settings → API key), from
+the Claude Console; a Claude subscription alone does not come with one. The
+key is kept in the account, encrypted like the recipes, so it is typed once
+and every device has it; the mysync server cannot read it, and it is in no
+export. What is read (the pictures made no larger than Claude looks at
+them, the text or the address) goes from the phone straight to
+`api.anthropic.com` with that key, and nothing else of the account goes with
+it. The core writes that request and reads the answer; the app only carries
+it, over an encrypted connection that follows no redirect elsewhere and
+keeps no cookies. A link is fetched by Claude's own web fetch, not by the
+phone. The language every recipe is written in and the model that reads
+(Opus, Sonnet or Haiku) are settings of the account.
+
+On a recipe's screen the ingredients can be shown for more or fewer
+servings: the core works the amounts out, and what is no number stays as it
+is written. What a serving holds (kcal, protein, carbohydrates, fat) is an
+estimate from the ingredients until a number is changed by hand. The photos
+a recipe was read from stay with it, unless the form is told otherwise, and
+more can be added; they are kept as the books' photos are, on the server's
+file storage, and one of them is the picture the recipe shows in the lists.
+Tags, the search with AND, OR and NOT, the saved views, the order of the
+lists, the bin and the export work as in the books app.
+
 ### The contacts in the iPhone's own Contacts app
 
 Mycontacts carries a Contact Provider extension (iOS 18 or later;
@@ -361,7 +394,7 @@ after 7 days; running it again from Xcode renews it and keeps the notes.
    If Xcode says the bundle identifier is not available, change
    `xyz.matasci.mynotes` to something of your own, such as
    `xyz.matasci.mynotes.dev`. Do the same for the targets **Myvault**,
-   **Mytasks**, **Mycontacts**, **Myrepos**, **Myfiles**, **Mybooks**, **MycontactsProvider** and **MyvaultAutoFill**, with the same team: the apps share a sign-in only when one
+   **Mytasks**, **Mycontacts**, **Myrepos**, **Myfiles**, **Mybooks**, **Myrecipes**, **MycontactsProvider** and **MyvaultAutoFill**, with the same team: the apps share a sign-in only when one
    team signs them all.
 4. Connect the iPhone by cable, unlock it and tap **Trust**.
 5. On the iPhone: Settings → Privacy & Security → **Developer Mode** → on. It
@@ -382,12 +415,12 @@ This needs a paid Apple Developer account whose team owns the bundle
 identifiers (or your own identifiers, as above).
 
 1. Once, in [App Store Connect](https://appstoreconnect.apple.com) → Apps →
-   **+** → New App: one record for each of the seven apps, platform iOS, with
+   **+** → New App: one record for each of the eight apps, platform iOS, with
    the app's bundle identifier (`xyz.matasci.mynotes`, `.myvault`, `.mytasks`,
-   `.mycontacts`, `.myrepos`, `.myfiles`, `.mybooks`). The extensions need no record. A name must be free in the
+   `.mycontacts`, `.myrepos`, `.myfiles`, `.mybooks`, `.myrecipes`). The extensions need no record. A name must be free in the
    whole App Store, so it may have to differ from the name under the icon.
 2. `sh scripts/build-apple.sh`
-3. `MYSYNC_TEAM=XXXXXXXXXX sh scripts/testflight.sh upload` archives the seven
+3. `MYSYNC_TEAM=XXXXXXXXXX sh scripts/testflight.sh upload` archives the eight
    and uploads them; without `upload` it only archives, into
    `target/testflight`, and nothing leaves the Mac. The top of the script
    says how it signs in and how builds are numbered.
@@ -399,7 +432,7 @@ The team is given on the command line, so nothing of yours is written into
 the project.
 
 Without a Mac: the **TestFlight** workflow on GitHub (Actions → TestFlight →
-Run workflow) does steps 2 and 3, for all seven or for one. It signs in with
+Run workflow) does steps 2 and 3, for all eight or for one. It signs in with
 an App Store Connect API key; the top of `.github/workflows/testflight.yml`
 names the four settings it needs.
 

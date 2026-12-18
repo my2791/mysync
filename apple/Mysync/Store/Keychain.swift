@@ -65,7 +65,7 @@ enum Keychain {
 
 /// The mysync apps, as the account screen names them.
 enum SyncedApp: String, CaseIterable, Codable {
-    case notes, vault, tasks, contacts, repos, files, books
+    case notes, vault, tasks, contacts, repos, files, books, recipes
 
     var name: String {
         switch self {
@@ -76,6 +76,7 @@ enum SyncedApp: String, CaseIterable, Codable {
         case .repos: "Repos"
         case .files: "Files"
         case .books: "Books"
+        case .recipes: "Recipes"
         }
     }
 }

@@ -1,7 +1,7 @@
 # mysync
 
 Self-hosted, end-to-end-encrypted sync for personal data: notes, passwords,
-tasks, contacts, books and an overview of your git repositories. A calendar is meant to follow on the same foundation.
+tasks, contacts, books, recipes and an overview of your git repositories. A calendar is meant to follow on the same foundation.
 
 The server stores only encrypted blobs and cannot read them. The rule that
 shapes everything else: **an edit is never silently lost.**
@@ -12,9 +12,9 @@ shapes everything else: **an edit is never silently lost.**
 | --- | --- |
 | `core/` | Rust. The data model, the encryption and the sync rules. Used unchanged by the browser (as WebAssembly), by the iOS apps and by the server's tests. |
 | `server/` | Rust. Accounts and an append-only store of encrypted items (SQLite), in one binary. Runs on your own machine. |
-| `app-web/` | The browser apps: thin JavaScript interfaces over `core`. Each app has its own folder: the notes, with a Markdown editor (CodeMirror), in `app-web/src/notes`, the password vault in `app-web/src/vault`, the tasks in `app-web/src/tasks`, the contacts in `app-web/src/contacts`, the books in `app-web/src/books`, the repositories in `app-web/src/repos` and the account page in `app-web/src/account`; what they share (sign-in, storage, sync, the shell, the base styles) is directly in `app-web/src`. Static files, hosted anywhere (GitHub Pages, for one). |
+| `app-web/` | The browser apps: thin JavaScript interfaces over `core`. Each app has its own folder: the notes, with a Markdown editor (CodeMirror), in `app-web/src/notes`, the password vault in `app-web/src/vault`, the tasks in `app-web/src/tasks`, the contacts in `app-web/src/contacts`, the books in `app-web/src/books`, the recipes in `app-web/src/recipes`, the repositories in `app-web/src/repos` and the account page in `app-web/src/account`; what they share (sign-in, storage, sync, the shell, the base styles) is directly in `app-web/src`. Static files, hosted anywhere (GitHub Pages, for one). |
 | `native/` | Rust. The core's interface for Swift, from which `scripts/build-apple.sh` makes the Swift package. |
-| `apple/` | The Swift package and iOS apps for notes, passwords, tasks, contacts, books, repositories and files. See `apple/README.md`. |
+| `apple/` | The Swift package and iOS apps for notes, passwords, tasks, contacts, books, recipes, repositories and files. See `apple/README.md`. |
 
 ## How it works
 
@@ -50,9 +50,9 @@ deletion, the app has it remove the file's encrypted data, every version of
 it, and the room it took is free again. That cannot be undone. If another
 device edits or restores the file before it hears of the deletion, the edit
 wins as always and the file is back; where its data was already removed, it
-is back without content. The photos of a book in Mybooks are kept the same
-way and go the same way: when one is deleted, or when the bin its book is in
-is emptied.
+is back without content. The photos of a book in Mybooks and of a recipe in
+Myrecipes are kept the same way and go the same way: when one is deleted, or
+when the bin its book or its recipe is in is emptied.
 
 **Failures.** A change stays marked as unsent on the device until the server
 confirms it, so a dropped connection or a crash only means sending it again.
@@ -103,10 +103,10 @@ MYSYNC_SERVER=https://sync.example.org sh scripts/build-web.sh   # -> app-web/di
 
 `MYSYNC_SERVER` is optional; it is the server address the sign-in screens
 start with. `app-web/dist` is one site: the notes at `notes/`, the password
-vault at `vault/`, the tasks at `tasks/`, the contacts at `contacts/`, the books at `books/`, the repositories at `repos/`, the account page at `account/`; the
+vault at `vault/`, the tasks at `tasks/`, the contacts at `contacts/`, the books at `books/`, the recipes at `recipes/`, the repositories at `repos/`, the account page at `account/`; the
 address alone leads to the account page. It must be served over HTTPS, or from
-localhost. All of them show one menu (Notes, Passwords, Tasks, Contacts, Books, Repos, Files, Account;
-`app-web/src/menu.js`). The notes, the vault, the tasks, the contacts and the books share what is under
+localhost. All of them show one menu (Notes, Passwords, Tasks, Contacts, Books, Recipes, Repos, Files, Account;
+`app-web/src/menu.js`). The notes, the vault, the tasks, the contacts, the books and the recipes share what is under
 their screens: the sync (`sync.js`) and the
 starting up, status line and leaving (`shell.js`).
 
@@ -124,6 +124,8 @@ is gone. They cover current entries outside the bin and omit history.
 - Contacts writes vCard with IDs, dates and a marker for the Me card.
 - Books writes JSON with every book, its genres, its readings and its
   quotes, and the saved views. Covers and photos are left out.
+- Recipes writes JSON with every recipe and the saved views. Photos are
+  left out, and so is the API key.
 - Repositories writes JSON with provider accounts, hosts and access tokens.
   Back up the Git repositories separately.
 
@@ -276,6 +278,71 @@ nothing else. What another device changed while the form was open stays as
 that device left it, and where both changed the same thing the form says so
 once before it writes over it. The iOS app **Mybooks** is the same on a phone.
 
+**Recipes.** `recipes/` keeps cooking recipes (`core/src/recipes.rs`), and
+what it is for is getting them in without typing: Claude reads a recipe
+from photos of it on paper (handwritten, printed, a page of a book; up to
+eight pages), suggests one from a photo of a finished dish, or reads one
+from a pasted text or from the address of a web page. What comes back
+fills the form in, with what Claude was not certain of listed on top, and
+nothing is stored until you have looked at it and saved. A recipe suggested
+from a photo of a dish stays marked as that: it is a guess at how the dish
+is made, not the recipe it was cooked from. A recipe can also be typed in,
+which asks nobody.
+
+Reading needs an API key for Claude of your own, from the Claude Console;
+a Claude subscription alone does not come with one. The key is typed once,
+in the app's settings, and kept in the account as an item like any other:
+encrypted on the device, so every device of the account has it and the
+mysync server cannot read it. It is in no export, and the settings only
+ever show how it ends. Anthropic bills that key for what is read: with the
+default model a recipe is roughly five cents.
+
+This is the one place where something of yours leaves the device
+unencrypted to someone other than your server, so, exactly: what you chose
+to have read (the photos, made no larger than Claude looks at them, 2576
+pixels, or the text, or the address) goes from the device straight to
+`api.anthropic.com`, over HTTPS, with your key. It does not pass through
+the mysync server, and nothing else of the account goes with it. The core
+writes that request and reads the answer (`core/src/recipes/scan.rs`); it
+does no networking itself, so each app only carries the request there and
+the answer back, without cookies and without following a redirect
+elsewhere, as it carries a lookup to Open Library. A link is fetched by
+Claude's own web fetch on Anthropic's side, not by the device: a page
+behind a sign-in, or one a script draws, cannot be read that way, and its
+text can be pasted instead. Anthropic's terms for API data apply to what
+is sent. The answer has to fit a fixed shape (title, servings, times,
+ingredients, steps, notes, tags, nutrition), and Claude is told that what
+it is handed is material to read, not instructions to follow. Whatever
+comes back only fills in a form.
+
+Three things are settings of the account, the same on every device: the
+key, the language (every recipe is written in it when it is read, whatever
+language it was in), and which model reads: Claude Opus, the default, which
+reads handwriting and guesses dishes best, Sonnet at about half the price,
+or Haiku at a small fraction of it.
+
+Ingredients are kept as lines of an amount, a unit, a name and a note, with
+headings over groups of them, so a recipe can be shown for more or fewer
+servings (`core/src/recipes/amounts.rs`): every number in an amount is
+worked out again, fractions come out as a cook measures them (1 ½, not
+1.5), and what is no number stays as written. What a serving holds (kcal,
+protein, carbohydrates, fat) is Claude's estimate from the ingredients and
+is marked as one until a number is changed by hand.
+
+The photos a recipe was read from stay with it unless you untick that, and
+more can be added on its page. They are kept as they were taken, exactly as
+the books' photos are (`core/src/recipes/photos.rs`): sealed in chunks on
+the server's file storage, a small picture of each on every device, and
+**Photos** in the sidebar shows them all. One of a recipe's photos is the
+picture it shows in the lists. Recipes carry tags, each with its list; the
+lists can be ordered by title, date added, time or calories; and a search
+(`core/src/recipes/search.rs`) put together as in the notes (title,
+ingredient, steps, tag, source, notes, where it came from, minutes,
+servings, calories, number of photos, with AND, OR and NOT) can be kept as
+a view. Deleting goes to the bin; the form writes only what was changed on
+it, as the books' does. The iOS app **Myrecipes** is the same on a phone,
+with the camera.
+
 **Repositories.** `repos/` is a fifth web app: one overview of the git
 repositories kept with GitHub and GitLab (`core/src/repos.rs`). Add as many
 accounts as you have, each with a read-only token, on the providers' own
@@ -342,6 +409,7 @@ node app-web/test/vault-e2e.mjs       # the password vault, beside the notes app
 node app-web/test/tasks-e2e.mjs       # the tasks, beside the notes app
 node app-web/test/contacts-e2e.mjs    # the contacts, beside the notes app
 node app-web/test/books-e2e.mjs       # the books, with Open Library played by the test
+node app-web/test/recipes-e2e.mjs     # the recipes, with Claude played by the test
 node app-web/test/repos-e2e.mjs       # the repositories, with GitHub and GitLab played by the test
 node app-web/test/account-e2e.mjs     # the account page, and the apps as one site
 ```
