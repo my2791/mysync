@@ -452,9 +452,10 @@ impl Replica {
     /// Whether a file here is not as the server has it: changed or deleted
     /// on this device, and not yet confirmed by the server. What the server
     /// has of such a file, and with it the chunks its version there uses,
-    /// is not what this device shows.
+    /// is not what this device shows. A photo of a book counts as a file:
+    /// it keeps its data the same way.
     pub(crate) fn unsent_files(&self) -> bool {
-        self.entries.values().any(|entry| entry.dirty && entry.content.kind == "file")
+        self.entries.values().any(|entry| entry.dirty && crate::files::holds_data(&entry.content.kind))
     }
 
     /// Notes that the removal of a file's data was prepared and found not

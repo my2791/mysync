@@ -68,7 +68,7 @@ private struct Draft: Equatable {
     var genres = ""
     /// As typed, with commas between.
     var tags = ""
-    var rating: UInt8?
+    var rating: Double?
     var notes = ""
     var readings: [Line] = []
 
@@ -274,7 +274,7 @@ struct BookForm: View {
             genresSection
             tagsSection
             Section("Rating") {
-                StarPicker(rating: draft.rating) { stars in draft.rating = stars }
+                StarPicker(rating: draft.rating, halves: books.halfStars) { stars in draft.rating = stars }
             }
             Section("Notes") {
                 TextField("Notes", text: $draft.notes, axis: .vertical)

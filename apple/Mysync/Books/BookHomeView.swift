@@ -14,6 +14,8 @@ enum Place: Hashable {
     /// The search form: on a new search, or on the view with this id.
     case search(String?)
     case quotes
+    /// Every photo of every book.
+    case photos
     case book(String)
 
     /// What this device remembers the order of this place's books under.
@@ -111,6 +113,8 @@ struct BookHomeView: View {
             BookView(books: books, id: id, show: { path.append($0) }) { close(id) }
         case .quotes:
             QuotesView(books: books)
+        case .photos:
+            BookPhotosView(books: books) { path.append($0) }
         case let .search(view):
             BookSearchView(books: books, editing: view) { saved in leaveSearch(place, for: saved) }
         default:
@@ -163,6 +167,7 @@ struct BookHomeView: View {
                 }
                 Section {
                     way(to: .quotes, systemImage: "text.quote", name: "Quotes", count: books.counts.quotes)
+                    way(to: .photos, systemImage: "photo.on.rectangle", name: "Photos", count: books.counts.photos)
                     way(to: .search(nil), systemImage: "magnifyingglass", name: "Search", count: 0)
                 }
                 if !books.views.isEmpty {

@@ -342,6 +342,9 @@ pub struct View {
 pub struct Settings {
     /// Let the device check spelling, correct and capitalise while typing.
     pub typing_assistance: bool,
+    /// Let a book be given half a star: three and a half. Without it only
+    /// whole stars are given; a half that a book has already stays.
+    pub half_stars: bool,
 }
 
 impl Replica {
@@ -355,10 +358,14 @@ impl Replica {
     }
 
     /// What is not set, or set to something that cannot be read, is as it
-    /// was at the start: typing assistance on.
+    /// was at the start: typing assistance on, half stars off.
     pub fn settings(&self) -> Settings {
         let fields = self.settings_item().map(|item| item.content.fields).unwrap_or_default();
-        Settings { typing_assistance: fields.get("typingAssistance").and_then(Value::as_bool).unwrap_or(true) }
+        let set = |name: &str| fields.get(name).and_then(Value::as_bool);
+        Settings {
+            typing_assistance: set("typingAssistance").unwrap_or(true),
+            half_stars: set("halfStars").unwrap_or(false),
+        }
     }
 
     /// Changes one setting; the others stay as they are.
@@ -890,6 +897,13 @@ mod tests {
         replica.set_setting("typingAssistance", json!(false), 10).unwrap();
         assert!(!replica.settings().typing_assistance);
         assert_eq!(replica.get(&id).unwrap().content.fields["later"], json!("kept"));
+
+        // Half stars are off until they are turned on, and one setting leaves the other.
+        assert!(!replica.settings().half_stars);
+        replica.set_setting("halfStars", json!(true), 11).unwrap();
+        assert_eq!(replica.settings(), Settings { typing_assistance: false, half_stars: true });
+        replica.set_setting("typingAssistance", json!(true), 12).unwrap();
+        assert!(replica.settings().half_stars);
     }
 
     fn query(json: Value) -> Query {

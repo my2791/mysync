@@ -174,6 +174,18 @@ struct BookRow: View {
                 if book.rating != nil {
                     Stars(rating: book.rating).font(.caption)
                 }
+                if book.quotes + book.photos > 0 {
+                    HStack(spacing: 10) {
+                        if book.quotes > 0 {
+                            Label("\(book.quotes)", systemImage: "text.quote").accessibilityLabel(howManyQuotes(book.quotes))
+                        }
+                        if book.photos > 0 {
+                            Label("\(book.photos)", systemImage: "photo").accessibilityLabel(howManyPhotos(book.photos))
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
                 if book.conflictOf != nil {
                     Label("Conflict copy", systemImage: "arrow.triangle.branch")
                         .font(.caption.weight(.semibold))
@@ -219,38 +231,56 @@ struct CoverView: View {
     }
 }
 
-/// How a book was rated, to read: five stars, as many of them filled.
+/// The star to draw at a place for a rating: full, half or empty.
+func starImage(_ star: Int, of rating: Double) -> String {
+    if rating >= Double(star) { return "star.fill" }
+    return rating >= Double(star) - 0.5 ? "star.leadinghalf.filled" : "star"
+}
+
+/// How a book was rated, to read: five stars, as many of them filled, and
+/// half a one where the rating has a half.
 struct Stars: View {
-    let rating: UInt8?
+    let rating: Double?
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(1...5, id: \.self) { star in
-                Image(systemName: star <= Int(rating ?? 0) ? "star.fill" : "star")
+                Image(systemName: starImage(star, of: rating ?? 0))
             }
         }
         .foregroundStyle(Color.mysync)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(Int(rating ?? 0)) of 5 stars")
+        .accessibilityLabel("\(starsText(rating ?? 0)) of 5 stars")
     }
 }
 
 /// The same to tap: a star gives the book that many, and the one it has
-/// already takes them away.
+/// already takes them away. Where half stars are given (`halves`, the
+/// account's setting), the star it has already makes it half a star less,
+/// and once more makes it whole again. A half the book has is shown either way.
 struct StarPicker: View {
-    let rating: UInt8?
-    let rate: (UInt8?) -> Void
+    let rating: Double?
+    var halves = false
+    let rate: (Double?) -> Void
+
+    /// What tapping a star makes of the rating.
+    private func tapped(_ star: Int) -> Double? {
+        let whole = Double(star)
+        guard halves else { return rating == whole ? nil : whole }
+        return rating == whole ? whole - 0.5 : whole
+    }
 
     var body: some View {
         HStack(spacing: 14) {
             ForEach(1...5, id: \.self) { star in
                 Button {
-                    rate(star == Int(rating ?? 0) ? nil : UInt8(star))
+                    rate(tapped(star))
                 } label: {
-                    Image(systemName: star <= Int(rating ?? 0) ? "star.fill" : "star").font(.title2)
+                    Image(systemName: starImage(star, of: rating ?? 0)).font(.title2)
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel(star == 1 ? "1 star" : "\(star) stars")
+                .accessibilityHint(halves ? "Again for half a star less" : "")
             }
             Spacer()
             if rating != nil {

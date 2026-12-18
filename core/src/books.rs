@@ -40,8 +40,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
 pub mod genres;
+mod photos;
 mod search;
 
+pub use photos::{Photo, PHOTO_LIMIT, THUMB_LIMIT, THUMB_SIDE};
 pub use search::{Field, GenreCount, Listing, Query, SavedView, Sort, TypedView, QUERY_DEPTH};
 
 const BOOK: &str = "book";
@@ -66,7 +68,13 @@ pub const COVER_SIDE: u32 = 480;
 
 /// Whether an item of this kind is the books app's.
 pub(crate) fn is_theirs(kind: &str) -> bool {
-    kind == BOOK || kind == QUOTE || kind == COVER || kind == search::VIEW
+    kind == BOOK || kind == QUOTE || kind == COVER || kind == photos::PHOTO || kind == search::VIEW
+}
+
+/// Whether an item of this kind keeps data in chunks on the server, as a
+/// file does: a photo of a book.
+pub(crate) fn holds_data(kind: &str) -> bool {
+    kind == photos::PHOTO
 }
 
 /// The fields of which the later value is the right one when two devices
@@ -89,6 +97,65 @@ pub enum Status {
     Reading,
     Read,
 }
+
+/// How a book was liked: half a star to five stars, in half stars.
+///
+/// Stored as the number of stars, `4` or `3.5`. Whether half stars can be
+/// given is a setting of the account ([`crate::notes::Settings`]) that the
+/// apps go by; a rating with a half in it is kept and shown either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Stars(u8);
+
+impl Stars {
+    /// As typed or tapped: `3.5` is three and a half stars. Nothing is
+    /// refused here: what is no rating at all (`7`, `2.3`) is found out
+    /// when the book is saved.
+    pub fn of(stars: f64) -> Stars {
+        let halves = stars * 2.0;
+        let sound = (0.0..=250.0).contains(&halves) && halves.fract() == 0.0;
+        Stars(if sound { halves as u8 } else { u8::MAX })
+    }
+
+    fn stored(value: &Value) -> Option<Stars> {
+        value.as_f64().map(Stars::of).filter(|stars| stars.given())
+    }
+
+    fn given(self) -> bool {
+        (1..=10).contains(&self.0)
+    }
+
+    /// How many half stars: seven for three and a half.
+    pub fn halves(self) -> u8 {
+        self.0
+    }
+
+    /// How many stars: 3.5.
+    pub fn count(self) -> f64 {
+        f64::from(self.0) / 2.0
+    }
+
+    fn value(self) -> Value {
+        if self.0.is_multiple_of(2) {
+            (self.0 / 2).into()
+        } else {
+            self.count().into()
+        }
+    }
+}
+
+impl Serialize for Stars {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.value().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Stars {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Stars, D::Error> {
+        f64::deserialize(deserializer).map(Stars::of)
+    }
+}
+
+const STARS: &str = "a book is given half a star to five stars";
 
 /// One time a book was read, or is being read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,8 +251,8 @@ pub struct Book {
     pub tags: Vec<String>,
     /// Where it stands, worked out from its readings.
     pub status: Status,
-    /// One to five stars, if it was rated.
-    pub rating: Option<u8>,
+    /// Half a star to five stars, if it was rated.
+    pub rating: Option<Stars>,
     pub notes: String,
     /// The page it has been read to, while it is being read.
     pub page: Option<u32>,
@@ -202,6 +269,8 @@ pub struct Book {
     pub cover: String,
     /// How many quotes are kept out of it.
     pub quotes: usize,
+    /// How many photos are kept with it.
+    pub photos: usize,
     pub created_at: i64,
     pub updated_at: i64,
     /// Set on a conflict copy: the id of the book it collided with.
@@ -226,7 +295,7 @@ fn number(fields: &Fields, name: &str) -> Option<u32> {
 }
 
 impl Book {
-    fn read(id: &str, content: &Content, unsent: bool, cover: String, quotes: usize) -> Book {
+    fn read(id: &str, content: &Content, unsent: bool, cover: String, quotes: usize, photos: usize) -> Book {
         let fields = &content.fields;
         let string = |name: &str| fields.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
         let readings = readings_of(fields);
@@ -250,7 +319,7 @@ impl Book {
             genres: genres::unique(strings(fields, GENRES)),
             tags: strings(fields, "tags"),
             status,
-            rating: number(fields, "rating").and_then(|n| u8::try_from(n).ok()).filter(|n| *n <= 5),
+            rating: fields.get("rating").and_then(Stars::stored),
             notes: string("notes"),
             page: number(fields, PAGE).filter(|_| status == Status::Reading),
             started: under_way.map(|reading| reading.start.clone()).filter(|day| !day.is_empty()),
@@ -259,6 +328,7 @@ impl Book {
             readings,
             cover,
             quotes,
+            photos,
             created_at: content.created_at,
             updated_at: content.updated_at,
             conflict_of: content.conflict_of.clone(),
@@ -318,8 +388,8 @@ pub struct Typed {
     /// What kind of book it is: any words, a few of them.
     pub genres: Vec<String>,
     pub tags: Vec<String>,
-    /// One to five stars; none, or 0, for no rating.
-    pub rating: Option<u8>,
+    /// Half a star to five stars; none, or 0, for no rating.
+    pub rating: Option<Stars>,
     pub notes: String,
     /// Every time it was read. Without them they stay as they are, so a
     /// form that does not show them does not lose them.
@@ -441,9 +511,9 @@ impl Typed {
         if touched("language") && language.chars().count() > LANGUAGE_LENGTH {
             return Err(Error::Refused(format!("a language is named in {LANGUAGE_LENGTH} letters at most")));
         }
-        let rating = self.rating.filter(|stars| *stars > 0);
-        if touched("rating") && rating.is_some_and(|stars| stars > 5) {
-            return Err(Error::Refused("a book is given one to five stars".into()));
+        let rating = self.rating.filter(|stars| stars.halves() > 0);
+        if touched("rating") && rating.is_some_and(|stars| !stars.given()) {
+            return Err(Error::Refused(STARS.into()));
         }
         Ok(Typed {
             title,
@@ -496,12 +566,12 @@ impl Typed {
                 fields.insert(name.into(), list.clone().into());
             }
         }
-        for (name, value) in [("pages", self.pages), ("rating", self.rating.map(u32::from))] {
+        for (name, value) in [("pages", self.pages.map(Value::from)), ("rating", self.rating.map(Stars::value))] {
             if !touched(name) {
                 continue;
             }
             match value {
-                Some(value) => fields.insert(name.into(), value.into()),
+                Some(value) => fields.insert(name.into(), value),
                 None => fields.remove(name),
             };
         }
@@ -552,7 +622,7 @@ impl Cover {
 
 /// What kind of picture the bytes are, by how they begin; none when they
 /// are no picture a cover can be.
-fn picture(bytes: &[u8]) -> Option<&'static str> {
+pub(super) fn picture(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")
     } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
@@ -573,6 +643,8 @@ pub struct Counts {
     pub read: usize,
     /// The quotes that are not in the bin, whose book is not either.
     pub quotes: usize,
+    /// The photos of the books that are not in the bin.
+    pub photos: usize,
     /// The books in the bin, and the quotes that are there on their own.
     pub binned: usize,
 }
@@ -616,7 +688,7 @@ struct ExportedBook {
     genres: Vec<String>,
     tags: Vec<String>,
     status: Status,
-    rating: Option<u8>,
+    rating: Option<Stars>,
     notes: String,
     /// The page it has been read to, while it is being read.
     page: Option<u32>,
@@ -679,11 +751,12 @@ fn in_order(mut books: Vec<Book>, shelf: Option<Status>) -> Vec<Book> {
 
 impl Replica {
     /// All of them, the bin's too, each with the name of its cover and how
-    /// many quotes are kept out of it. The covers themselves are not read:
-    /// they are large, and a list of books is asked for often.
+    /// many quotes and photos are kept with it. The covers themselves are
+    /// not read: they are large, and a list of books is asked for often.
     fn every_book(&self) -> Vec<Book> {
         let mut covers: HashMap<&str, (i64, &str, u64)> = HashMap::new();
         let mut quotes: HashMap<&str, usize> = HashMap::new();
+        let mut photos: HashMap<&str, usize> = HashMap::new();
         for (id, content, _) in self.live_items() {
             let Some(book) = content.fields.get(OF).and_then(Value::as_str) else { continue };
             if content.kind == COVER {
@@ -694,13 +767,16 @@ impl Replica {
                 }
             } else if content.kind == QUOTE && !content.fields.contains_key(TRASHED) {
                 *quotes.entry(book).or_default() += 1;
+            } else if content.kind == photos::PHOTO {
+                *photos.entry(book).or_default() += 1;
             }
         }
         self.live_items()
             .filter(|(_, content, _)| content.kind == BOOK)
             .map(|(id, content, unsent)| {
                 let cover = covers.get(id).map(|(_, cover, version)| format!("{cover}.{version}")).unwrap_or_default();
-                Book::read(id, content, unsent, cover, quotes.get(id).copied().unwrap_or(0))
+                let count = |counts: &HashMap<&str, usize>| counts.get(id).copied().unwrap_or(0);
+                Book::read(id, content, unsent, cover, count(&quotes), count(&photos))
             })
             .collect()
     }
@@ -741,6 +817,7 @@ impl Replica {
             }
         }
         counts.quotes = self.quotes("").len();
+        counts.photos = self.book_photos().len();
         counts.binned += self.quote_bin().len();
         counts
     }
@@ -866,12 +943,12 @@ impl Replica {
         self.update(id, fields, now).map(|_| ())
     }
 
-    /// Gives a book one to five stars; none, or 0, takes them away.
-    pub fn rate_book(&mut self, id: &str, stars: Option<u8>, now: i64) -> Result<()> {
+    /// Gives a book half a star to five stars; none, or 0, takes them away.
+    pub fn rate_book(&mut self, id: &str, stars: Option<Stars>, now: i64) -> Result<()> {
         let mut fields = self.book_fields(id)?;
-        match stars.filter(|stars| *stars > 0) {
-            Some(stars) if stars > 5 => return Err(Error::Refused("a book is given one to five stars".into())),
-            Some(stars) => fields.insert("rating".into(), stars.into()),
+        match stars.filter(|stars| stars.halves() > 0) {
+            Some(stars) if !stars.given() => return Err(Error::Refused(STARS.into())),
+            Some(stars) => fields.insert("rating".into(), stars.value()),
             None => fields.remove("rating"),
         };
         self.update(id, fields, now).map(|_| ())
@@ -900,9 +977,12 @@ impl Replica {
         self.live_items().filter(|(_, content, _)| theirs(content)).map(|(id, _, _)| id.to_string()).collect()
     }
 
-    /// Deletes for good what is in the bin: the books, with their quotes
-    /// and covers, and the quotes that are there on their own. Says how
-    /// many books and quotes went. The other apps' bins are not touched.
+    /// Deletes for good what is in the bin: the books, with their quotes,
+    /// covers and photos, and the quotes that are there on their own. Says
+    /// how many books and quotes went. The other apps' bins are not touched.
+    ///
+    /// What the server keeps of the photos goes once it has taken the
+    /// deletions: see [`Replica::file_removals`].
     pub fn empty_book_bin(&mut self, now: i64) -> Result<usize> {
         let (books, quotes) = (self.book_bin(), self.quote_bin());
         for book in &books {
@@ -911,24 +991,28 @@ impl Replica {
                     self.delete(&id, now)?;
                 }
             }
+            for id in self.belonging(photos::PHOTO, &book.id) {
+                self.delete_for_good(&id, now)?;
+            }
             self.delete(&book.id, now)?;
         }
         for quote in &quotes {
             self.delete(&quote.id, now)?;
         }
         // A cover whose book was deleted for good on another device, while
-        // the cover was set on this one, shows nowhere: it goes too.
+        // the cover was set on this one, shows nowhere: it goes too. So
+        // does a photo that was added to such a book.
         let here: Vec<String> = self.every_book().into_iter().map(|book| book.id).collect();
         let lost: Vec<String> = self
             .live_items()
-            .filter(|(_, content, _)| content.kind == COVER)
+            .filter(|(_, content, _)| content.kind == COVER || content.kind == photos::PHOTO)
             .filter(|(_, content, _)| {
                 !content.fields.get(OF).and_then(Value::as_str).is_some_and(|book| here.iter().any(|id| id == book))
             })
             .map(|(id, _, _)| id.to_string())
             .collect();
         for id in lost {
-            self.delete(&id, now)?;
+            self.delete_for_good(&id, now)?;
         }
         Ok(books.len() + quotes.len())
     }
@@ -1143,7 +1227,8 @@ impl Replica {
     // ---- a copy of everything, and what a sync did ----
 
     /// Every book that is not in the bin as JSON, by title, each with its
-    /// readings and its quotes. Covers are left out. Nothing in it is encrypted.
+    /// readings and its quotes. Covers and photos are left out. Nothing in
+    /// it is encrypted.
     pub fn export_books_json(&self) -> String {
         let quote_of = |book: &str| self.quotes_of(book).into_iter().map(exported_quote).collect();
         let day = |text: &String| Some(text.clone()).filter(|day| !day.is_empty());
@@ -1580,7 +1665,7 @@ mod tests {
             language: "  English ".into(),
             genres: vec!["science  fiction".into(), "Science fiction".into(), " utopia".into()],
             tags: vec!["#SciFi".into(), "scifi".into(), "to lend".into()],
-            rating: Some(5),
+            rating: Some(Stars::of(5.0)),
             notes: "Anarres and Urras.\n\n".into(),
             readings: None,
             untouched: Vec::new(),
@@ -1594,7 +1679,7 @@ mod tests {
         assert_eq!(book.language, "English");
         assert_eq!(book.genres, ["Science fiction", "Utopia"]);
         assert_eq!(book.tags, ["scifi", "to-lend"]);
-        assert_eq!((book.rating, book.notes.as_str()), (Some(5), "Anarres and Urras."));
+        assert_eq!((book.rating, book.notes.as_str()), (Some(Stars::of(5.0)), "Anarres and Urras."));
         assert_eq!((book.status, book.times_read, book.unsent), (Status::Want, 0, true));
         assert_eq!((book.created_at, book.updated_at, book.cover.as_str(), book.quotes), (10, 10, "", 0));
 
@@ -1614,7 +1699,7 @@ mod tests {
         for (wrong, why) in [
             (Typed { year: "74 AD".into(), ..typed("x") }, "the year a book came out is written like 1998"),
             (Typed { isbn: "12345".into(), ..typed("x") }, "an ISBN has 10 or 13 digits"),
-            (Typed { rating: Some(6), ..typed("x") }, "a book is given one to five stars"),
+            (Typed { rating: Some(Stars::of(6.0)), ..typed("x") }, "a book is given half a star to five stars"),
             (Typed { pages: Some(100_000), ..typed("x") }, "a book has fewer than 100,000 pages"),
         ] {
             assert_eq!(refused(replica.save_book(None, &wrong, 1)), why);
@@ -1767,25 +1852,44 @@ mod tests {
         assert_eq!(titles(&replica.books(None, "scifi", "herbert")), ["Dune"]);
         let tags: Vec<(String, usize)> = replica.book_tags().into_iter().map(|t| (t.tag, t.count)).collect();
         assert_eq!(tags, [("classic".to_string(), 2), ("scifi".to_string(), 3)]);
-        assert_eq!(replica.book_counts(), Counts { want: 1, reading: 2, read: 2, quotes: 0, binned: 0 });
+        assert_eq!(replica.book_counts(), Counts { want: 1, reading: 2, read: 2, quotes: 0, photos: 0, binned: 0 });
 
         // The bin: out of every shelf, tag and count, and back again.
         replica.trash_book(&dune, 7).unwrap();
         replica.trash_book(&bleak, 8).unwrap();
         assert_eq!(titles(&replica.books(None, "", "")), ["Emma", "Solaris", "Ubik"]);
         assert_eq!(titles(&replica.book_bin()), ["Bleak House", "Dune"]);
-        assert_eq!(replica.book_counts(), Counts { want: 0, reading: 1, read: 2, quotes: 0, binned: 2 });
+        assert_eq!(replica.book_counts(), Counts { want: 0, reading: 1, read: 2, quotes: 0, photos: 0, binned: 2 });
         assert_eq!(replica.book_tags().len(), 2);
         replica.restore_book(&dune, 9).unwrap();
         assert_eq!(titles(&replica.books(Some(Status::Reading), "", "")), ["Dune", "Emma"]);
         assert_eq!(replica.empty_book_bin(10).unwrap(), 1);
         assert!(replica.book(&bleak).is_none() && replica.book_bin().is_empty());
 
-        replica.rate_book(&emma, Some(4), 11).unwrap();
-        assert_eq!(replica.book(&emma).unwrap().rating, Some(4));
-        replica.rate_book(&emma, Some(0), 12).unwrap();
+        replica.rate_book(&emma, Some(Stars::of(4.0)), 11).unwrap();
+        assert_eq!(replica.book(&emma).unwrap().rating, Some(Stars::of(4.0)));
+        // Half a star more or less: stored as the number of stars, and read back.
+        replica.rate_book(&emma, Some(Stars::of(3.5)), 11).unwrap();
+        let rated = replica.book(&emma).unwrap();
+        assert_eq!((rated.rating.unwrap().halves(), rated.rating.unwrap().count()), (7, 3.5));
+        assert_eq!(replica.book_fields(&emma).unwrap()["rating"], 3.5);
+        assert_eq!(serde_json::to_value(&rated).unwrap()["rating"], 3.5);
+        replica.save_book(Some(&emma), &Typed { rating: Some(Stars::of(0.5)), ..rated.typed() }, 11).unwrap();
+        assert_eq!(replica.book_fields(&emma).unwrap()["rating"], 0.5);
+        replica.rate_book(&emma, Some(Stars::of(4.0)), 11).unwrap();
+        assert_eq!(replica.book_fields(&emma).unwrap()["rating"].to_string(), "4", "a whole number as before");
+        let typed: Typed = serde_json::from_str(r#"{"title": "x", "rating": 2.5}"#).unwrap();
+        assert_eq!(typed.rating, Some(Stars::of(2.5)));
+        for stars in [5.5, 2.3, -1.0, 9.0] {
+            assert_eq!(refused(replica.rate_book(&emma, Some(Stars::of(stars)), 13)), STARS);
+            assert_eq!(
+                refused(replica.save_book(None, &Typed { rating: Some(Stars::of(stars)), ..typed.clone() }, 13)),
+                STARS
+            );
+        }
+        replica.rate_book(&emma, Some(Stars::of(0.0)), 12).unwrap();
         assert_eq!(replica.book(&emma).unwrap().rating, None);
-        assert_eq!(refused(replica.rate_book(&emma, Some(9), 13)), "a book is given one to five stars");
+        assert_eq!(refused(replica.rate_book(&emma, Some(Stars::of(9.0)), 13)), STARS);
     }
 
     #[test]
@@ -1836,7 +1940,7 @@ mod tests {
         replica.trash_book(&other, 10).unwrap();
         assert_eq!(ids(replica.quotes("")), [second.as_str()]);
         assert_eq!(ids(replica.quote_bin()), [first.as_str()]);
-        assert_eq!(replica.book_counts(), Counts { want: 1, reading: 0, read: 0, quotes: 1, binned: 2 });
+        assert_eq!(replica.book_counts(), Counts { want: 1, reading: 0, read: 0, quotes: 1, photos: 0, binned: 2 });
 
         // Emptying the bin takes the book with its quote, and the lone quote.
         assert_eq!(replica.empty_book_bin(11).unwrap(), 2);
@@ -2045,8 +2149,8 @@ mod tests {
         assert_eq!(a.belonging(COVER, &id).len(), 1);
 
         // Rated differently on both: that takes choosing, so both are kept.
-        a.rate_book(&id, Some(5), 60).unwrap();
-        b.rate_book(&id, Some(3), 61).unwrap();
+        a.rate_book(&id, Some(Stars::of(5.0)), 60).unwrap();
+        b.rate_book(&id, Some(Stars::of(3.0)), 61).unwrap();
         sync(&mut a, &mut server);
         let outcome = sync(&mut b, &mut server);
         assert_eq!(outcome.conflicts.len(), 1);
@@ -2268,7 +2372,7 @@ mod tests {
             language: "English".into(),
             genres: vec!["Science fiction".into()],
             tags: vec!["scifi".into()],
-            rating: Some(4),
+            rating: Some(Stars::of(4.0)),
             notes: "Spice.".into(),
             ..typed("Dune")
         };

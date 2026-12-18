@@ -91,7 +91,7 @@ fn key(book: &Book, sort: Sort) -> Option<Key> {
         Sort::Author => book.authors.first().map(|author| Key::Words(by_family_name(author))),
         Sort::Year => book.year.parse().ok().map(Key::Number),
         Sort::Pages => book.pages.map(|pages| Key::Number(pages.into())),
-        Sort::Rating => book.rating.map(|stars| Key::Number(stars.into())),
+        Sort::Rating => book.rating.map(|stars| Key::Number(stars.halves().into())),
         Sort::Added => Some(Key::Number(book.created_at)),
         Sort::Finished => book.finished.clone().map(Key::Words),
     }
@@ -189,8 +189,9 @@ fn shelf_name(shelf: Status) -> &'static str {
 ///
 /// Words match when the field contains them, whatever the case; a tag and
 /// a genre match when the book carries exactly that one. Year, pages,
-/// rating and times read are compared (`cmp`) with the whole number in the
-/// value, and a book that lacks the number fits no comparison. A line
+/// rating and times read are compared (`cmp`) with the number in the
+/// value, a whole one but for the stars of a rating (`3.5`), and a book
+/// that lacks the number fits no comparison. A line
 /// without a value, and a group without any, is left out rather than
 /// matching nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -213,6 +214,23 @@ pub enum Query {
 
 fn number(value: &str) -> Option<usize> {
     value.trim().parse().ok()
+}
+
+/// So many stars, as typed: `4`, `3.5`, and `3,5` where a half is written
+/// so. In hundredths of a star, which is finer than a rating gets: more
+/// than 3.7 stars is 4 and up.
+fn stars(value: &str) -> Option<usize> {
+    let stars: f64 = value.trim().replace(',', ".").parse().ok()?;
+    (0.0..=1000.0).contains(&stars).then(|| (stars * 100.0).round() as usize)
+}
+
+/// The number a line compares with, if one is written in it.
+fn wanted(field: Field, value: &str) -> Option<usize> {
+    if field == Field::Rating {
+        stars(value)
+    } else {
+        number(value)
+    }
 }
 
 impl Query {
@@ -273,7 +291,7 @@ impl Query {
     pub fn is_blank(&self) -> bool {
         match self {
             Query::Group { items, .. } => items.iter().all(Query::is_blank),
-            Query::Cond { field, value, .. } if field.counts() => number(value).is_none(),
+            Query::Cond { field, value, .. } if field.counts() => wanted(*field, value).is_none(),
             Query::Cond { field: Field::Shelf, value, .. } => shelf_named(value).is_none(),
             Query::Cond { value, .. } => value.trim().is_empty(),
         }
@@ -292,11 +310,11 @@ impl Query {
                 (if *op == Op::Or { parts.any(|part| part) } else { parts.all(|part| part) }, not)
             }
             Query::Cond { field, cmp, not, value } if field.counts() => {
-                let wanted = number(value)?;
+                let wanted = wanted(*field, value)?;
                 let have: Option<usize> = match field {
                     Field::Year => book.year.parse().ok(),
                     Field::Pages => book.pages.map(|pages| pages as usize),
-                    Field::Rating => book.rating.map(usize::from),
+                    Field::Rating => book.rating.map(|stars| usize::from(stars.halves()) * 50),
                     _ => Some(book.times_read),
                 };
                 (have.is_some_and(|have| cmp.unwrap_or(Cmp::Eq).holds(have, wanted)), not)
@@ -604,7 +622,7 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::books::Typed;
+    use crate::books::{Stars, Typed};
     use crate::crypto;
     use serde_json::json;
 
@@ -638,9 +656,9 @@ mod tests {
             book("Il nome della rosa", "Umberto Eco", "1980", None, &["Mystery"], "Italian"),
             book("Zibaldone", "Giacomo Leopardi", "", Some(4526), &[], "Italian"),
         ];
-        replica.rate_book(&ids[0], Some(4), 1).unwrap();
-        replica.rate_book(&ids[1], Some(5), 1).unwrap();
-        replica.rate_book(&ids[2], Some(5), 1).unwrap();
+        replica.rate_book(&ids[0], Some(Stars::of(4.0)), 1).unwrap();
+        replica.rate_book(&ids[1], Some(Stars::of(5.0)), 1).unwrap();
+        replica.rate_book(&ids[2], Some(Stars::of(5.0)), 1).unwrap();
         replica.finish_reading(&ids[0], "2026-01-05", 2).unwrap();
         replica.finish_reading(&ids[1], "2025-07-01", 2).unwrap();
         replica.finish_reading(&ids[1], "2026-03-01", 3).unwrap();
@@ -706,7 +724,7 @@ mod tests {
 
     #[test]
     fn a_search_looks_at_what_a_book_says() {
-        let (replica, _) = shelf();
+        let (mut replica, _) = shelf();
         assert_eq!(found(&replica, all(json!([cond("genre", "science FICTION")]))), ["Dune", "Solaris"]);
         assert_eq!(
             found(&replica, all(json!([cond("genre", "Science")]))),
@@ -724,6 +742,19 @@ mod tests {
         assert_eq!(found(&replica, all(json!([counted("year", "ge", "1965")]))), ["Dune", "Il nome della rosa"]);
         assert_eq!(found(&replica, all(json!([counted("rating", "eq", "5")]))), ["Dune", "Solaris"]);
         assert_eq!(found(&replica, all(json!([counted("timesread", "gt", "1")]))), ["Dune"]);
+        // Stars go by halves: Emma's four become three and a half for a moment.
+        let emma = replica.books(None, "", "emma")[0].id.clone();
+        replica.rate_book(&emma, Some(Stars::of(3.5)), 2).unwrap();
+        assert_eq!(found(&replica, all(json!([counted("rating", "eq", "3.5")]))), ["Emma"]);
+        assert_eq!(found(&replica, all(json!([counted("rating", "eq", " 3,5 ")]))), ["Emma"]);
+        assert_eq!(found(&replica, all(json!([counted("rating", "lt", "4")]))), ["Emma"]);
+        assert_eq!(found(&replica, all(json!([counted("rating", "gt", "3.7")]))), ["Dune", "Solaris"]);
+        assert_eq!(found(&replica, all(json!([counted("rating", "ge", "3")]))), ["Dune", "Emma", "Solaris"]);
+        assert_eq!(query(all(json!([counted("rating", "ge", "3.5")]))).describe(), "stars ≥ 3.5");
+        assert!(query(all(json!([counted("rating", "ge", "many")]))).is_blank());
+        let rated = replica.list_books(&Listing { sort: Sort::Rating, ..Listing::default() });
+        assert_eq!(titles(&rated)[..3], ["Emma", "Dune", "Solaris"]);
+        replica.rate_book(&emma, Some(Stars::of(4.0)), 3).unwrap();
         let unrated = json!({ "kind": "cond", "field": "rating", "cmp": "ge", "not": true, "value": "1" });
         assert_eq!(found(&replica, all(json!([unrated]))), ["Il nome della rosa", "Zibaldone"]);
         // Lines combine, and a line that says nothing is left out.

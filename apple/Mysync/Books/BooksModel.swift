@@ -90,7 +90,12 @@ final class BooksModel: SyncedModel {
     override var app: SyncedApp { .books }
 
     /// How many books stand where, how many quotes there are and how much is in the bin.
-    @Published private(set) var counts = BookCounts(want: 0, reading: 0, read: 0, quotes: 0, binned: 0)
+    @Published private(set) var counts = BookCounts(want: 0, reading: 0, read: 0, quotes: 0, photos: 0, binned: 0)
+    /// Whether a book can be given half a star: a setting of the account,
+    /// the same on every device.
+    @Published private(set) var halfStars = false
+    /// How many photos are on their way to the server.
+    @Published private(set) var sendingPhotos = 0
     /// The tags the books carry, by name.
     @Published private(set) var tags: [BookTag] = []
     /// The genres the books are of, by name.
@@ -108,6 +113,12 @@ final class BooksModel: SyncedModel {
     /// The covers shown so far, by the name the core gives each: a cover
     /// that changed has another name, so none of these is ever stale.
     private let covers = NSCache<NSString, UIImage>()
+    /// The small pictures of the photos shown so far, by photo: a photo is never changed.
+    private let thumbs = NSCache<NSString, UIImage>()
+    /// The server is being asked to remove what it keeps of photos deleted for good.
+    private var removing = false
+    /// Not asked again before this: it failed, or the server cannot remove data yet.
+    private var removeAfter = Date.distantPast
 
     func book(_ id: String) -> Book? {
         replica.book(id: id)
@@ -193,9 +204,15 @@ final class BooksModel: SyncedModel {
         stored()
     }
 
-    /// One to five stars; nil takes them away.
-    func rate(_ id: String, _ stars: UInt8?) {
+    /// Half a star to five stars (3.5); nil takes them away.
+    func rate(_ id: String, _ stars: Double?) {
         change { try replica.rateBook(id: id, stars: stars, now: now()) }
+    }
+
+    /// Whether a book can be given half a star, on every device of the
+    /// account. Turned off again, the halves that books have stay.
+    func setHalfStars(_ on: Bool) {
+        change { try replica.setHalfStars(on: on, now: now()) }
     }
 
     /// Deleting: the book goes to the bin, its quotes and its cover with
@@ -209,9 +226,115 @@ final class BooksModel: SyncedModel {
         change { try replica.restoreBook(id: id, now: now()) }
     }
 
-    /// The only thing that deletes for good.
+    /// The only thing that deletes a book for good: its quotes, its cover
+    /// and its photos go with it.
     func emptyBin() {
+        let photos = bin.flatMap { replica.photosOf(book: $0.id) }.compactMap { try? replica.bookPhotoManifest(id: $0.id) }
         change { _ = try replica.emptyBookBin(now: now()) }
+        photos.forEach(PhotoChunks.forget)
+    }
+
+    // ---------------------------------------------------------------- photos
+
+    /// The photos kept with a book, in the order they were added.
+    func photos(of book: String) -> [BookPhoto] {
+        replica.photosOf(book: book)
+    }
+
+    /// Every photo of a book that is not in the bin, the newest first.
+    var photos: [BookPhoto] {
+        replica.bookPhotos()
+    }
+
+    /// The small picture of a photo: it is on this device with the photo's
+    /// entry, so a grid of them needs no server.
+    func thumb(of photo: BookPhoto) -> UIImage? {
+        let name = photo.id as NSString
+        if let known = thumbs.object(forKey: name) { return known }
+        guard let bytes = replica.bookPhotoThumb(id: photo.id), let image = UIImage(data: bytes) else { return nil }
+        thumbs.setObject(image, forKey: name)
+        return image
+    }
+
+    /// Keeps a picture with a book, as it was taken: sealed and sent to the
+    /// server chunk by chunk, which needs the server. Throws, in words, a
+    /// picture that cannot be read or is too large, a server that cannot be
+    /// reached and what the core refuses.
+    func addPhoto(to book: String, picture: Data) async throws {
+        sendingPhotos += 1
+        defer { sendingPhotos -= 1 }
+        guard let ready = await Task.detached(operation: { photoToKeep(from: picture) }).value else {
+            throw PhotoProblem(text: "That picture could not be read.")
+        }
+        guard UInt64(ready.bytes.count) <= bookPhotoLimit() else {
+            throw PhotoProblem(text: "A photo takes \(bookPhotoLimit() / 1024 / 1024) MB at most.")
+        }
+        // Before anything is sent: a book that is gone keeps no photo.
+        guard replica.book(id: book) != nil else { throw PhotoProblem(text: "The book is no longer there.") }
+        let manifest = try await PhotoChunks(info: info).send(ready.bytes, mime: ready.mime)
+        _ = try replica.addBookPhoto(book: book, manifest: manifest, thumb: ready.thumb, now: now())
+        stored()
+    }
+
+    /// A photo itself: fetched from the server chunk by chunk and opened
+    /// here. What was fetched is kept, sealed, so that the photo shows
+    /// again without the server.
+    func photo(_ id: String) async throws -> Data {
+        let manifest = try replica.bookPhotoManifest(id: id)
+        return try await PhotoChunks(info: info).fetch(manifest)
+    }
+
+    /// Deletes a photo, for good: it does not go through the bin. What the
+    /// server keeps of it goes after the next sync.
+    func deletePhoto(_ id: String) {
+        let manifest = try? replica.bookPhotoManifest(id: id)
+        change { try replica.deleteBookPhoto(id: id, now: now()) }
+        thumbs.removeObject(forKey: id as NSString)
+        if let manifest { PhotoChunks.forget(manifest) }
+    }
+
+    /// The server keeps a photo's sealed chunks until a device names them,
+    /// which only a device can. It is asked once it has the deletion, after
+    /// a sync that left nothing to fetch. The files app does the same for
+    /// its files (`removeDeleted` in Files/FilesModel.swift).
+    private func removeDeleted() {
+        guard !removing, Date() >= removeAfter else { return }
+        let ids = replica.fileRemovals()
+        guard !ids.isEmpty else {
+            storeQuietly()
+            return
+        }
+        removing = true
+        let (replica, session) = (replica, session)
+        Task {
+            do {
+                for id in ids {
+                    let history = try await sendHistory(session, id: id)
+                    var answers: [MysyncCore.Response] = []
+                    for request in try session.fileRemovalRequests(replica: replica, id: id, history: history) {
+                        let answer = await send(request)
+                        answers.append(answer)
+                        if !(200..<300).contains(answer.status) { break }
+                    }
+                    // A server from before it could remove data: left until the app is opened again.
+                    if try !session.finishFileRemoval(replica: replica, id: id, responses: answers) {
+                        removeAfter = .distantFuture
+                        break
+                    }
+                }
+            } catch {
+                // Unreachable or failing: the photos stay listed for a later try.
+                removeAfter = Date().addingTimeInterval(5 * 60)
+            }
+            removing = false
+            storeQuietly()
+        }
+    }
+
+    /// The photos this device fetched leave it with the books.
+    override func signOut() {
+        PhotoChunks.forgetAll()
+        super.signOut()
     }
 
     // ---------------------------------------------------------------- quotes
@@ -342,7 +465,7 @@ final class BooksModel: SyncedModel {
     // ---------------------------------------------------------------- export
 
     /// Every book that is not in the bin, as JSON, each with its readings
-    /// and its quotes. Covers are left out. Nothing in it is encrypted.
+    /// and its quotes. Covers and photos are left out. Nothing in it is encrypted.
     func exportJson() -> Data {
         Data(replica.exportBooksJson().utf8)
     }
@@ -355,6 +478,7 @@ final class BooksModel: SyncedModel {
     override func refresh() {
         super.refresh()
         counts = replica.bookCounts()
+        halfStars = replica.settings().halfStars
         tags = replica.bookTags()
         genres = replica.bookGenres()
         // A view whose search this version cannot read is not shown.
@@ -366,6 +490,8 @@ final class BooksModel: SyncedModel {
     /// Only what touched a book or a quote is this app's to say.
     override func synced(_ outcome: SyncOutcome) {
         if !outcome.bookNotice.isEmpty { notice = outcome.bookNotice }
+        // The server has the deletions now: it can let go of the photos that went with them.
+        if !outcome.more { removeDeleted() }
     }
 }
 
@@ -374,10 +500,17 @@ final class BooksModel: SyncedModel {
 /// allows. Nil when the bytes are no picture. Work for a thread that is not
 /// the screen's.
 func coverPicture(from picture: Data) -> Data? {
+    smallPicture(from: picture, side: bookCoverSide(), limit: bookCoverLimit())
+}
+
+/// A picture made small: its longer side `side` pixels at most, as a JPEG
+/// of `limit` bytes at most. Nil when the bytes are no picture, or one
+/// that cannot be made that light.
+func smallPicture(from picture: Data, side: UInt32, limit: UInt32) -> Data? {
     guard let image = UIImage(data: picture) else { return nil }
     let longer = max(image.size.width, image.size.height)
     guard longer > 0 else { return nil }
-    let scale = min(1, CGFloat(bookCoverSide()) / longer)
+    let scale = min(1, CGFloat(side) / longer)
     let size = CGSize(
         width: max(1, (image.size.width * scale).rounded()),
         height: max(1, (image.size.height * scale).rounded())
@@ -392,7 +525,7 @@ func coverPicture(from picture: Data) -> Data? {
         context.fill(CGRect(origin: .zero, size: size))
         image.draw(in: CGRect(origin: .zero, size: size))
     }
-    let limit = Int(bookCoverLimit())
+    let limit = Int(limit)
     let qualities: [CGFloat] = [0.8, 0.65, 0.5, 0.35, 0.2]
     for quality in qualities {
         if let data = small.jpegData(compressionQuality: quality), data.count <= limit { return data }
@@ -413,6 +546,16 @@ func howManyBooks(_ count: some BinaryInteger) -> String {
 /// "1 quote", "3 quotes".
 func howManyQuotes(_ count: some BinaryInteger) -> String {
     "\(count) quote\(count == 1 ? "" : "s")"
+}
+
+/// "1 photo", "3 photos".
+func howManyPhotos(_ count: some BinaryInteger) -> String {
+    "\(count) photo\(count == 1 ? "" : "s")"
+}
+
+/// A rating as a number is said: "4", "3.5".
+func starsText(_ rating: Double) -> String {
+    rating == rating.rounded() ? String(Int(rating)) : String(rating)
 }
 
 /// What the core says, as a sentence.

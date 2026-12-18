@@ -26,7 +26,16 @@ function showSignIn(last, notice = '') {
 }
 
 const shelfName = (shelf) => SHELVES.find(([id]) => id === shelf)?.[1] || 'All books'
-const stars = (n) => '★'.repeat(n) + '☆'.repeat(5 - n)
+/** A rating as text, where no half star can be drawn: "★★★½". */
+const starsText = (rating) => '★'.repeat(Math.floor(rating)) + (rating % 1 ? '½' : '')
+/** A rating drawn: the full stars, half a one where there is a half, and the rest empty. */
+const starsOf = (rating) =>
+  h('span.stars', { role: 'img', 'aria-label': `${rating} of 5 stars` },
+    '★'.repeat(Math.floor(rating)), rating % 1 > 0 && h('span.half', {}, '☆'), '☆'.repeat(5 - Math.ceil(rating)))
+/** "3.4 MB", "640 KB". */
+const weight = (bytes) => (bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`)
+/** What a photo is called as a file: the end of its name says what kind it is. */
+const photoEnding = (mime) => ({ 'image/jpeg': 'jpg' })[mime] || mime.split('/')[1] || 'jpg'
 const howMany = (n, one = 'book', many = `${one}s`) => `${n} ${n === 1 ? one : many}`
 /** A day as a sentence has it: "today", "yesterday", "Tue 31 Mar". */
 const dayWords = (day) => {
@@ -88,7 +97,11 @@ async function openBooks(session) {
   let openId = null
   /** While a book is being written: `{ changed, close }`. */
   let editing = null
-  books.hasDraft = () => (editing?.changed?.() ?? false) || !!quoteText.value.trim()
+  /** How many photos are on their way to the server: they are lost if the page is left. */
+  let sending = 0
+  /** While a photo is looked at: `{ refresh, close }`. */
+  let viewer = null
+  books.hasDraft = () => (editing?.changed?.() ?? false) || !!quoteText.value.trim() || sending > 0
   /** The day the screen was last drawn for; it is drawn again when the day turns. */
   let drawnOn = today()
   // A book that is being typed and not yet saved counts as unsent too, so
@@ -115,6 +128,7 @@ async function openBooks(session) {
   const builder = createQueryBuilder({
     fields: FIELDS,
     counts: COUNTS,
+    halves: ['rating'],
     choices: {
       genre: { label: 'Genre', choose: 'Choose a genre…', none: 'No genres yet', options: () => books.genres().map(({ genre }) => [genre, genre]) },
       tag: { label: 'Tag', choose: 'Choose a tag…', none: 'No tags yet', options: () => books.tags().map(({ tag }) => [tag, `#${tag}`]) },
@@ -151,13 +165,22 @@ async function openBooks(session) {
   const pageForm = h('form.page', { onsubmit: (event) => { event.preventDefault(); setPage() } },
     h('label', {}, 'Page', pageInput), pageOf, h('button', { type: 'submit' }, 'Save page'))
   const more = h('div.more')
+  // The photos kept with the book: small ones in a grid, each opening the photo itself.
+  const photoGrid = h('ul.photos')
+  const photoMessage = h('p.message', { role: 'status' })
+  const photoPicker = h('input', { type: 'file', name: 'photos', accept: 'image/*', multiple: true, hidden: true, 'aria-label': 'Photos to add', onchange: () => {
+    const files = [...photoPicker.files]
+    photoPicker.value = ''
+    if (files.length) addPhotos(files)
+  } })
+  const photoBar = h('div.photobar', {}, h('button', { type: 'button', onclick: () => photoPicker.click() }, 'Add photos…'), photoPicker, photoMessage)
   const quoteList = h('ul.quotes')
   const quoteText = h('textarea', { name: 'quote', rows: '3', placeholder: 'A passage worth keeping', 'aria-label': 'Add a quote' })
   const quotePage = h('input', { type: 'text', name: 'where', placeholder: 'Page', 'aria-label': 'Page of the quote', maxlength: '20', autocomplete: 'off' })
   const quoteMessage = h('p.message', { role: 'status' })
   const quoteForm = h('form.quote', { oninput: () => tellUnsent(), onsubmit: (event) => { event.preventDefault(); addQuote() } },
     quoteText, h('div.row', {}, quotePage, h('span.spacer'), h('button.primary', { type: 'submit' }, 'Add quote')), quoteMessage)
-  const detail = h('div.book', {}, info, pageForm, pageMessage, more, h('h3', {}, 'Quotes'), quoteList, quoteForm)
+  const detail = h('div.book', {}, info, pageForm, pageMessage, more, h('h3', {}, 'Photos'), photoGrid, photoBar, h('h3', {}, 'Quotes'), quoteList, quoteForm)
 
   const pane = h('main.pane', {},
     h('header.bar', {},
@@ -190,6 +213,7 @@ async function openBooks(session) {
   const searching = () => view === 'search' || !!changing
   const viewName = () =>
     view === 'quotes' ? 'Quotes'
+      : view === 'photos' ? 'Photos'
       : view === 'bin' ? 'Bin'
       : view === 'search' ? 'Search'
       : 'tag' in view ? `#${view.tag}`
@@ -235,6 +259,7 @@ async function openBooks(session) {
       ...SHELVES.map(([shelf, name]) => entry({ shelf }, name, counts[shelf])),
       entry({ shelf: '' }, 'All books', counts.want + counts.reading + counts.read),
       entry('quotes', 'Quotes', counts.quotes),
+      entry('photos', 'Photos', counts.photos),
       entry('search', 'Search', ''),
       ...(saved.length ? [h('li.label', {}, 'Views')] : []),
       ...saved.map(({ id, name, count }) => entry({ saved: id }, name, count)),
@@ -266,6 +291,7 @@ async function openBooks(session) {
       if (book.timesRead > 1) meta.push(`Read ${book.timesRead} times`)
     }
     if (book.quotes) meta.push(howMany(book.quotes, 'quote'))
+    if (book.photos) meta.push(howMany(book.photos, 'photo'))
     return h('li', {},
       h('button.what', { type: 'button', onclick: () => openBook(book.id) },
         coverOfBook(book),
@@ -273,7 +299,7 @@ async function openBooks(session) {
           h('span.title', {}, book.conflictOf && h('span.badge', {}, 'Conflict copy'), book.title),
           book.authors.length > 0 && h('span.by', {}, book.authors.join(', ')),
           h('span.meta', {}, book.unsent && h('span.unsent', { title: 'Not yet on the server' }, '● '), meta.join(' · ')),
-          book.rating && h('span.stars', { role: 'img', 'aria-label': `${book.rating} of 5 stars` }, stars(book.rating)),
+          book.rating && starsOf(book.rating),
           book.genres.length + book.tags.length > 0 && h('span.tags', {},
             book.genres.map((genre) => h('span.tag.genre', {}, genre)),
             book.tags.map((tag) => h('span.tag', {}, `#${tag}`))),
@@ -308,7 +334,7 @@ async function openBooks(session) {
       rows = [
         ...books.bin().map((book) =>
           h('li.binned', {},
-            h('span.what', {}, coverOfBook(book), h('span.text', {}, h('span.title', {}, book.title), h('span.meta', {}, `Deleted ${new Date(book.trashedAt).toLocaleDateString()}${book.quotes ? ` · with ${howMany(book.quotes, 'quote')}` : ''}`))),
+            h('span.what', {}, coverOfBook(book), h('span.text', {}, h('span.title', {}, book.title), h('span.meta', {}, `Deleted ${new Date(book.trashedAt).toLocaleDateString()}${[book.quotes && howMany(book.quotes, 'quote'), book.photos && howMany(book.photos, 'photo')].filter(Boolean).map((what) => ` · with ${what}`).join('')}`))),
             h('button', { type: 'button', 'aria-label': `Restore: ${book.title}`, onclick: () => restore(book) }, 'Restore'))),
         ...books.quoteBin().map((quote) =>
           h('li.binned', {},
@@ -319,6 +345,10 @@ async function openBooks(session) {
     } else if (view === 'quotes') {
       rows = books.quotes(text).map((quote) => quoteRow(quote, { withBook: true }))
       if (!rows.length) rows.push(h('li.none', {}, books.fetching ? fetchingText : text.trim() ? 'No quote with that in it.' : 'No quotes yet. Open a book to keep a passage out of it.'))
+    } else if (view === 'photos') {
+      const photos = books.photos()
+      rows = photos.map((photo, at) => photoTile(photo, photos, at, { withBook: true }))
+      if (!rows.length) rows.push(h('li.none', {}, books.fetching ? fetchingText : 'No photos yet. Open a book to add one.'))
     } else {
       const { sort, descending } = order()
       // What is being put together is what is looked for, also while it changes a saved view.
@@ -343,7 +373,7 @@ async function openBooks(session) {
         rows.push(h('li.none', {}, books.fetching ? fetchingText : nothing))
       }
     }
-    items.className = view === 'quotes' ? 'quotes all' : 'books'
+    items.className = view === 'quotes' ? 'quotes all' : view === 'photos' ? 'photos all' : 'books'
     items.replaceChildren(...rows)
   }
 
@@ -383,10 +413,7 @@ async function openBooks(session) {
         chips.length > 0 && h('p.tags', {}, chips),
         h('p.standing', {}, book.unsent && h('span.unsent', { title: 'Not yet on the server' }, '● '), standing),
         h('div.actions', {}, actions),
-        h('div.rate', { role: 'group', 'aria-label': 'Rating' },
-          [1, 2, 3, 4, 5].map((n) =>
-            h('button.star', { type: 'button', 'aria-pressed': String(n <= (book.rating || 0)), 'aria-label': howMany(n, 'star'), onclick: () => attempt(() => books.rate(book.id, n === book.rating ? 0 : n)) },
-              n <= (book.rating || 0) ? '★' : '☆'))),
+        rateControl(book),
       ),
     )
     pageForm.classList.toggle('hidden', book.status !== 'reading')
@@ -397,6 +424,8 @@ async function openBooks(session) {
       ...(book.notes ? [h('h3', {}, 'Notes'), h('p.notes', {}, book.notes)] : []),
       ...(past.length ? [h('h3', {}, 'Read'), h('ul.readings', {}, past.map((reading) => h('li', {}, readingText(reading))))] : []),
     )
+    const photos = books.photosOf(book.id)
+    photoGrid.replaceChildren(...photos.map((photo, at) => photoTile(photo, photos, at)))
     const quotes = books.quotesOf(book.id)
     quoteList.replaceChildren(...(quotes.length ? quotes.map((quote) => quoteRow(quote)) : [h('li.none', {}, 'No quotes out of this book yet.')]))
   }
@@ -410,11 +439,11 @@ async function openBooks(session) {
     upButton.textContent = `‹ ${viewName()}`
     upButton.classList.toggle('hidden', !book)
     pane.classList.toggle('reading', !!book)
-    addButton.classList.toggle('hidden', !!book || view === 'bin' || view === 'quotes')
+    addButton.classList.toggle('hidden', !!book || view === 'bin' || view === 'quotes' || view === 'photos')
     editButton.classList.toggle('hidden', !book)
     deleteButton.classList.toggle('hidden', !book)
     emptyBinButton.classList.toggle('hidden', !!book || view !== 'bin')
-    const listed = !book && view !== 'bin'
+    const listed = !book && view !== 'bin' && view !== 'photos'
     tools.classList.toggle('hidden', !listed)
     // The form of a search has its own words to look for.
     find.classList.toggle('hidden', view === 'search')
@@ -448,6 +477,184 @@ async function openBooks(session) {
     if (view === 'bin' && !books.counts().binned) view = { shelf: '' }
     renderViews()
     renderPane()
+    viewer?.refresh()
+  }
+
+  /**
+   * The stars a book is given with. A star is one button, or two where
+   * half stars can be given: its left half is the half star. The one the
+   * book has takes the rating away. A half the book has is shown either way.
+   */
+  function rateControl(book) {
+    const rating = book.rating || 0
+    const halves = books.settings().halfStars
+    const give = (stars) =>
+      h('button', { type: 'button', 'aria-pressed': String(stars <= rating), 'aria-label': howMany(stars, 'star'), title: howMany(stars, 'star'), onclick: () => attempt(() => books.rate(book.id, stars === rating ? 0 : stars)) })
+    return h(halves ? 'div.rate.halves' : 'div.rate', { role: 'group', 'aria-label': 'Rating' },
+      [1, 2, 3, 4, 5].map((n) =>
+        h('span.star', {},
+          h('span.shape', { 'aria-hidden': 'true' }, rating >= n ? '★' : rating >= n - 0.5 ? h('span.half', {}, '☆') : '☆'),
+          halves ? [give(n - 0.5), give(n)] : give(n))))
+  }
+
+  /**
+   * A photo in a grid: its small picture, which opens the photo itself
+   * among `photos`. With `withBook`, the book it is of is named below,
+   * and that leads to the book.
+   */
+  function photoTile(photo, photos, at, { withBook = false } = {}) {
+    const url = books.thumb(photo.id)
+    const what = withBook ? `Photo of ${photo.bookTitle}` : `Photo ${at + 1} of ${photos.length}`
+    return h('li', {},
+      h('button.thumb', { type: 'button', 'aria-label': what, title: what, onclick: () => showPhoto(photos.map(({ id }) => id), at) },
+        url ? h('img', { src: url, alt: '', loading: 'lazy' }) : h('span.none', { 'aria-hidden': 'true' }, '?'),
+        photo.unsent && h('span.unsent', { title: 'Not yet on the server' }, '●')),
+      withBook && h('button.link.of', { type: 'button', onclick: () => openBook(photo.book) }, photo.bookTitle))
+  }
+
+  /** Keeps the chosen pictures with the open book: each is sent to the server as it is. */
+  async function addPhotos(files) {
+    const book = openId
+    const failed = []
+    photoMessage.textContent = ''
+    sending += files.length
+    tellUnsent()
+    for (const [at, file] of files.entries()) {
+      const which = files.length > 1 ? `photo ${at + 1} of ${files.length}` : 'the photo'
+      const said = (sent) => { if (openId === book) photoMessage.textContent = `Sending ${which}… ${Math.round((sent / file.size) * 100)}%` }
+      try {
+        said(0)
+        await books.addPhoto(book, file, said)
+      } catch (error) {
+        failed.push(`${file.name || 'A photo'} was not added: ${error?.message || error}`)
+      }
+      sending -= 1
+    }
+    tellUnsent()
+    if (openId === book) photoMessage.textContent = failed.join('\n')
+    else if (failed.length) say(failed.join(' '))
+  }
+
+  /**
+   * Shows a photo itself, large: `ids` are the photos it is one of, and
+   * `at` which. It is fetched from the server and opened here; until it
+   * is there, and when it cannot be had, its small picture stands in.
+   */
+  function showPhoto(ids, at) {
+    viewer?.close()
+    const dialog = h('dialog.settings.photo')
+    const title = h('strong')
+    const of = h('button.link.of', { type: 'button', onclick: () => { const { book } = photo(); close(); openBook(book) } })
+    const picture = h('img', { alt: '' })
+    const note = h('p.hint', { role: 'status' })
+    const previous = h('button', { type: 'button', 'aria-label': 'Previous photo', title: 'Previous photo', onclick: () => go(-1) }, '‹')
+    const next = h('button', { type: 'button', 'aria-label': 'Next photo', title: 'Next photo', onclick: () => go(1) }, '›')
+    const download = h('a.button', {}, 'Download')
+    const remove = h('button.danger', { type: 'button', onclick: () => deletePhoto() }, 'Delete')
+    /** What is being fetched, and the address the fetched photo is shown from. */
+    let request = null
+    let url = null
+    const all = () => new Map([...books.photos(), ...(openId ? books.photosOf(openId) : [])].map((each) => [each.id, each]))
+    const photo = () => all().get(ids[at])
+    const drop = () => {
+      request?.abort()
+      request = null
+      if (url) URL.revokeObjectURL(url)
+      url = null
+    }
+    const close = () => {
+      drop()
+      if (viewer?.dialog === dialog) viewer = null
+      dialog.remove()
+    }
+    const describe = () => {
+      const shown = photo()
+      title.textContent = `Photo ${at + 1} of ${ids.length}`
+      of.textContent = shown.bookTitle
+      // In the book itself there is no need to say whose photo it is.
+      of.classList.toggle('hidden', openId === shown.book)
+      previous.disabled = at === 0
+      next.disabled = at === ids.length - 1
+    }
+    async function load() {
+      drop()
+      const shown = photo()
+      describe()
+      picture.src = books.thumb(shown.id) || ''
+      picture.classList.add('small')
+      download.removeAttribute('href')
+      download.classList.add('hidden')
+      note.replaceChildren(`Fetching the photo (${weight(shown.size)})…`)
+      const mine = (request = new AbortController())
+      try {
+        const blob = await books.photo(shown.id, mine.signal)
+        if (mine.signal.aborted) return
+        url = URL.createObjectURL(blob)
+        download.href = url
+        download.download = `${shown.bookTitle || 'photo'} ${at + 1}.${photoEnding(shown.mime)}`
+        download.classList.remove('hidden')
+        // Not every browser draws every kind of picture: a phone's HEIC is one many do not.
+        const shows = await new Promise((resolve) => {
+          const probe = new Image()
+          probe.onload = () => resolve(true)
+          probe.onerror = () => resolve(false)
+          probe.src = url
+        })
+        if (mine.signal.aborted) return
+        if (shows) {
+          picture.src = url
+          picture.classList.remove('small')
+          note.replaceChildren()
+        } else note.replaceChildren('This browser cannot show this kind of picture. Download it to open it in another app.')
+      } catch (error) {
+        if (mine.signal.aborted) return
+        const offline = error instanceof TypeError
+        note.replaceChildren(
+          offline ? 'The photo could not be fetched: the server cannot be reached. ' : `The photo could not be fetched: ${error?.message || error} `,
+          h('button.link', { type: 'button', onclick: () => load() }, 'Try again'))
+      }
+    }
+    const go = (by) => {
+      if (at + by < 0 || at + by >= ids.length) return
+      at += by
+      load()
+    }
+    function deletePhoto() {
+      if (!confirm('Delete this photo for good?\n\nA photo does not go to the bin. This cannot be undone.')) return
+      const id = ids[at]
+      if (!attempt(() => books.deletePhoto(id))) return
+      say('The photo is deleted.')
+    }
+    viewer = {
+      dialog,
+      close,
+      // Photos come and go with a sync, and with what is deleted here: the one shown may be gone.
+      refresh: () => {
+        const shown = ids[at]
+        const here = all()
+        ids = ids.filter((id) => here.has(id))
+        if (!ids.length) return close()
+        if (ids.includes(shown)) {
+          at = ids.indexOf(shown)
+          describe()
+        } else {
+          at = Math.min(at, ids.length - 1)
+          load()
+        }
+      },
+    }
+    dialog.append(
+      h('header.bar', {}, title, of, h('span.spacer'), previous, next, download, remove, h('button', { type: 'button', onclick: close }, 'Close')),
+      h('div.body', {}, picture, note),
+    )
+    dialog.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowLeft') go(-1)
+      if (event.key === 'ArrowRight') go(1)
+    })
+    dialog.addEventListener('close', close)
+    shell.append(dialog)
+    dialog.showModal()
+    load()
   }
 
   /** Leaves the open book, unless something typed there would be lost. */
@@ -458,6 +665,7 @@ async function openBooks(session) {
     quotePage.value = ''
     quoteMessage.textContent = ''
     pageMessage.textContent = ''
+    photoMessage.textContent = ''
     tellUnsent()
     return true
   }
@@ -627,7 +835,7 @@ async function openBooks(session) {
     const n = books.bin().length
     const quotes = books.quoteBin().length
     const what = [n && howMany(n), quotes && howMany(quotes, 'quote')].filter(Boolean).join(' and ')
-    if (!what || !confirm(`Delete ${what} for good?\n\nA book goes with its quotes and its cover. This cannot be undone.`)) return
+    if (!what || !confirm(`Delete ${what} for good?\n\nA book goes with its quotes, its cover and its photos. This cannot be undone.`)) return
     if (attempt(() => books.emptyBin())) say(`${what} deleted for good.`)
   }
 
@@ -746,7 +954,9 @@ async function openBooks(session) {
     }
     showGenres()
     const tags = h('input', { type: 'text', name: 'tags', value: from.tags.join(' '), autocomplete: 'off', autocapitalize: 'none' })
-    const rating = h('select', { name: 'rating' }, h('option', { value: '0' }, 'Not rated'), [5, 4, 3, 2, 1].map((n) => h('option', { value: String(n), selected: n === from.rating }, stars(n))))
+    // Half stars are offered where the account has them; a half the book has already is there either way.
+    const steps = [5, 4.5, 4, 3.5, 3, 2.5, 2, 1.5, 1, 0.5].filter((n) => Number.isInteger(n) || books.settings().halfStars || n === from.rating)
+    const rating = h('select', { name: 'rating' }, h('option', { value: '0' }, 'Not rated'), steps.map((n) => h('option', { value: String(n), selected: n === from.rating }, `${starsText(n)}  ${n}`)))
     const notes = h('textarea', { name: 'notes', rows: '4' }, from.notes)
     // Only a new book is put on a shelf here: one that is there has its readings below.
     const shelf = h('select', { name: 'shelf' }, h('option', { value: 'want' }, 'To read'), h('option', { value: 'reading' }, 'Reading, from today'), h('option', { value: 'read' }, 'Read, some day'))
@@ -935,10 +1145,14 @@ async function openBooks(session) {
   function showSettings() {
     const dialog = h('dialog.settings')
     const close = () => dialog.remove()
+    const halves = h('input', { type: 'checkbox', name: 'halfStars', onchange: () => attempt(() => books.setHalfStars(halves.checked)) })
+    halves.checked = books.settings().halfStars
     dialog.append(
       h('header.bar', {}, h('strong', {}, 'Settings'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')),
       h('div.body', {},
-        h('div.option', {}, h('span', {}, h('strong', {}, 'Export all books'), h('span.hint', {}, 'A .json file with every book, its readings and its quotes, and the saved views, readable without mysync; covers are left out. Keep one somewhere that is not this browser or your server.'))),
+        h('label.option', {}, halves, h('span', {}, h('strong', {}, 'Half stars'), h('span.hint', {}, 'Let a book be given half a star: three and a half. Applies to all your devices. Turned off again, the half stars your books have stay.'))),
+        h('hr'),
+        h('div.option', {}, h('span', {}, h('strong', {}, 'Export all books'), h('span.hint', {}, 'A .json file with every book, its readings and its quotes, and the saved views, readable without mysync; covers and photos are left out. Keep one somewhere that is not this browser or your server.'))),
         h('button', { type: 'button', onclick: () => { close(); exportBooks() } }, 'Export…'),
         h('hr'),
         accountSetting(),
@@ -973,6 +1187,7 @@ async function openBooks(session) {
   /** Stops the work on the books and waits until all of it is stored. */
   async function shut() {
     editing?.close()
+    viewer?.close()
     clearInterval(dayTimer)
     books.stop()
     releaseTab()
@@ -986,6 +1201,8 @@ async function openBooks(session) {
   books.addEventListener('synced', ({ detail: outcome }) => {
     render()
     if (outcome.book_notice) say(outcome.book_notice)
+    // The server has the deletions now: it can let go of the photos that went with them.
+    if (!outcome.more) books.removeDeletedPhotos()
   })
   books.addEventListener('signedout', async () => {
     // The session ended on the server, as it does when the password is

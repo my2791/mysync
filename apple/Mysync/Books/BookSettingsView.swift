@@ -2,7 +2,7 @@ import MysyncCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// A copy of all books, and the way to the account.
+/// Whether half stars are given, a copy of all books, and the way to the account.
 struct BookSettingsView: View {
     @ObservedObject var books: BooksModel
     let signOut: () -> Void
@@ -22,6 +22,13 @@ struct BookSettingsView: View {
                     }
                 }
                 Section {
+                    Toggle("Half stars", isOn: Binding(get: { books.halfStars }, set: { books.setHalfStars($0) }))
+                } header: {
+                    Text("Rating")
+                } footer: {
+                    Text("Lets a book be given half a star: three and a half. Applies to all your devices. Turned off again, the half stars your books have stay.")
+                }
+                Section {
                     Button {
                         export = JsonFile(data: books.exportJson())
                     } label: {
@@ -30,7 +37,7 @@ struct BookSettingsView: View {
                 } header: {
                     Text("Backup")
                 } footer: {
-                    Text("The export is a .json file with every book, its readings and its quotes, readable without mysync. Covers are left out, and the file is not encrypted; keep one somewhere that is not this device or your server.")
+                    Text("The export is a .json file with every book, its readings and its quotes, readable without mysync. Covers and photos are left out, and the file is not encrypted; keep one somewhere that is not this device or your server.")
                 }
                 Section {
                     NavigationLink {
@@ -104,8 +111,8 @@ struct BookBinView: View {
                                     if !book.authors.isEmpty {
                                         Text(byline(book.authors)).font(.subheadline).foregroundStyle(.secondary)
                                     }
-                                    if book.quotes > 0 {
-                                        Text("With \(howManyQuotes(book.quotes))").font(.footnote).foregroundStyle(.secondary)
+                                    if book.quotes + book.photos > 0 {
+                                        Text("With \(with(book))").font(.footnote).foregroundStyle(.secondary)
                                     }
                                 }
                                 Spacer()
@@ -129,7 +136,7 @@ struct BookBinView: View {
                 }
                 Section {
                 } footer: {
-                    Text(empty ? "The bin is empty." : "Books and quotes stay here until you empty the bin. A book comes back with its quotes and its cover.")
+                    Text(empty ? "The bin is empty." : "Books and quotes stay here until you empty the bin. A book comes back with its quotes, its cover and its photos.")
                 }
             }
             .navigationTitle("Bin")
@@ -149,8 +156,16 @@ struct BookBinView: View {
                     dismiss()
                 }
             } message: {
-                Text("This cannot be undone.")
+                Text("A book goes with its quotes, its cover and its photos. This cannot be undone.")
             }
         }
+    }
+
+    /// "2 quotes and 1 photo": what goes and comes back with a book.
+    private func with(_ book: Book) -> String {
+        var parts: [String] = []
+        if book.quotes > 0 { parts.append(howManyQuotes(book.quotes)) }
+        if book.photos > 0 { parts.append(howManyPhotos(book.photos)) }
+        return parts.joined(separator: " and ")
     }
 }

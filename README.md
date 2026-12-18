@@ -50,7 +50,9 @@ deletion, the app has it remove the file's encrypted data, every version of
 it, and the room it took is free again. That cannot be undone. If another
 device edits or restores the file before it hears of the deletion, the edit
 wins as always and the file is back; where its data was already removed, it
-is back without content.
+is back without content. The photos of a book in Mybooks are kept the same
+way and go the same way: when one is deleted, or when the bin its book is in
+is emptied.
 
 **Failures.** A change stays marked as unsent on the device until the server
 confirms it, so a dropped connection or a crash only means sending it again.
@@ -121,7 +123,7 @@ is gone. They cover current entries outside the bin and omit history.
 - Tasks writes JSON with lists, dependencies and completed tasks.
 - Contacts writes vCard with IDs, dates and a marker for the Me card.
 - Books writes JSON with every book, its genres, its readings and its
-  quotes, and the saved views. Covers are left out.
+  quotes, and the saved views. Covers and photos are left out.
 - Repositories writes JSON with provider accounts, hosts and access tokens.
   Back up the Git repositories separately.
 
@@ -190,15 +192,37 @@ Provider extension; see `apple/README.md`.
 **Books.** `books/` is a reading log (`core/src/books.rs`): the books you
 want to read, are reading and have read. A book has a title, authors,
 publisher, year, pages, ISBN and language, genres, tags, a rating of one to five
-stars, notes, and a cover. Which of the three shelves it is on is not stored: it follows
+stars, notes, a cover, and photos. Which of the three shelves it is on is not stored: it follows
 from its readings. Every time a book is read is kept, with the day it began
 and the day it was finished, so reading it again adds to the list; started
 on two devices at once it is being read once, and finished on one device
 while the other adds a quote, both hold. While a book is being read it has
 the page you are at, and of two pages set at once the further one stays. Quotes
 are entries of their own, each with its page, listed with the book and all
-together. A deleted book waits in the bin with its quotes; emptying the bin
-takes them and the cover for good.
+together. A deleted book waits in the bin with its quotes and its photos;
+emptying the bin takes them and the cover for good.
+
+Half stars are a setting of the account, off at first: turned on, on any
+device, a book can be given three and a half stars on all of them. Turned
+off again, the halves that books have stay and are shown; only new ones are
+not given. The core takes a half either way, so a device that has not heard
+of the setting yet loses nothing.
+
+Photos (`core/src/books/photos.rs`) are kept as they were taken, which is
+too much for every device to hold: a photo's bytes are sealed in 4 MiB
+chunks that the server keeps, exactly as a file of Myfiles is, and fetched
+when the photo is opened. So photos need the server's file storage
+(`server/deploy/files.md`); without it adding one fails and nothing else
+changes. What every device does have is a small picture of each photo (320
+pixels, 48 KB at most) in the photo's own entry, so the grid on a book's
+page and the one of all photos show without a network. A photo that was
+opened once is kept on that device, sealed, and shows offline from then on;
+adding one needs the server. A photo takes 64 MB at most. The web app keeps
+the file that was chosen byte for byte; the iOS app does too for JPEG, PNG,
+GIF and WebP, and turns anything else (the HEIC of an iPhone's camera) into
+a JPEG of the same size so that a browser can show it. A photo is deleted
+on its own for good, without the bin, and the server is then told to remove
+its chunks, as it is for the photos of a book when the bin is emptied.
 
 A book is added by its ISBN or by some words of its title, looked up at
 [Open Library](https://openlibrary.org), or typed in. What is found says

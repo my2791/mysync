@@ -8,6 +8,10 @@ each chunk. The storage provider can see account prefixes, sizes and timing.
 The server proxies each transfer and reads each new chunk back before
 acknowledging it. Budget VPS traffic for uploads, downloads and backups.
 
+The photos of books in Mybooks are kept the same way, in the same storage
+and under the same limits. Nothing more is configured for them. A server
+without file storage runs Mybooks as before; only adding a photo fails.
+
 ## Server
 
 Upgrade the server before publishing clients. Keep the existing SQLite path

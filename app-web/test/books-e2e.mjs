@@ -8,7 +8,7 @@
 // Open Library is played by the test: nothing here leaves the machine.
 // Set SHOTS to a folder to keep screenshots.
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { extname, join, normalize } from 'node:path'
@@ -42,7 +42,8 @@ const serve = (folder, origin) =>
 const webs = [serve('dist', site)]
 
 const server = spawn(binary, [], {
-  env: { ...process.env, MYSYNC_LISTEN: `127.0.0.1:${port}`, MYSYNC_DATA: join(dir, 'db.sqlite'), MYSYNC_ORIGINS: site, MYSYNC_REGISTRATION: 'first' },
+  // The photos of a book are kept where the server keeps files.
+  env: { ...process.env, MYSYNC_LISTEN: `127.0.0.1:${port}`, MYSYNC_DATA: join(dir, 'db.sqlite'), MYSYNC_OBJECTS: join(dir, 'objects'), MYSYNC_ORIGINS: site, MYSYNC_REGISTRATION: 'first' },
   stdio: ['ignore', 'inherit', 'inherit'],
 })
 for (let i = 0; ; i++) {
@@ -156,6 +157,11 @@ const lookUp = async (page, typed) => {
 // Where the open book stands, without the mark of what is not yet sent.
 const standing = async (page) => (await page.locator('.book .standing').innerText()).replace(/^● /, '')
 const shot = async (page, name) => shots && page.screenshot({ path: join(shots, `books-${name}.png`) })
+// What the server keeps of the photos: the sealed chunks, as files.
+const chunks = () => (existsSync(join(dir, 'objects')) ? readdirSync(join(dir, 'objects'), { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => readFileSync(join(entry.parentPath, entry.name))) : [])
+// The bytes of a photo as a device opens it, and how wide the picture the viewer shows is.
+const opened = (page, id) => page.evaluate(async (id) => [...new Uint8Array(await (await window.mybooks.books.photo(id)).arrayBuffer())], id)
+const shownWidth = (page) => page.locator('dialog.photo img:not(.small)').evaluate((img) => img.decode().then(() => img.naturalWidth))
 
 try {
   // The account is made in the notes app, which also writes a note.
@@ -180,7 +186,7 @@ try {
   await signIn(a.page)
   assert.equal(await a.page.locator('nav.apps a[aria-current]').innerText(), 'Books')
   await a.page.locator('.books .none', { hasText: 'Nothing is being read' }).waitFor()
-  assert.deepEqual(await counts(a.page), { Reading: '', 'To read': '', Read: '', 'All books': '', Quotes: '', Search: '' })
+  assert.deepEqual(await counts(a.page), { Reading: '', 'To read': '', Read: '', 'All books': '', Quotes: '', Photos: '', Search: '' })
 
   // A book is looked up by its ISBN. Open Library hears the number and
   // nothing of the account: no session, no cookie, not where it came from.
@@ -224,7 +230,7 @@ try {
   assert.deepEqual([book.title, book.status, book.tags, book.pages, book.language, book.genres], ['Pride and Prejudice', 'want', ['classics', 'english'], 480, 'English', GENRES_OF_PRIDE])
   assert.deepEqual(await a.page.locator('.book .tags button.genre').allInnerTexts(), GENRES_OF_PRIDE)
   // The sidebar has its genres, by name, and its tags.
-  assert.deepEqual(await counts(a.page), { Reading: '', 'To read': '1', Read: '', 'All books': '1', Quotes: '', Search: '', Classics: '1', Fiction: '1', Romance: '1', '#classics': '1', '#english': '1' })
+  assert.deepEqual(await counts(a.page), { Reading: '', 'To read': '1', Read: '', 'All books': '1', Quotes: '', Photos: '', Search: '', Classics: '1', Fiction: '1', Romance: '1', '#classics': '1', '#english': '1' })
 
   // Reading it: the day it began, the page it is at, and a passage out of it.
   await a.page.getByRole('button', { name: 'Start reading' }).click()
@@ -307,7 +313,7 @@ try {
   await a.page.locator('.book .info .title', { hasText: 'Emma' }).waitFor()
   assert.equal(await standing(a.page), 'Read')
   await a.page.locator('button.up').click()
-  assert.deepEqual(await counts(a.page), { Reading: '1', 'To read': '1', Read: '1', 'All books': '3', Quotes: '1', Search: '', Classics: '2', 'Comedy of manners': '1', Fiction: '2', 'Historical fiction': '1', Romance: '2', '#classics': '1', '#english': '1' })
+  assert.deepEqual(await counts(a.page), { Reading: '1', 'To read': '1', Read: '1', 'All books': '3', Quotes: '1', Photos: '', Search: '', Classics: '2', 'Comedy of manners': '1', Fiction: '2', 'Historical fiction': '1', Romance: '2', '#classics': '1', '#english': '1' })
   await view(a.page, 'All books')
   assert.deepEqual(await titles(a.page), ['Emma', 'Middlemarch', 'Pride and Prejudice'])
   await a.page.getByRole('searchbox', { name: 'Search' }).fill('austen')
@@ -575,14 +581,135 @@ try {
   assert.equal(await a.page.locator('.views li.selected .name').innerText(), '#classics')
   assert.match(await a.page.locator('.books .meta').innerText(), /Read · Finished /)
 
+  // Half stars are a setting of the account, off at first: a star is one button, and a whole one.
+  await a.page.locator('.books button.what').click()
+  assert.equal(await a.page.locator('.book .rate button').count(), 5)
+  await a.page.getByRole('button', { name: 'Edit', exact: true }).click()
+  assert.deepEqual(await field(a.page, 'rating').locator('option').evaluateAll((options) => options.map((option) => option.value)), ['0', '5', '4', '3', '2', '1'])
+  await a.page.locator('dialog.bookform').getByRole('button', { name: 'Close' }).click()
+  await a.page.getByRole('button', { name: 'Settings' }).click()
+  await a.page.getByLabel('Half stars').check()
+  await a.page.locator('dialog.settings').getByRole('button', { name: 'Close' }).click()
+  // With it, a star has two halves, and the left one is half a star.
+  assert.equal(await a.page.locator('.book .rate button').count(), 10)
+  await a.page.getByRole('button', { name: '3.5 stars', exact: true }).click()
+  assert.equal((await model(a.page, 'book', book.id)).rating, 3.5)
+  assert.deepEqual(await Promise.all(['3 stars', '3.5 stars', '4 stars'].map((name) => a.page.getByRole('button', { name, exact: true }).getAttribute('aria-pressed'))), ['true', 'true', 'false'])
+  assert.equal(await a.page.locator('.book .rate .half').count(), 1)
+  // The form offers the halves too.
+  await a.page.getByRole('button', { name: 'Edit', exact: true }).click()
+  assert.equal(await field(a.page, 'rating').inputValue(), '3.5')
+  await field(a.page, 'rating').selectOption('4.5')
+  await a.page.getByRole('button', { name: 'Save', exact: true }).click()
+  await eventually(async () => assert.equal((await model(a.page, 'book', book.id)).rating, 4.5), 'four and a half stars')
+  // A list draws the half, and a search counts it.
+  await a.page.locator('button.up').click()
+  assert.equal(await a.page.locator('.books .stars').getAttribute('aria-label'), '4.5 of 5 stars')
+  assert.equal(await a.page.locator('.books .stars .half').count(), 1)
+  await shot(a.page, 'half-stars')
+  const starred = (cmp, value) => model(a.page, 'list', { query: { kind: 'group', op: 'and', not: false, items: [{ kind: 'cond', field: 'rating', cmp, not: false, value }] } })
+  assert.deepEqual([(await starred('eq', '4.5')).length, (await starred('gt', '4,5')).length, (await starred('ge', '4')).length], [1, 0, 1])
+  // The setting is the account's: the other device has it, and takes it away again.
+  await saved(a.page)
+  await sync(b.page)
+  await eventually(async () => assert.equal((await model(b.page, 'settings')).halfStars, true), 'the other device gives half stars too')
+  await model(b.page, 'setHalfStars', false)
+  await saved(b.page)
+  await sync(a.page)
+  // Whole stars only, then; but the half the book has stays, and is shown.
+  await a.page.locator('.books button.what').click()
+  await eventually(async () => assert.equal(await a.page.locator('.book .rate button').count(), 5), 'a star is one button again')
+  assert.deepEqual([(await model(a.page, 'book', book.id)).rating, await a.page.locator('.book .rate .half').count()], [4.5, 1])
+  await a.page.getByRole('button', { name: 'Edit', exact: true }).click()
+  assert.deepEqual(await field(a.page, 'rating').locator('option').evaluateAll((options) => options.map((option) => option.value)), ['0', '5', '4.5', '4', '3', '2', '1'])
+  assert.equal(await field(a.page, 'rating').inputValue(), '4.5')
+  // A form that changes something else leaves the half as it is.
+  await field(a.page, 'publisher').fill('Penguin')
+  await a.page.getByRole('button', { name: 'Save', exact: true }).click()
+  await eventually(async () => assert.deepEqual([(await model(a.page, 'book', book.id)).publisher, (await model(a.page, 'book', book.id)).rating], ['Penguin', 4.5]), 'the half star is kept')
+
+  // Photos are kept with a book as they were taken. What is no picture is not.
+  const wide = readFileSync(join(root, 'app-web/src/books/icon-512.png'))
+  await a.page.getByLabel('Photos to add').setInputFiles([
+    { name: 'page.png', mimeType: 'image/png', buffer: picture },
+    { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('no picture') },
+    { name: 'spine.png', mimeType: 'image/png', buffer: wide },
+  ])
+  await eventually(async () => assert.equal(await a.page.locator('.book .photos .thumb').count(), 2), 'two photos are added')
+  await eventually(async () => assert.match(await a.page.locator('.photobar .message').innerText(), /^notes\.txt was not added: A photo is a JPEG/), 'the text file is refused')
+  await saved(a.page)
+  // The server has them sealed: a chunk each, and neither is the picture.
+  assert.deepEqual(chunks().map((chunk) => chunk.length).sort((x, y) => x - y), [picture.length + 41, wide.length + 41])
+  assert.ok(chunks().every((chunk) => !chunk.includes(picture.subarray(0, 8)) && !chunk.includes(Buffer.from('IHDR'))))
+  const [first, second] = await model(a.page, 'photosOf', book.id)
+  assert.deepEqual([first.mime, first.size, first.bookTitle, second.size], ['image/png', picture.length, 'Pride and Prejudice', wide.length])
+  // A small picture of each is in the grid; the photo itself opens large, as it was sent.
+  assert.ok((await a.page.locator('.book .photos img').first().getAttribute('src')).startsWith('data:image/jpeg;base64,'))
+  await a.page.getByRole('button', { name: 'Photo 1 of 2' }).click()
+  assert.equal(await shownWidth(a.page), 192)
+  assert.deepEqual(await opened(a.page, first.id), [...picture])
+  assert.equal(await a.page.locator('dialog.photo a.button').getAttribute('download'), 'Pride and Prejudice 1.png')
+  await a.page.getByRole('button', { name: 'Next photo' }).click()
+  await a.page.locator('dialog.photo strong', { hasText: 'Photo 2 of 2' }).waitFor()
+  assert.equal(await shownWidth(a.page), 512)
+  await shot(a.page, 'photo')
+  await a.page.locator('dialog.photo').getByRole('button', { name: 'Close' }).click()
+  await shot(a.page, 'book-photos')
+  // The list says how many photos a book has, and all photos are in one place, each leading to its book.
+  await a.page.locator('button.up').click()
+  assert.match(await a.page.locator('.books .meta').innerText(), / · 2 quotes · 2 photos$/)
+  assert.equal((await counts(a.page)).Photos, '2')
+  await view(a.page, 'Photos')
+  assert.equal(await a.page.locator('.photos.all .thumb').count(), 2)
+  await shot(a.page, 'photos')
+  await a.page.locator('.photos.all .of').first().click()
+  assert.equal(await a.page.locator('.book .info .title').innerText(), 'Pride and Prejudice')
+
+  // The other device has the small pictures with the sync, and fetches a photo when it is opened.
+  await sync(b.page)
+  await view(b.page, 'Photos')
+  await eventually(async () => assert.equal(await b.page.locator('.photos.all .thumb').count(), 2), 'the other device has the photos')
+  // The newest first: the wide one.
+  await b.page.locator('.photos.all .thumb').first().click()
+  assert.equal(await shownWidth(b.page), 512)
+  assert.equal(await b.page.locator('dialog.photo .of').innerText(), 'Pride and Prejudice')
+  // Without a connection, the photo that was opened shows again; one that never was says why not.
+  await b.context.setOffline(true)
+  await b.page.getByRole('button', { name: 'Next photo' }).click()
+  await b.page.locator('dialog.photo .hint', { hasText: 'The photo could not be fetched: the server cannot be reached.' }).waitFor({ timeout: 20000 })
+  assert.equal(await b.page.locator('dialog.photo img.small').count(), 1)
+  await b.page.getByRole('button', { name: 'Previous photo' }).click()
+  assert.equal(await shownWidth(b.page), 512)
+  await b.context.setOffline(false)
+  await b.page.getByRole('button', { name: 'Next photo' }).click()
+  assert.equal(await shownWidth(b.page), 192)
+  assert.deepEqual(await opened(b.page, first.id), [...picture])
+  await b.page.locator('dialog.photo').getByRole('button', { name: 'Close' }).click()
+
+  // A photo is deleted for good, and the server lets go of what it kept of it.
+  await a.page.getByRole('button', { name: 'Photo 1 of 2' }).click()
+  await a.page.locator('dialog.photo img:not(.small)').waitFor()
+  await a.page.locator('dialog.photo').getByRole('button', { name: 'Delete' }).click()
+  await a.page.locator('dialog.photo strong', { hasText: 'Photo 1 of 1' }).waitFor()
+  assert.equal(await shownWidth(a.page), 512)
+  await a.page.locator('dialog.photo').getByRole('button', { name: 'Close' }).click()
+  assert.equal(await a.page.locator('.book .photos .thumb').count(), 1)
+  await saved(a.page)
+  await eventually(async () => assert.deepEqual(chunks().map((chunk) => chunk.length), [wide.length + 41]), 'the deleted photo is gone from the server')
+  await sync(b.page)
+  await eventually(async () => assert.equal(await b.page.locator('.photos.all .thumb').count(), 1), 'and from the other device')
+  await view(b.page, 'All books')
+  await view(a.page, '#classics')
+
   // Deleted, a book waits in the bin with its quotes, and comes back with them.
   await a.page.locator('.books button.what').click()
   await a.page.getByRole('button', { name: 'Delete', exact: true }).click()
   await eventually(async () => assert.equal((await counts(a.page)).Bin, '1'), 'the book is in the bin')
-  assert.equal((await counts(a.page)).Quotes, '')
+  assert.deepEqual([(await counts(a.page)).Quotes, (await counts(a.page)).Photos], ['', ''])
   await view(a.page, 'Bin')
+  assert.match(await a.page.locator('.books .binned .meta').innerText(), / · with 2 quotes · with 1 photo$/)
   await a.page.getByRole('button', { name: 'Restore: Pride and Prejudice' }).click()
-  await eventually(async () => assert.deepEqual([(await counts(a.page)).Bin, (await counts(a.page)).Quotes], [undefined, '2']), 'the book is back')
+  await eventually(async () => assert.deepEqual([(await counts(a.page)).Bin, (await counts(a.page)).Quotes, (await counts(a.page)).Photos], [undefined, '2', '1']), 'the book is back')
   // Emptying the bin takes the book, its quotes and its cover for good, on every device.
   await model(a.page, 'trashBook', book.id)
   await view(a.page, 'Bin')
@@ -595,6 +722,8 @@ try {
       assert.deepEqual([(await model(page, 'quotes', '')).length, (await model(page, 'bin')).length, (await model(page, 'quoteBin')).length], [0, 0, 0])
     }, 'the book is gone for good')
   }
+  // Its photo went with it, and the server keeps nothing of it.
+  await eventually(async () => assert.deepEqual([(await model(a.page, 'photos')).length, chunks().length], [0, 0]), 'the photo is gone from the server')
 
   // The export has every book, readable without mysync.
   const exported = JSON.parse(await model(a.page, 'exportJson'))

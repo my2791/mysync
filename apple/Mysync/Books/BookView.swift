@@ -1,4 +1,5 @@
 import MysyncCore
+import PhotosUI
 import SwiftUI
 
 /// The quote whose form is open; without a quote, a new one. (A sheet wants
@@ -12,8 +13,8 @@ struct Quoting: Identifiable {
 }
 
 /// One book: what it is, where it stands and what can be done about that,
-/// how it was rated, the notes on it, when it was read and the quotes kept
-/// out of it.
+/// how it was rated, the notes on it, the photos kept with it, when it was
+/// read and the quotes kept out of it.
 struct BookView: View {
     @ObservedObject var books: BooksModel
     let id: String
@@ -27,6 +28,12 @@ struct BookView: View {
     @State private var paging = false
     @State private var page = ""
     @State private var problem: String?
+    /// The pictures chosen from the library, until they are taken in.
+    @State private var picked: [PhotosPickerItem] = []
+    /// The camera is open.
+    @State private var shooting = false
+    /// The photos that are looked at, large.
+    @State private var viewing: PhotoViewing?
 
     var body: some View {
         // Read at every change, so that a sync shows at once. One in the bin is not shown.
@@ -47,14 +54,19 @@ struct BookView: View {
                 }
                 head(book)
                 standing(book)
-                Section("Rating") {
-                    StarPicker(rating: book.rating) { stars in books.rate(id, stars) }
+                Section {
+                    StarPicker(rating: book.rating, halves: books.halfStars) { stars in books.rate(id, stars) }
+                } header: {
+                    Text("Rating")
+                } footer: {
+                    if books.halfStars { Text("Tap a star again for half of it.") }
                 }
                 if !book.notes.isEmpty {
                     Section("Notes") {
                         Text(book.notes).textSelection(.enabled)
                     }
                 }
+                photos(of: book)
                 quotes(of: book)
                 if !book.readings.isEmpty {
                     Section {
@@ -106,6 +118,23 @@ struct BookView: View {
         }
         .sheet(item: $quoting) { quoting in
             QuoteEditView(books: books, book: quoting.book, id: quoting.quote)
+        }
+        .sheet(item: $viewing) { viewing in
+            PhotoViewer(books: books, ids: viewing.photos, start: viewing.at)
+        }
+        .fullScreenCover(isPresented: $shooting) {
+            CameraView { image in
+                shooting = false
+                // As the camera took it, at the weight of a photo.
+                guard let picture = image?.jpegData(compressionQuality: 0.92) else { return }
+                Task { await add([picture]) }
+            }
+            .ignoresSafeArea()
+        }
+        .onChange(of: picked) { items in
+            guard !items.isEmpty else { return }
+            picked = []
+            Task { await take(items) }
         }
         .alert("Read to page", isPresented: $paging) {
             TextField("Page", text: $page).keyboardType(.numberPad)
@@ -195,6 +224,74 @@ struct BookView: View {
                 Label(readText(book), systemImage: "checkmark.circle")
                 Button("Read again") { books.start(book) }
             }
+        }
+    }
+
+    /// The photos kept with the book, small, each opening the photo itself;
+    /// and the ways to add one: from the library, or with the camera.
+    @ViewBuilder
+    private func photos(of book: Book) -> some View {
+        let kept = books.photos(of: book.id)
+        Section {
+            if !kept.isEmpty {
+                PhotoGrid(books: books, photos: kept) { at in
+                    viewing = PhotoViewing(photos: kept.map(\.id), at: at)
+                }
+            }
+            PhotosPicker(selection: $picked, maxSelectionCount: 20, matching: .images) {
+                Label("Add photos", systemImage: "photo.on.rectangle")
+            }
+            if CameraView.available {
+                Button {
+                    shooting = true
+                } label: {
+                    Label("Take a photo", systemImage: "camera")
+                }
+            }
+            if books.sendingPhotos > 0 {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Sending \(howManyPhotos(books.sendingPhotos))…").foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Photos")
+        } footer: {
+            Text("A photo is kept as it was taken, encrypted, on your server. This device fetches it when you open it, and needs the server to add one.")
+        }
+    }
+
+    /// Takes in the pictures chosen from the library, one after another.
+    private func take(_ items: [PhotosPickerItem]) async {
+        var pictures: [Data] = []
+        var unread = 0
+        for item in items {
+            if let picture = try? await item.loadTransferable(type: Data.self) {
+                pictures.append(picture)
+            } else {
+                unread += 1
+            }
+        }
+        await add(pictures, unread: unread)
+    }
+
+    /// Keeps pictures with this book, and says how that went.
+    private func add(_ pictures: [Data], unread: Int = 0) async {
+        var failed = unread
+        var why = unread > 0 ? "A picture could not be read." : ""
+        for picture in pictures {
+            do {
+                try await books.addPhoto(to: id, picture: picture)
+            } catch {
+                failed += 1
+                why = photoProblem(error)
+            }
+        }
+        let all = pictures.count + unread
+        if failed == 0 {
+            books.say(all == 1 ? "Photo added." : "\(all) photos added.")
+        } else {
+            problem = all == 1 ? why : "\(failed) of \(all) photos were not added. \(why)"
         }
     }
 

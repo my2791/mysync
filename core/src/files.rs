@@ -27,6 +27,12 @@ fn invalid() -> Error {
     Error::Invalid("Invalid file or incomplete upload".into())
 }
 
+/// Whether an item of this kind keeps data in chunks on the server, named
+/// by a manifest in its `data`: a file, and a photo of a book.
+pub(crate) fn holds_data(kind: &str) -> bool {
+    kind == "file" || crate::books::holds_data(kind)
+}
+
 /// The chunks a file's fields name, where they name any.
 fn chunks(fields: &Fields) -> impl Iterator<Item = &str> {
     let list = fields.get("data").and_then(|data| data.get("chunks")).and_then(Value::as_array);
@@ -219,11 +225,12 @@ impl Replica {
     // The server keeps a file's chunks until a device says they can go, and
     // only a device can read which they are. What this version has is noted
     // here, for a file the server never saw; the older versions are read
-    // from the server's history once it has taken the deletion.
-    fn delete_for_good(&mut self, id: &str, now: i64) -> Result<()> {
+    // from the server's history once it has taken the deletion. The same
+    // goes for whatever else keeps its data as a file does (`holds_data`).
+    pub(crate) fn delete_for_good(&mut self, id: &str, now: i64) -> Result<()> {
         let item = self.get(id).ok_or_else(invalid)?.content;
         self.delete(id, now)?;
-        if item.fields.contains_key("data") {
+        if holds_data(&item.kind) && item.fields.contains_key("data") {
             self.set_removal(id, Some(chunks(&item.fields).map(str::to_owned).collect()));
         }
         Ok(())
@@ -279,13 +286,14 @@ impl Replica {
         let mut found: BTreeSet<String> = self.removals().get(id).into_iter().flatten().cloned().collect();
         for revision in revisions.iter().filter(|revision| !revision.deleted) {
             if let Ok(content) = self.decrypt(id, &revision.blob) {
-                if content.kind == "file" {
+                if holds_data(&content.kind) {
                     found.extend(chunks(&content.fields).map(str::to_owned));
                 }
             }
         }
         let live = self.live_items().map(|(other, item, _)| (other, item));
-        for (_, item) in live.chain(self.leaving_items()).filter(|(other, item)| *other != id && item.kind == "file") {
+        for (_, item) in live.chain(self.leaving_items()).filter(|(other, item)| *other != id && holds_data(&item.kind))
+        {
             for chunk in chunks(&item.fields) {
                 found.remove(chunk);
             }

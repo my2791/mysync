@@ -60,7 +60,10 @@ blockquote, .notes, .book .title, .book .by, .book .facts { -webkit-user-select:
 /* A genre is what the book is; a tag is what was stuck on it. */
 .tag.genre { color: var(--text); background: transparent; box-shadow: inset 0 0 0 1px var(--line); }
 .books li.binned button { flex-shrink: 0; padding: 0.3rem 0.7rem; font-size: 0.85rem; }
-.books .none, .quotes .none { padding: 1.2rem 0.4rem; color: var(--muted); border-bottom: 0; }
+.books .none, .quotes .none, .photos .none { padding: 1.2rem 0.4rem; color: var(--muted); border-bottom: 0; }
+/* Half a star: the left half of a full one, over an empty one. */
+.half { position: relative; display: inline-block; }
+.half::before { content: '★'; position: absolute; left: 0; top: 0; width: 50%; overflow: hidden; }
 
 /* The open book. */
 .book { padding-top: 1.2rem; padding-bottom: 5rem; }
@@ -75,7 +78,14 @@ blockquote, .notes, .book .title, .book .by, .book .facts { -webkit-user-select:
 .book .standing { margin-top: 0.4rem; font-weight: 600; }
 .book .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .book .rate { display: flex; gap: 0.1rem; margin-left: -0.3rem; }
-.book .star { border: 0; padding: 0 0.25rem; font-size: 1.5rem; line-height: 1.2; color: var(--accent); }
+.book .star { position: relative; padding: 0 0.25rem; font-size: 1.5rem; line-height: 1.2; color: var(--accent); }
+/* A star is pressed as a whole, or by its halves where half stars are given. */
+.book .star button { position: absolute; inset: 0; min-width: 0; border: 0; border-radius: 4px; padding: 0; background: transparent; }
+.book .star button:first-of-type:not(:only-of-type) { right: 50%; }
+.book .star button:last-of-type:not(:only-of-type) { left: 50%; }
+/* Half a star is half as much to hit: the stars are larger for it. */
+.book .rate.halves .star { padding: 0 0.3rem; font-size: 1.9rem; }
+.book .star button:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .book form.page { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-top: 1rem; }
 .book form.page label { display: flex; align-items: center; gap: 0.5rem; font-size: 0.9rem; color: var(--muted); }
 .book form.page input { width: 6rem; color: var(--text); }
@@ -83,6 +93,31 @@ blockquote, .notes, .book .title, .book .by, .book .facts { -webkit-user-select:
 .book > h3, .book .more h3 { margin: 1.6rem 0 0.4rem; font-size: 0.75rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
 .book .notes { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .book .readings { margin: 0; padding-left: 1.2rem; }
+
+/* Photos: small ones in a grid, on a book's page and all of them together. */
+.photos { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(6.5rem, 1fr)); gap: 0.5rem; }
+.photos:empty { display: none; }
+.sheet > .photos.all { max-width: 64rem; margin: 0 auto; padding: 1rem 1rem 5rem; grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr)); gap: 0.8rem 0.6rem; }
+.photos li { min-width: 0; display: flex; flex-direction: column; gap: 0.2rem; }
+.photos .none { grid-column: 1 / -1; }
+.photos .thumb { position: relative; aspect-ratio: 1; border: 0; border-radius: 6px; padding: 0; overflow: hidden; background: var(--panel); }
+.photos .thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.photos .thumb .none { padding: 0; }
+.photos .thumb .unsent { position: absolute; top: 0.15rem; right: 0.35rem; }
+.photos .of { font-size: 0.8rem; text-align: left; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.photobar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-top: 0.6rem; }
+.photobar button { padding: 0.3rem 0.7rem; font-size: 0.85rem; }
+.photobar .message { margin: 0; white-space: pre-line; }
+.photobar .message:empty { display: none; }
+dialog.photo { width: min(64rem, calc(100vw - 1rem)); max-height: calc(100dvh - 1rem); }
+dialog.photo .bar { flex-wrap: wrap; gap: 0.4rem; }
+dialog.photo .bar button, dialog.photo .bar a.button { padding: 0.3rem 0.7rem; font-size: 0.85rem; }
+dialog.photo .bar .of { margin-left: 0.4rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%; }
+dialog.photo .body { align-items: center; padding: 0.6rem; }
+dialog.photo img { max-width: 100%; max-height: calc(100dvh - 9rem); object-fit: contain; border-radius: 4px; }
+/* The small picture standing in for the photo: not blown up to its size. */
+dialog.photo img.small { width: min(100%, 20rem); }
+dialog.photo .hint:empty { display: none; }
 
 .quotes { list-style: none; margin: 0; }
 .book .quotes { padding: 0; }

@@ -150,6 +150,8 @@ pub struct Device {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Settings {
     pub typing_assistance: bool,
+    /// Let a book be given half a star. Off at the start.
+    pub half_stars: bool,
 }
 
 /// What importing a backup would do, in words fit to show before it is confirmed.
@@ -1141,7 +1143,7 @@ fn readings(readings: Vec<BookReading>) -> Vec<books::Reading> {
 }
 
 /// One book.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct Book {
     pub id: String,
     pub title: String,
@@ -1160,8 +1162,8 @@ pub struct Book {
     pub tags: Vec<String>,
     /// Where it stands, worked out from its readings.
     pub status: BookStatus,
-    /// One to five stars, if it was rated.
-    pub rating: Option<u8>,
+    /// Half a star to five stars, if it was rated: `3.5`.
+    pub rating: Option<f64>,
     pub notes: String,
     /// The page it has been read to, while it is being read.
     pub page: Option<u32>,
@@ -1178,6 +1180,8 @@ pub struct Book {
     pub cover: String,
     /// How many quotes are kept out of it.
     pub quotes: u32,
+    /// How many photos are kept with it.
+    pub photos: u32,
     pub created_at: i64,
     pub updated_at: i64,
     /// Set on a conflict copy: the id of the book it collided with.
@@ -1202,7 +1206,7 @@ impl From<books::Book> for Book {
             genres: book.genres,
             tags: book.tags,
             status: book.status.into(),
-            rating: book.rating,
+            rating: book.rating.map(books::Stars::count),
             notes: book.notes,
             page: book.page,
             readings: book.readings.into_iter().map(BookReading::from).collect(),
@@ -1211,6 +1215,7 @@ impl From<books::Book> for Book {
             times_read: book.times_read as u32,
             cover: book.cover,
             quotes: book.quotes as u32,
+            photos: book.photos as u32,
             created_at: book.created_at,
             updated_at: book.updated_at,
             conflict_of: book.conflict_of,
@@ -1225,7 +1230,7 @@ fn all_books(books: Vec<books::Book>) -> Vec<Book> {
 }
 
 /// What a person fills in for a book.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct TypedBook {
     pub title: String,
     pub authors: Vec<String>,
@@ -1239,8 +1244,8 @@ pub struct TypedBook {
     /// What kind of book it is: any words, a few of them.
     pub genres: Vec<String>,
     pub tags: Vec<String>,
-    /// One to five stars; none for no rating.
-    pub rating: Option<u8>,
+    /// Half a star to five stars (`3.5`); none for no rating.
+    pub rating: Option<f64>,
     pub notes: String,
     /// Every time it was read. Without them they stay as they are.
     pub readings: Option<Vec<BookReading>>,
@@ -1262,7 +1267,7 @@ impl From<TypedBook> for books::Typed {
             language: typed.language,
             genres: typed.genres,
             tags: typed.tags,
-            rating: typed.rating,
+            rating: typed.rating.map(books::Stars::of),
             notes: typed.notes,
             readings: typed.readings.map(readings),
             untouched: typed.untouched,
@@ -1323,8 +1328,42 @@ pub struct BookCounts {
     pub read: u32,
     /// The quotes that are not in the bin, whose book is not either.
     pub quotes: u32,
+    /// The photos of the books that are not in the bin.
+    pub photos: u32,
     /// The books in the bin, and the quotes that are there on their own.
     pub binned: u32,
+}
+
+/// A photo kept with a book. Its small picture and the photo itself are
+/// asked for by its id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct BookPhoto {
+    pub id: String,
+    /// The id of the book it belongs to.
+    pub book: String,
+    pub book_title: String,
+    /// "image/jpeg", "image/heic": what the photo is, as it was taken.
+    pub mime: String,
+    /// How much it weighs, in bytes.
+    pub size: u64,
+    /// When it was added.
+    pub created_at: i64,
+    /// Not yet on the server.
+    pub unsent: bool,
+}
+
+impl From<books::Photo> for BookPhoto {
+    fn from(photo: books::Photo) -> BookPhoto {
+        BookPhoto {
+            id: photo.id,
+            book: photo.book,
+            book_title: photo.book_title,
+            mime: photo.mime,
+            size: photo.size,
+            created_at: photo.created_at,
+            unsent: photo.unsent,
+        }
+    }
 }
 
 /// A tag, and how many books carry it.
@@ -1376,6 +1415,24 @@ pub fn book_cover_side() -> u32 {
 #[uniffi::export]
 pub fn book_cover_limit() -> u32 {
     books::COVER_LIMIT as u32
+}
+
+/// The longer side of the small picture of a photo, in pixels.
+#[uniffi::export]
+pub fn book_thumb_side() -> u32 {
+    books::THUMB_SIDE
+}
+
+/// The most the small picture of a photo may weigh, in bytes.
+#[uniffi::export]
+pub fn book_thumb_limit() -> u32 {
+    books::THUMB_LIMIT as u32
+}
+
+/// The most a photo of a book may weigh, in bytes.
+#[uniffi::export]
+pub fn book_photo_limit() -> u64 {
+    books::PHOTO_LIMIT
 }
 
 /// What a task's rhythm is counted in.
@@ -1954,7 +2011,14 @@ impl Replica {
 
     /// The account's settings, the same on every device.
     pub fn settings(&self) -> Settings {
-        Settings { typing_assistance: lock(&self.0).settings().typing_assistance }
+        let settings = lock(&self.0).settings();
+        Settings { typing_assistance: settings.typing_assistance, half_stars: settings.half_stars }
+    }
+
+    /// Whether a book may be given half a star. Turned off again, the
+    /// halves that books have stay.
+    pub fn set_half_stars(&self, on: bool, now: i64) -> Result<()> {
+        Ok(lock(&self.0).set_setting("halfStars", on.into(), now)?)
     }
 
     /// Whether the device may check spelling, correct and capitalise while typing.
@@ -2292,6 +2356,7 @@ impl Replica {
             reading: counts.reading as u32,
             read: counts.read as u32,
             quotes: counts.quotes as u32,
+            photos: counts.photos as u32,
             binned: counts.binned as u32,
         }
     }
@@ -2333,9 +2398,9 @@ impl Replica {
         Ok(lock(&self.0).set_book_page(&id, page, now)?)
     }
 
-    /// Gives a book one to five stars; none takes them away.
-    pub fn rate_book(&self, id: String, stars: Option<u8>, now: i64) -> Result<()> {
-        Ok(lock(&self.0).rate_book(&id, stars, now)?)
+    /// Gives a book half a star to five stars (`3.5`); none takes them away.
+    pub fn rate_book(&self, id: String, stars: Option<f64>, now: i64) -> Result<()> {
+        Ok(lock(&self.0).rate_book(&id, stars.map(books::Stars::of), now)?)
     }
 
     /// Deleting: the book goes to the bin and stays there, its quotes and cover with it.
@@ -2397,6 +2462,41 @@ impl Replica {
 
     pub fn remove_book_cover(&self, book: String, now: i64) -> Result<()> {
         Ok(lock(&self.0).remove_book_cover(&book, now)?)
+    }
+
+    /// The photos kept with a book, in the order they were added.
+    pub fn photos_of(&self, book: String) -> Vec<BookPhoto> {
+        lock(&self.0).photos_of(&book).into_iter().map(BookPhoto::from).collect()
+    }
+
+    /// Every photo of a book that is not in the bin, the newest first.
+    pub fn book_photos(&self) -> Vec<BookPhoto> {
+        lock(&self.0).book_photos().into_iter().map(BookPhoto::from).collect()
+    }
+
+    /// The small picture of a photo: a JPEG, PNG or WebP.
+    pub fn book_photo_thumb(&self, id: String) -> Option<Vec<u8>> {
+        lock(&self.0).book_photo_thumb(&id).map(|thumb| thumb.bytes)
+    }
+
+    /// What [`FileDownload`] reads the photo itself with. It holds the
+    /// photo's key: it is not to leave the device.
+    pub fn book_photo_manifest(&self, id: String) -> Result<String> {
+        serde_json::to_string(&lock(&self.0).book_photo_manifest(&id)?).map_err(invalid)
+    }
+
+    /// Keeps a photo with a book: `manifest` is what [`FileUpload`] gave
+    /// once the photo's chunks were sent, `thumb` the small picture of it
+    /// the app made. Says which photo it is.
+    pub fn add_book_photo(&self, book: String, manifest: String, thumb: Vec<u8>, now: i64) -> Result<String> {
+        let manifest: mysync_core::files::Manifest = serde_json::from_str(&manifest).map_err(invalid)?;
+        Ok(lock(&self.0).add_book_photo(&book, &manifest, &thumb, now)?)
+    }
+
+    /// Deletes a photo for good. What the server keeps of it goes with
+    /// `file_removals`, once the deletion has synced.
+    pub fn delete_book_photo(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).delete_book_photo(&id, now)?)
     }
 
     /// Reads Open Library's answers to [`book_lookup_requests`], in the order
