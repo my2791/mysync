@@ -72,6 +72,22 @@ pub(crate) fn is_theirs(kind: &str) -> bool {
     kind == RECIPE || kind == photos::PHOTO || kind == search::VIEW || kind == SETTINGS
 }
 
+/// The settings there are, by the names of their fields.
+const SETTING_NAMES: [&str; 3] = ["key", "language", "model"];
+
+/// The fields of which one value holds without anyone choosing when two
+/// devices changed them at once: the settings. Which of two languages
+/// set at the same time it is matters little; that no second copy of the
+/// settings is kept does. A conflict copy holds everything its device
+/// had, a key that the other device has just forgotten too.
+pub(crate) fn later(kind: &str) -> &'static [&'static str] {
+    if kind == SETTINGS {
+        &SETTING_NAMES
+    } else {
+        &[]
+    }
+}
+
 /// Whether an item of this kind keeps data in chunks on the server, as a
 /// file does: a photo of a recipe.
 pub(crate) fn holds_data(kind: &str) -> bool {
@@ -739,8 +755,7 @@ impl Replica {
 
     /// The settings are one encrypted item, synced like a note. Two devices
     /// that each set something before they first met have each made one,
-    /// and then there are two until the next setting is made: these are
-    /// all of them, the oldest first.
+    /// and both stay: these are all of them, the oldest first.
     fn recipe_settings_items(&self) -> Vec<(&str, &Content)> {
         let mut items: Vec<(&str, &Content)> = self
             .live_items()
@@ -751,30 +766,17 @@ impl Replica {
         items
     }
 
-    /// What the settings items say together: of each setting, what the
-    /// oldest item that says anything says. A language set on one device
-    /// and a key set on another are both set; and a key that is kept is a
-    /// key that is used and shown, never one that waits unseen behind an
-    /// item that has none.
-    fn recipe_settings_said(&self) -> Fields {
-        let mut said = Fields::new();
-        for (_, content) in self.recipe_settings_items() {
-            for (name, value) in &content.fields {
-                let open = match said.get(name) {
-                    None => true,
-                    Some(Value::String(known)) => known.is_empty(),
-                    Some(_) => false,
-                };
-                if open {
-                    said.insert(name.clone(), value.clone());
-                }
-            }
-        }
-        said
-    }
-
+    /// What a setting is: what the oldest item that says anything of it
+    /// says. A language set on one device and a key set on another are
+    /// both set; and a key that is kept in any item is one that is used
+    /// and shown, never one that waits unseen behind an item without.
+    ///
+    /// An item only ever holds what was set on it ([`Self::set_recipe_setting`]),
+    /// so what is read here is what somebody set, and nothing older.
     fn recipe_setting(&self, name: &str) -> String {
-        self.recipe_settings_said().get(name).and_then(Value::as_str).unwrap_or_default().to_string()
+        let items = self.recipe_settings_items();
+        let said = items.iter().filter_map(|(_, content)| content.fields.get(name).and_then(Value::as_str));
+        said.into_iter().find(|said| !said.is_empty()).unwrap_or_default().to_string()
     }
 
     /// The key recipes are read with; empty without one.
@@ -797,23 +799,31 @@ impl Replica {
         }
     }
 
-    /// Sets one setting, and leaves one item that holds them all: what
-    /// other items said is taken into the oldest, and they are deleted.
-    /// A key that is forgotten is so kept in none of them.
+    /// Sets one setting, and nothing but it: in every item that says
+    /// anything of it, so that a key that is forgotten is kept in none of
+    /// them, and else in the oldest.
+    ///
+    /// Nothing is carried from one item to another, and no item is given
+    /// a setting again that it has: what one device writes while another
+    /// forgets the key says nothing of the key, and so cannot bring it
+    /// back. Changed on two devices at once, a setting is one of the two
+    /// ([`later`]), and what was set against a key being forgotten is
+    /// only ever a key that somebody typed.
     fn set_recipe_setting(&mut self, name: &str, value: &str, now: i64) -> Result<()> {
-        let mut fields = self.recipe_settings_said();
-        fields.insert(name.into(), value.into());
-        let ids: Vec<String> = self.recipe_settings_items().into_iter().map(|(id, _)| id.to_string()).collect();
-        match ids.split_first() {
-            Some((kept, others)) => {
-                self.update(kept, fields, now)?;
-                for id in others {
-                    self.delete(id, now)?;
-                }
-            }
-            None => {
-                self.create(SETTINGS, fields, now)?;
-            }
+        let items = self.recipe_settings_items();
+        let saying: Vec<&(&str, &Content)> =
+            items.iter().filter(|(_, content)| content.fields.contains_key(name)).collect();
+        let written: Vec<(String, Fields)> = if saying.is_empty() { items.iter().take(1).collect() } else { saying }
+            .into_iter()
+            .filter(|(_, content)| content.fields.get(name).and_then(Value::as_str) != Some(value))
+            .map(|(id, content)| (id.to_string(), content.fields.clone()))
+            .collect();
+        if items.is_empty() {
+            self.create(SETTINGS, [(name.to_string(), Value::from(value))].into_iter().collect(), now)?;
+        }
+        for (id, mut fields) in written {
+            fields.insert(name.into(), value.into());
+            self.update(&id, fields, now)?;
         }
         Ok(())
     }
@@ -1229,16 +1239,27 @@ mod tests {
             assert_eq!(items(replica), 2);
         }
 
-        // The next setting leaves one item that says it all.
+        // The next setting is made in one of them, and the others stay as they are.
         phone.set_recipe_model("claude-haiku-5-5", 3).unwrap();
-        assert_eq!(items(&phone), 1);
         sync(&mut phone, &mut server);
         sync(&mut laptop, &mut server);
         for replica in [&phone, &laptop] {
             let settings = replica.recipe_settings();
             assert_eq!((settings.language.as_str(), settings.model.as_str()), ("Italiano", "claude-haiku-5-5"));
-            assert_eq!((settings.has_key, items(replica)), (true, 1));
+            assert_eq!((settings.has_key, items(replica)), (true, 2));
         }
+
+        // Set to two things at once, a setting is one of them, the same
+        // on both devices, and no copy of the settings is made for it.
+        phone.set_recipe_language("Deutsch", 4).unwrap();
+        laptop.set_recipe_language("Français", 5).unwrap();
+        laptop.set_recipe_model("claude-sonnet-5-5", 5).unwrap();
+        converge(&mut laptop, &mut phone, &mut server);
+        assert_eq!(phone.recipe_settings(), laptop.recipe_settings());
+        let settings = phone.recipe_settings();
+        assert!(["Deutsch", "Français"].contains(&settings.language.as_str()));
+        assert_eq!((settings.model.as_str(), settings.has_key, items(&phone)), ("claude-sonnet-5-5", true, 2));
+        assert!(phone.live_items().all(|(_, content, _)| content.conflict_of.is_none()));
     }
 
     #[test]
@@ -1254,14 +1275,7 @@ mod tests {
         for replica in [&phone, &laptop] {
             assert_eq!(replica.recipe_settings().key_ending, "1111");
         }
-        let keys = |replica: &Replica| -> Vec<String> {
-            replica
-                .live_items()
-                .filter(|(_, content, _)| content.kind == SETTINGS)
-                .filter_map(|(_, content, _)| content.fields.get("key").and_then(Value::as_str).map(String::from))
-                .filter(|key| !key.is_empty())
-                .collect()
-        };
+        let keys = keys_kept;
         assert_eq!(keys(&laptop).len(), 2);
 
         laptop.set_recipe_key("", 3).unwrap();
@@ -1287,6 +1301,123 @@ mod tests {
         sync(&mut tablet, &mut other);
         sync(&mut desk, &mut other);
         assert!(!desk.recipe_settings().has_key && keys(&desk).is_empty());
+    }
+
+    /// The keys the settings items of a replica hold, whichever is used.
+    fn keys_kept(replica: &Replica) -> Vec<String> {
+        replica
+            .live_items()
+            .filter(|(_, content, _)| content.kind == SETTINGS)
+            .filter_map(|(_, content, _)| content.fields.get("key").and_then(Value::as_str).map(String::from))
+            .filter(|key| !key.is_empty())
+            .collect()
+    }
+
+    /// Two devices of one account that have each made a settings item
+    /// before they first met, and have met since: the phone set `first`,
+    /// the laptop then the key.
+    fn met(first: impl Fn(&mut Replica)) -> (MemoryServer, Replica, Replica) {
+        let mut server = MemoryServer::default();
+        let (mut phone, mut laptop) = (Replica::new([7; 32]), Replica::new([7; 32]));
+        first(&mut phone);
+        laptop.set_recipe_key("sk-ant-api03-abcdefghij1234", 2).unwrap();
+        sync(&mut phone, &mut server);
+        sync(&mut laptop, &mut server);
+        sync(&mut phone, &mut server);
+        for replica in [&phone, &laptop] {
+            assert_eq!(replica.recipe_settings().key_ending, "1234");
+        }
+        (server, phone, laptop)
+    }
+
+    /// Syncs two devices until neither has anything left to say, the
+    /// first of them first.
+    fn converge(first: &mut Replica, second: &mut Replica, server: &mut MemoryServer) {
+        for _ in 0..3 {
+            sync(first, server);
+            sync(second, server);
+        }
+    }
+
+    #[test]
+    fn a_key_forgotten_on_one_device_stays_forgotten_whatever_another_sets() {
+        // The phone forgets the key while the laptop, which has not heard
+        // of that, sets something else. Whichever of them syncs first, the
+        // key is gone from both, and from every item.
+        type Change = fn(&mut Replica);
+        let others: [(&str, Change, Change); 3] = [
+            (
+                "the language, where the phone had set it",
+                |phone| phone.set_recipe_language("Italiano", 1).unwrap(),
+                |laptop| laptop.set_recipe_language("Français", 4).unwrap(),
+            ),
+            (
+                "the model, which nobody had set",
+                |phone| phone.set_recipe_language("Italiano", 1).unwrap(),
+                |laptop| laptop.set_recipe_model("claude-haiku-5-5", 4).unwrap(),
+            ),
+            (
+                "the language, where the phone had set a key of its own too",
+                |phone| {
+                    phone.set_recipe_language("Italiano", 1).unwrap();
+                    phone.set_recipe_key("sk-ant-api03-abcdefghij1234", 1).unwrap();
+                },
+                |laptop| laptop.set_recipe_language("Français", 4).unwrap(),
+            ),
+        ];
+        for (what, first, other) in others {
+            for phone_first in [true, false] {
+                let (mut server, mut phone, mut laptop) = met(first);
+                phone.set_recipe_key("", 3).unwrap();
+                assert!(!phone.recipe_settings().has_key, "{what}");
+                other(&mut laptop);
+                if phone_first {
+                    converge(&mut phone, &mut laptop, &mut server);
+                } else {
+                    converge(&mut laptop, &mut phone, &mut server);
+                }
+                for replica in [&phone, &laptop] {
+                    let settings = replica.recipe_settings();
+                    assert!(
+                        !settings.has_key && settings.key_ending.is_empty(),
+                        "{what}, the phone first: {phone_first}"
+                    );
+                    assert!(keys_kept(replica).is_empty(), "{what}, the phone first: {phone_first}");
+                    assert_ne!(settings.language, "English", "{what}");
+                }
+                assert_eq!(phone.recipe_settings(), laptop.recipe_settings(), "{what}");
+                // What the laptop set holds as well.
+                let settings = laptop.recipe_settings();
+                assert!(settings.language == "Français" || settings.model == "claude-haiku-5-5", "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_typed_while_another_device_forgets_the_old_one_is_kept() {
+        // The one way a key is there after it was forgotten: somebody
+        // typed one, on a device that had not heard of the forgetting.
+        for phone_first in [true, false] {
+            let (mut server, mut phone, mut laptop) = met(|phone| phone.set_recipe_language("Italiano", 1).unwrap());
+            phone.set_recipe_key("", 3).unwrap();
+            laptop.set_recipe_key("sk-ant-api03-anotherkey5678", 4).unwrap();
+            if phone_first {
+                converge(&mut phone, &mut laptop, &mut server);
+            } else {
+                converge(&mut laptop, &mut phone, &mut server);
+            }
+            for replica in [&phone, &laptop] {
+                assert_eq!(replica.recipe_settings().key_ending, "5678");
+                assert_eq!(keys_kept(replica), ["sk-ant-api03-anotherkey5678"]);
+                assert!(replica.live_items().all(|(_, content, _)| content.conflict_of.is_none()));
+            }
+            // Forgotten where both have it, it is gone from both.
+            laptop.set_recipe_key("", 5).unwrap();
+            converge(&mut laptop, &mut phone, &mut server);
+            for replica in [&phone, &laptop] {
+                assert!(!replica.recipe_settings().has_key && keys_kept(replica).is_empty());
+            }
+        }
     }
 
     #[test]

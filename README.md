@@ -321,8 +321,10 @@ key, the language (every recipe is written in it when it is read, whatever
 language it was in), and which model reads: Claude Opus, the default, which
 reads handwriting and guesses dishes best, Sonnet at about half the price,
 or Haiku at a small fraction of it. Set on two devices before they first
-synced, they are all kept (of two keys, the one typed first); and a key
-that is forgotten is in no item of the account any more.
+synced, they are all kept (of two keys, the one typed first). A key that
+is forgotten is in no item of the account any more, and stays forgotten
+whatever else another device sets meanwhile: only typing a key brings one
+back.
 
 Ingredients are kept as lines of an amount, a unit, a name and a note, with
 headings over groups of them, so a recipe can be shown for more or fewer

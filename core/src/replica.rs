@@ -942,12 +942,10 @@ impl Replica {
 /// The fields of an item of this kind of which the later value is the right
 /// one when both sides changed it. Each app says which are its own.
 fn later(kind: &str) -> &'static [&'static str] {
-    let tasks = crate::tasks::later(kind);
-    if tasks.is_empty() {
-        crate::books::later(kind)
-    } else {
-        tasks
-    }
+    [crate::tasks::later(kind), crate::books::later(kind), crate::recipes::later(kind)]
+        .into_iter()
+        .find(|fields| !fields.is_empty())
+        .unwrap_or_default()
 }
 
 /// Both sides edited: combine them if that takes no choosing.
