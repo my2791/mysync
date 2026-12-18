@@ -13,7 +13,6 @@ struct NoteEditorView: View {
     // What the fields show. The replica is what counts: every keystroke is
     // written to it, and so to disk, in the same call that changes these.
     @State private var title = ""
-    @State private var text = ""
     @State private var tags: [String] = []
     @State private var conflict = false
     @State private var showingHistory = false
@@ -39,10 +38,9 @@ struct NoteEditorView: View {
             tagRow
             if !linkedFrom.isEmpty { backlinks }
             Divider()
-            MarkdownTextView(text: text, links: links, assistance: notes.settings.typingAssistance, find: find) { new in
-                // The sync works on another thread: it may have changed the
-                // note since `text` was shown. The core combines the two.
-                text = notes.typed(id, shown: text, typed: new)
+            MarkdownTextView(text: { notes.notes.first { $0.id == id }?.text },
+                             links: links, assistance: notes.settings.typingAssistance, find: find) { shown, new in
+                notes.typed(id, shown: shown, typed: new)
             }
         }
         // Lines stay short enough to read on a wide screen.
@@ -197,7 +195,6 @@ struct NoteEditorView: View {
     private func load() {
         guard let note = notes.note(id) else { return }
         title = note.ownTitle
-        text = note.text
         tags = note.tags
         conflict = note.conflictOf != nil
         linkedFrom = notes.linkingTo(id)

@@ -10,14 +10,14 @@ import UIKit
 /// quotes, which turn `---` into `—-` and so break tables and code.
 struct MarkdownTextView: UIViewRepresentable {
     /// What to show. It only replaces what is in the view where it differs.
-    let text: String
+    let text: () -> String?
     var links = NoteLinks()
     /// Whether the keyboard may check spelling, correct and capitalise.
     var assistance = true
     /// Lets the screen around the editor open the search within the note.
     var find: NoteFind?
     /// Called at once for every change the user makes.
-    let changed: (String) -> Void
+    let changed: (String, String) -> String
 
     func makeCoordinator() -> Coordinator {
         Coordinator(links: links, changed: changed)
@@ -59,13 +59,14 @@ struct MarkdownTextView: UIViewRepresentable {
             // The keyboard only takes these up when it is shown anew.
             view.reloadInputViews()
         }
-        context.coordinator.show(text)
+        // Read at render time. A queued update may predate the last key.
+        if let latest = text() { context.coordinator.show(latest) }
         // The other notes' titles may have changed.
         context.coordinator.drawLinks()
     }
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, NSTextStorageDelegate {
-        var changed: (String) -> Void
+        var changed: (String, String) -> String
         var links: NoteLinks
         private weak var view: UITextView?
         private weak var pane: EditorPane?
@@ -82,11 +83,11 @@ struct MarkdownTextView: UIViewRepresentable {
         private var dismissed: Int?
         /// The tables in the text, as the core laid them out at the last change.
         private var tables: [TextTable] = []
-        private var sent: String?
+        private var buffer = NoteEditorBuffer()
         /// Whether a look at what the find bar may have replaced is on its way.
         private var checking = false
 
-        init(links: NoteLinks, changed: @escaping (String) -> Void) {
+        init(links: NoteLinks, changed: @escaping (String, String) -> String) {
             self.links = links
             self.changed = changed
         }
@@ -172,7 +173,7 @@ struct MarkdownTextView: UIViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.checking = false
-                guard let view = self.view, view.markedTextRange == nil, self.plain() != self.sent else { return }
+                guard let view = self.view, view.markedTextRange == nil, self.plain() != self.buffer.shown else { return }
                 self.textViewDidChange(view)
             }
         }
@@ -182,7 +183,7 @@ struct MarkdownTextView: UIViewRepresentable {
         func show(_ text: String) {
             guard let view else { return }
             let current = plain()
-            if current == text { return }
+            guard view.markedTextRange == nil, buffer.display(text, over: current) else { return }
             let (old, new) = (current as NSString, text as NSString)
             var start = 0
             let limit = min(old.length, new.length)
@@ -217,7 +218,6 @@ struct MarkdownTextView: UIViewRepresentable {
             view.selectedRange = NSRange(location: cursor, length: 0)
             // What could be undone no longer fits the text.
             view.undoManager?.removeAllActions()
-            sent = text
             linkify()
             restyle()
         }
@@ -309,9 +309,10 @@ struct MarkdownTextView: UIViewRepresentable {
             // A link typed or pasted in full becomes one shown by title.
             if view.markedTextRange == nil { linkify() }
             let text = plain()
-            if text != sent {
-                sent = text
-                changed(text)
+            if let shown = buffer.edited(to: text) {
+                let saved = changed(shown, text)
+                // Include any lines merged by the core before the next key.
+                if saved != text { show(saved) }
             }
             restyle()
         }
