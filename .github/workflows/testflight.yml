@@ -15,8 +15,8 @@ on:
       app:
         description: Which app
         type: choice
-        default: all seven
-        options: [all seven, Mysync, Myvault, Mytasks, Mycontacts, Myrepos, Myfiles, Mybooks]
+        default: all eight
+        options: [all eight, Mysync, Myvault, Mytasks, Mycontacts, Myrepos, Myfiles, Mybooks, Myrecipes]
 
 permissions:
   contents: read
@@ -64,7 +64,7 @@ jobs:
           # run's goes when it ends, whether it passed or not.
           trap 'ruby scripts/asc-revoke-ci-certs.rb || true; rm -f "$ASC_KEY_PATH"' EXIT
           ruby scripts/asc-revoke-ci-certs.rb
-          if [ "$APP" = "all seven" ]; then
+          if [ "$APP" = "all eight" ]; then
             sh scripts/testflight.sh upload
           else
             sh scripts/testflight.sh upload "$APP"

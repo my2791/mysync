@@ -2,7 +2,7 @@
 
 import { SignIn, browser_name, check, register_request, registration_open, registration_request } from './core/mysync_core.js'
 import { core, send } from './api.js'
-import { deleteRecords, forgetBookOrders, forgetRepoCache, forgetSynced, loadSession, saveSession, setUnsent, unsentIn } from './storage.js'
+import { deleteRecords, forgetBookOrders, forgetRecipeOrders, forgetRepoCache, forgetSynced, loadSession, saveSession, setUnsent, unsentIn } from './storage.js'
 
 // Stretching the password takes a second or two and blocks the page while it
 // runs; this lets a "working" message appear first.
@@ -102,7 +102,7 @@ export async function endDevice(link, id) {
 const endSession = (link) => send(link.logout_request())
 
 // Signing out is of the whole site: every app's records go with it.
-const APPS = { mysync: 'notes', myvault: 'logins', mytasks: 'tasks', mycontacts: 'contacts', mybooks: 'books', myrepos: 'repository accounts', myfiles: 'files' }
+const APPS = { mysync: 'notes', myvault: 'logins', mytasks: 'tasks', mycontacts: 'contacts', mybooks: 'books', myrecipes: 'recipes', myrepos: 'repository accounts', myfiles: 'files' }
 
 /** Asks before signing out when changes would be lost with it; false when the answer is no. */
 export function maySignOut() {
@@ -123,6 +123,7 @@ export async function signOut(session, link) {
   saveSession({ server: session.server, username: session.username })
   forgetRepoCache()
   forgetBookOrders()
+  forgetRecipeOrders()
   // Start every deletion before yielding in case the sign-out tab closes.
   const removals = Object.keys(APPS).map((app) => {
     setUnsent(app, 0)

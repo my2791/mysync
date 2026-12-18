@@ -9,6 +9,7 @@ import {
 } from '../core/mysync_core.js'
 import { core } from '../api.js'
 import { Files } from '../files/files.js'
+import { small } from '../picture.js'
 import { Synced } from '../sync.js'
 import { today } from '../tasks/tasks.js'
 
@@ -46,31 +47,6 @@ export const coverOf = (picture) => small(picture, book_cover_side(), book_cover
 
 /** The small picture of a photo, the one a grid shows: made the same way, smaller. */
 const thumbOf = (picture) => small(picture, book_thumb_side(), book_thumb_limit(), 'a grid')
-
-async function small(picture, side, limit, what) {
-  let bitmap
-  try {
-    // As the camera held it: a phone's photo says which way is up beside the picture.
-    bitmap = await createImageBitmap(picture, { imageOrientation: 'from-image' })
-  } catch {
-    throw new Error('That file is not a picture this browser can read.')
-  }
-  const scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height))
-  const canvas = document.createElement('canvas')
-  canvas.width = Math.max(1, Math.round(bitmap.width * scale))
-  canvas.height = Math.max(1, Math.round(bitmap.height * scale))
-  const context = canvas.getContext('2d')
-  // A JPEG has no see-through parts: what was, is white.
-  context.fillStyle = '#fff'
-  context.fillRect(0, 0, canvas.width, canvas.height)
-  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-  bitmap.close?.()
-  for (const quality of [0.82, 0.7, 0.55, 0.4, 0.25]) {
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality))
-    if (blob && blob.size <= limit) return new Uint8Array(await blob.arrayBuffer())
-  }
-  throw new Error(`That picture cannot be made small enough for ${what}.`)
-}
 
 /** A cover's bytes as an address a page can show. */
 export function coverUrl(bytes) {

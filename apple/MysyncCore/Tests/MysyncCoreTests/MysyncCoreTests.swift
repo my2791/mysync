@@ -64,6 +64,61 @@ final class MysyncCoreTests: XCTestCase {
         XCTAssertThrowsError(try registerRequest(server: "http://sync.local", username: "ada", password: "correct horse battery"))
     }
 
+    /// A recipe is read by Claude: the core writes what is asked and reads
+    /// what comes back, and an app only carries it. Here the answer is made up.
+    func testARecipeIsReadAndKept() throws {
+        let replica = try Replica(masterKey: Data(repeating: 7, count: 32).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: ""), records: [])
+        // Without a key nothing can be asked.
+        XCTAssertThrowsError(try replica.scanRecipeRequest(source: .text, text: "Lentil soup", pictures: []))
+        try replica.setRecipeKey(key: "sk-ant-test-1234", now: 1)
+        try replica.setRecipeLanguage(language: "English", now: 1)
+        let settings = replica.recipeSettings()
+        XCTAssertTrue(settings.hasKey)
+        XCTAssertEqual(settings.keyEnding, "1234")
+        XCTAssertTrue(recipeModels().contains { $0.id == settings.model })
+
+        let request = try replica.scanRecipeRequest(
+            source: .paper, text: "My aunt’s handwriting", pictures: [RecipePicture(mime: "image/jpeg", bytes: Data([0xFF, 0xD8, 0xFF, 0xE0]))]
+        )
+        XCTAssertEqual(request.url, "https://api.anthropic.com/v1/messages")
+        XCTAssertEqual(request.headers.first { $0.name == "x-api-key" }?.value, "sk-ant-test-1234")
+        // Only a web page says that it is one.
+        XCTAssertNil(request.headers.first { $0.name == "anthropic-dangerous-direct-browser-access" })
+        XCTAssertFalse(request.body.contains("sk-ant-test-1234"))
+
+        let written: [String: Any] = [
+            "found": true, "problem": "", "title": "Lentil soup", "source": "", "servings": 4, "prep_minutes": 10, "cook_minutes": 25,
+            "ingredients": [["group": "", "amount": "250", "unit": "g", "name": "red lentils", "note": "rinsed"]],
+            "steps": ["Rinse the lentils.", "Simmer everything."], "notes": "", "tags": ["soup"],
+            "nutrition": ["kcal": 310, "protein_g": 18, "carbs_g": 42, "fat_g": 6], "unclear": ["How much salt"],
+        ]
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: written), as: UTF8.self)
+        let answer: [String: Any] = ["model": settings.model, "stop_reason": "end_turn", "content": [["type": "text", "text": text]]]
+        let response = Response(status: 200, body: String(decoding: try JSONSerialization.data(withJSONObject: answer), as: UTF8.self))
+        guard case let .done(scanned) = try readRecipeScan(request: request, response: response) else { return XCTFail("not read") }
+        XCTAssertEqual(scanned.typed.title, "Lentil soup")
+        XCTAssertEqual(scanned.unclear, ["How much salt"])
+        XCTAssertEqual(scanned.typed.nutrition?.estimated, true)
+
+        var typed = scanned.typed
+        typed.origin = .paper
+        let id = try replica.saveRecipe(id: nil, typed: typed, now: 2)
+        let recipe = try XCTUnwrap(replica.recipe(id: id))
+        XCTAssertEqual(recipe.origin, .paper)
+        XCTAssertEqual(recipe.totalMinutes, 35)
+        // For six what was written for four.
+        XCTAssertEqual(try replica.recipeIngredients(id: id, servings: 6).first?.amount, "375")
+        XCTAssertEqual(try replica.listRecipes(listing: RecipeListing(tag: "soup", text: "lentil", queryJson: nil, sort: .title, descending: false)).map(\.id), [id])
+        XCTAssertFalse(replica.exportRecipesJson().contains("sk-ant-test-1234"))
+
+        // An answer that is none says why, in words.
+        XCTAssertThrowsError(try readRecipeScan(request: request, response: Response(status: 401, body: ""))) { error in
+            guard case let MysyncError.Failed(_, message, _, _, _) = error else { return XCTFail("\(error)") }
+            XCTAssertTrue(message.contains("API key"), message)
+        }
+    }
+
     /// The whole life of an account, against a real server: set
     /// MYSYNC_TEST_SERVER to the address of one that takes new accounts.
     func testTwoDevicesAgainstARealServer() async throws {

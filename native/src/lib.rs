@@ -10,7 +10,8 @@
 //! [`Request`] to the server and brings the [`Response`] back.
 
 use mysync_core::{
-    books, client, contacts, crypto, import, notes, passkeys, repo_update, reports, repos, tables, tasks, vault,
+    books, client, contacts, crypto, import, notes, passkeys, recipes, repo_update, reports, repos, tables, tasks,
+    vault,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -215,6 +216,8 @@ pub struct SyncOutcome {
     pub contact_notice: String,
     /// The same for the books.
     pub book_notice: String,
+    /// The same for the recipes.
+    pub recipe_notice: String,
 }
 
 impl From<mysync_core::SyncOutcome> for SyncOutcome {
@@ -233,6 +236,7 @@ impl From<mysync_core::SyncOutcome> for SyncOutcome {
             task_notice: outcome.task_notice,
             contact_notice: outcome.contact_notice,
             book_notice: outcome.book_notice,
+            recipe_notice: outcome.recipe_notice,
         }
     }
 }
@@ -1435,6 +1439,539 @@ pub fn book_photo_limit() -> u64 {
     books::PHOTO_LIMIT
 }
 
+// ---- The recipes ----
+
+/// Where a recipe came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum RecipeOrigin {
+    /// Typed in.
+    Typed,
+    /// Read from a photo of a page or a card.
+    Paper,
+    /// Made up from a photo of the finished dish: a suggestion.
+    Dish,
+    /// Read from pasted text.
+    Text,
+    /// Read from a page on the web.
+    Link,
+}
+
+impl From<recipes::Origin> for RecipeOrigin {
+    fn from(origin: recipes::Origin) -> RecipeOrigin {
+        match origin {
+            recipes::Origin::Typed => RecipeOrigin::Typed,
+            recipes::Origin::Paper => RecipeOrigin::Paper,
+            recipes::Origin::Dish => RecipeOrigin::Dish,
+            recipes::Origin::Text => RecipeOrigin::Text,
+            recipes::Origin::Link => RecipeOrigin::Link,
+        }
+    }
+}
+
+impl From<RecipeOrigin> for recipes::Origin {
+    fn from(origin: RecipeOrigin) -> recipes::Origin {
+        match origin {
+            RecipeOrigin::Typed => recipes::Origin::Typed,
+            RecipeOrigin::Paper => recipes::Origin::Paper,
+            RecipeOrigin::Dish => recipes::Origin::Dish,
+            RecipeOrigin::Text => recipes::Origin::Text,
+            RecipeOrigin::Link => recipes::Origin::Link,
+        }
+    }
+}
+
+/// One line of what goes into a dish, or a heading over the lines after it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct RecipeIngredient {
+    /// Tells it from the recipe's other lines; empty for a new one.
+    pub id: String,
+    /// A heading, "For the dough", and no ingredient: `name` is its words.
+    pub heading: bool,
+    /// How much, as written: "250", "1/2", "2-3". Empty for "some".
+    pub amount: String,
+    /// "g", "cups", "tbsp"; empty for things that are counted.
+    pub unit: String,
+    pub name: String,
+    /// What else is said of it: "finely chopped".
+    pub note: String,
+}
+
+impl From<recipes::Ingredient> for RecipeIngredient {
+    fn from(line: recipes::Ingredient) -> RecipeIngredient {
+        RecipeIngredient {
+            id: line.id,
+            heading: line.heading,
+            amount: line.amount,
+            unit: line.unit,
+            name: line.name,
+            note: line.note,
+        }
+    }
+}
+
+impl From<RecipeIngredient> for recipes::Ingredient {
+    fn from(line: RecipeIngredient) -> recipes::Ingredient {
+        recipes::Ingredient {
+            id: line.id,
+            heading: line.heading,
+            amount: line.amount,
+            unit: line.unit,
+            name: line.name,
+            note: line.note,
+        }
+    }
+}
+
+fn recipe_lines(lines: Vec<recipes::Ingredient>) -> Vec<RecipeIngredient> {
+    lines.into_iter().map(RecipeIngredient::from).collect()
+}
+
+/// What a serving holds, as far as anyone knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct RecipeNutrition {
+    pub kcal: u32,
+    /// Grams of protein, of carbohydrates and of fat.
+    pub protein: u32,
+    pub carbs: u32,
+    pub fat: u32,
+    /// Worked out by the model from the ingredients, not measured.
+    pub estimated: bool,
+}
+
+impl From<recipes::Nutrition> for RecipeNutrition {
+    fn from(said: recipes::Nutrition) -> RecipeNutrition {
+        RecipeNutrition {
+            kcal: said.kcal,
+            protein: said.protein,
+            carbs: said.carbs,
+            fat: said.fat,
+            estimated: said.estimated,
+        }
+    }
+}
+
+impl From<RecipeNutrition> for recipes::Nutrition {
+    fn from(said: RecipeNutrition) -> recipes::Nutrition {
+        recipes::Nutrition {
+            kcal: said.kcal,
+            protein: said.protein,
+            carbs: said.carbs,
+            fat: said.fat,
+            estimated: said.estimated,
+        }
+    }
+}
+
+/// One recipe.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct Recipe {
+    pub id: String,
+    pub title: String,
+    /// Where it is from: a book, a person, the address of a page.
+    pub source: String,
+    /// How many it feeds as written, if that is said.
+    pub servings: Option<u32>,
+    /// Minutes of getting ready, of cooking, and of both together.
+    pub prep_minutes: Option<u32>,
+    pub cook_minutes: Option<u32>,
+    pub total_minutes: Option<u32>,
+    pub ingredients: Vec<RecipeIngredient>,
+    /// What to do, one step after the other.
+    pub steps: Vec<String>,
+    pub notes: String,
+    pub tags: Vec<String>,
+    /// What a serving holds, where that is said.
+    pub nutrition: Option<RecipeNutrition>,
+    pub origin: RecipeOrigin,
+    /// The id of the photo shown for it; empty when it has none.
+    pub picture: String,
+    /// How many photos are kept with it.
+    pub photos: u32,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// Set on the copy made when two devices changed the same recipe.
+    pub conflict_of: Option<String>,
+    /// Not yet on the server.
+    pub unsent: bool,
+    /// When it went to the bin, if it is there.
+    pub trashed_at: Option<i64>,
+}
+
+impl From<recipes::Recipe> for Recipe {
+    fn from(recipe: recipes::Recipe) -> Recipe {
+        Recipe {
+            id: recipe.id,
+            title: recipe.title,
+            source: recipe.source,
+            servings: recipe.servings,
+            prep_minutes: recipe.prep_minutes,
+            cook_minutes: recipe.cook_minutes,
+            total_minutes: recipe.total_minutes,
+            ingredients: recipe_lines(recipe.ingredients),
+            steps: recipe.steps,
+            notes: recipe.notes,
+            tags: recipe.tags,
+            nutrition: recipe.nutrition.map(RecipeNutrition::from),
+            origin: recipe.origin.into(),
+            picture: recipe.picture,
+            photos: recipe.photos as u32,
+            created_at: recipe.created_at,
+            updated_at: recipe.updated_at,
+            conflict_of: recipe.conflict_of,
+            unsent: recipe.unsent,
+            trashed_at: recipe.trashed_at,
+        }
+    }
+}
+
+fn all_recipes(recipes: Vec<recipes::Recipe>) -> Vec<Recipe> {
+    recipes.into_iter().map(Recipe::from).collect()
+}
+
+/// What a person fills in for a recipe.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct TypedRecipe {
+    pub title: String,
+    pub source: String,
+    /// How many it feeds; none when that is not said.
+    pub servings: Option<u32>,
+    pub prep_minutes: Option<u32>,
+    pub cook_minutes: Option<u32>,
+    pub ingredients: Vec<RecipeIngredient>,
+    pub steps: Vec<String>,
+    pub notes: String,
+    pub tags: Vec<String>,
+    pub nutrition: Option<RecipeNutrition>,
+    /// Where it came from. Said once, when the recipe is made: a recipe
+    /// that is there keeps its own.
+    pub origin: Option<RecipeOrigin>,
+    /// The fields the form left as it found them, by name ("title",
+    /// "prepMinutes"): in a recipe that is there already they stay as they
+    /// are now, whatever another device made of them while the form was open.
+    pub untouched: Vec<String>,
+}
+
+impl From<TypedRecipe> for recipes::Typed {
+    fn from(typed: TypedRecipe) -> recipes::Typed {
+        recipes::Typed {
+            title: typed.title,
+            source: typed.source,
+            servings: typed.servings,
+            prep_minutes: typed.prep_minutes,
+            cook_minutes: typed.cook_minutes,
+            ingredients: typed.ingredients.into_iter().map(recipes::Ingredient::from).collect(),
+            steps: typed.steps,
+            notes: typed.notes,
+            tags: typed.tags,
+            nutrition: typed.nutrition.map(recipes::Nutrition::from),
+            origin: typed.origin.map(recipes::Origin::from),
+            untouched: typed.untouched,
+        }
+    }
+}
+
+impl From<recipes::Typed> for TypedRecipe {
+    fn from(typed: recipes::Typed) -> TypedRecipe {
+        TypedRecipe {
+            title: typed.title,
+            source: typed.source,
+            servings: typed.servings,
+            prep_minutes: typed.prep_minutes,
+            cook_minutes: typed.cook_minutes,
+            ingredients: recipe_lines(typed.ingredients),
+            steps: typed.steps,
+            notes: typed.notes,
+            tags: typed.tags,
+            nutrition: typed.nutrition.map(RecipeNutrition::from),
+            origin: typed.origin.map(RecipeOrigin::from),
+            untouched: typed.untouched,
+        }
+    }
+}
+
+/// How many recipes there are, and what else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct RecipeCounts {
+    /// The recipes that are not in the bin.
+    pub recipes: u32,
+    /// Their photos.
+    pub photos: u32,
+    /// The recipes in the bin.
+    pub binned: u32,
+}
+
+/// A tag, and how many recipes carry it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct RecipeTag {
+    pub tag: String,
+    pub count: u32,
+}
+
+/// The order recipes are listed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum RecipeSort {
+    Title,
+    /// By when the recipe was added.
+    Added,
+    /// By how long it takes, getting ready and cooking together.
+    Time,
+    /// By what a serving holds.
+    Calories,
+}
+
+impl From<recipes::Sort> for RecipeSort {
+    fn from(sort: recipes::Sort) -> RecipeSort {
+        match sort {
+            recipes::Sort::Title => RecipeSort::Title,
+            recipes::Sort::Added => RecipeSort::Added,
+            recipes::Sort::Time => RecipeSort::Time,
+            recipes::Sort::Calories => RecipeSort::Calories,
+        }
+    }
+}
+
+impl From<RecipeSort> for recipes::Sort {
+    fn from(sort: RecipeSort) -> recipes::Sort {
+        match sort {
+            RecipeSort::Title => recipes::Sort::Title,
+            RecipeSort::Added => recipes::Sort::Added,
+            RecipeSort::Time => recipes::Sort::Time,
+            RecipeSort::Calories => recipes::Sort::Calories,
+        }
+    }
+}
+
+/// Which recipes to list, and in which order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct RecipeListing {
+    /// Those that carry this tag; empty for any.
+    pub tag: String,
+    /// Those with every word of this somewhere in them.
+    pub text: String,
+    /// Those a search finds, as the search builder writes it.
+    pub query_json: Option<String>,
+    pub sort: RecipeSort,
+    /// The other way round: Z to A, the longest first.
+    pub descending: bool,
+}
+
+/// A saved search of the recipes. `query_json` is missing when what was
+/// stored cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct RecipeView {
+    pub id: String,
+    pub name: String,
+    pub query_json: Option<String>,
+    /// The search in words.
+    pub description: String,
+    /// How many recipes it finds.
+    pub count: u32,
+    /// The order its recipes are shown in.
+    pub sort: RecipeSort,
+    pub descending: bool,
+}
+
+fn recipe_query(json: &str) -> Result<recipes::Query> {
+    recipes::Query::parse(json).ok_or_else(|| invalid("not a search"))
+}
+
+/// A search of the recipes in words, and whether it says anything yet.
+#[uniffi::export]
+pub fn describe_recipe_query(query_json: String) -> Result<QueryInfo> {
+    let query = recipe_query(&query_json)?;
+    Ok(QueryInfo { description: query.describe(), blank: query.is_blank() })
+}
+
+/// What a photo of a recipe shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum RecipePhotoRole {
+    /// The dish, or anything else.
+    Dish,
+    /// The page or the card the recipe was read from.
+    Page,
+}
+
+/// A photo kept with a recipe. Its small picture and the photo itself are
+/// asked for by its id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct RecipePhoto {
+    pub id: String,
+    /// The id of the recipe it belongs to.
+    pub recipe: String,
+    pub recipe_title: String,
+    pub role: RecipePhotoRole,
+    /// "image/jpeg", "image/heic": what the photo is, as it was taken.
+    pub mime: String,
+    /// How much it weighs, in bytes.
+    pub size: u64,
+    /// When it was added.
+    pub created_at: i64,
+    /// Not yet on the server.
+    pub unsent: bool,
+}
+
+impl From<recipes::Photo> for RecipePhoto {
+    fn from(photo: recipes::Photo) -> RecipePhoto {
+        RecipePhoto {
+            id: photo.id,
+            recipe: photo.recipe,
+            recipe_title: photo.recipe_title,
+            role: match photo.role {
+                recipes::Role::Dish => RecipePhotoRole::Dish,
+                recipes::Role::Page => RecipePhotoRole::Page,
+            },
+            mime: photo.mime,
+            size: photo.size,
+            created_at: photo.created_at,
+            unsent: photo.unsent,
+        }
+    }
+}
+
+/// A model recipes can be read by.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct RecipeModel {
+    /// What the provider knows it by.
+    pub id: String,
+    /// What it is called.
+    pub name: String,
+}
+
+/// The models a recipe can be read by, the most able first.
+#[uniffi::export]
+pub fn recipe_models() -> Vec<RecipeModel> {
+    recipes::MODELS.iter().map(|(id, name)| RecipeModel { id: (*id).into(), name: (*name).into() }).collect()
+}
+
+/// The account's settings for recipes, the same on every device.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct RecipeSettings {
+    /// The language every recipe that is read is written down in.
+    pub language: String,
+    /// The model that reads: one of [`recipe_models`].
+    pub model: String,
+    /// Whether a key is kept. The key itself is not handed out.
+    pub has_key: bool,
+    /// How the key ends, to tell it from another. Empty without one.
+    pub key_ending: String,
+}
+
+/// A picture for the model to read: a JPEG, PNG, WebP or GIF the app has
+/// made no larger than [`recipe_picture_side`] and [`recipe_picture_limit`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RecipePicture {
+    /// "image/jpeg", "image/png", "image/webp" or "image/gif".
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// One header of a [`ModelRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ModelHeader {
+    pub name: String,
+    pub value: String,
+}
+
+/// What to send to the model's provider: a POST of `body` to `url`, with
+/// these headers. It holds the account's key and is for that address
+/// alone: it is not to be written down or shown.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ModelRequest {
+    pub url: String,
+    pub headers: Vec<ModelHeader>,
+    /// JSON.
+    pub body: String,
+    /// What was handed over. Not sent: the answer is read by it.
+    pub source: RecipeOrigin,
+}
+
+impl From<recipes::ModelRequest> for ModelRequest {
+    fn from(request: recipes::ModelRequest) -> ModelRequest {
+        ModelRequest {
+            url: request.url,
+            headers: request
+                .headers
+                .into_iter()
+                .map(|header| ModelHeader { name: header.name, value: header.value })
+                .collect(),
+            body: request.body,
+            source: request.source.into(),
+        }
+    }
+}
+
+impl From<ModelRequest> for recipes::ModelRequest {
+    fn from(request: ModelRequest) -> recipes::ModelRequest {
+        recipes::ModelRequest {
+            url: request.url,
+            headers: request
+                .headers
+                .into_iter()
+                .map(|header| recipes::scan::Header { name: header.name, value: header.value })
+                .collect(),
+            body: request.body,
+            source: request.source.into(),
+        }
+    }
+}
+
+/// A recipe as it was read: what goes into the form.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ScannedRecipe {
+    pub typed: TypedRecipe,
+    /// What could not be read for certain, each in a few words.
+    pub unclear: Vec<String>,
+    /// The model that read it.
+    pub model: String,
+}
+
+/// What the provider's answer comes to.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum RecipeScanStep {
+    /// The recipe, for the form.
+    Done { scanned: ScannedRecipe },
+    /// The provider paused: send this, and read its answer the same way.
+    More { request: ModelRequest },
+}
+
+/// Reads the answer to [`Replica::scan_recipe_request`], or to the request
+/// an earlier answer asked for. Fails, with the reason in words fit to
+/// show, when there is no recipe.
+#[uniffi::export]
+pub fn read_recipe_scan(request: ModelRequest, response: Response) -> Result<RecipeScanStep> {
+    Ok(match recipes::read_scan(&request.into(), &response.into())? {
+        recipes::ScanStep::Done(scanned) => RecipeScanStep::Done {
+            scanned: ScannedRecipe { typed: scanned.typed.into(), unclear: scanned.unclear, model: scanned.model },
+        },
+        recipes::ScanStep::More(request) => RecipeScanStep::More { request: request.into() },
+    })
+}
+
+/// The longer side of a picture as the model reads it, in pixels: a
+/// larger one is made smaller before it is sent.
+#[uniffi::export]
+pub fn recipe_picture_side() -> u32 {
+    recipes::scan::PICTURE_SIDE
+}
+
+/// The most a picture to read may weigh, in bytes.
+#[uniffi::export]
+pub fn recipe_picture_limit() -> u32 {
+    recipes::scan::PICTURE_LIMIT as u32
+}
+
+/// How many pictures are read at once at most.
+#[uniffi::export]
+pub fn recipe_scan_pages() -> u32 {
+    recipes::scan::PAGES as u32
+}
+
+/// The longest text that is read, in characters.
+#[uniffi::export]
+pub fn recipe_scan_text_limit() -> u32 {
+    recipes::scan::TEXT_LIMIT as u32
+}
+
 /// What a task's rhythm is counted in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum RepeatUnit {
@@ -2551,6 +3088,214 @@ impl Replica {
     /// and its quotes. Nothing in it is encrypted.
     pub fn export_books_json(&self) -> String {
         lock(&self.0).export_books_json()
+    }
+
+    // ---- The recipes ----
+
+    pub fn recipe(&self, id: String) -> Option<Recipe> {
+        lock(&self.0).recipe(&id).map(Recipe::from)
+    }
+
+    /// The recipes that are not in the bin and fit the listing, in its order.
+    pub fn list_recipes(&self, listing: RecipeListing) -> Result<Vec<Recipe>> {
+        let listing = recipes::Listing {
+            tag: listing.tag,
+            text: listing.text,
+            query: listing.query_json.as_deref().map(recipe_query).transpose()?,
+            sort: listing.sort.into(),
+            descending: listing.descending,
+        };
+        Ok(all_recipes(lock(&self.0).list_recipes(&listing)))
+    }
+
+    /// The recipes in the bin, the last one put there first.
+    pub fn recipe_bin(&self) -> Vec<Recipe> {
+        all_recipes(lock(&self.0).recipe_bin())
+    }
+
+    pub fn recipe_counts(&self) -> RecipeCounts {
+        let counts = lock(&self.0).recipe_counts();
+        RecipeCounts { recipes: counts.recipes as u32, photos: counts.photos as u32, binned: counts.binned as u32 }
+    }
+
+    /// The tags the recipes carry, by name, each with how many carry it.
+    pub fn recipe_tags(&self) -> Vec<RecipeTag> {
+        let tags = lock(&self.0).recipe_tags();
+        tags.into_iter().map(|tag| RecipeTag { tag: tag.tag, count: tag.count as u32 }).collect()
+    }
+
+    /// Stores what was filled in: a new recipe when `id` is missing,
+    /// otherwise that recipe changed. Gives back the recipe's id.
+    pub fn save_recipe(&self, id: Option<String>, typed: TypedRecipe, now: i64) -> Result<String> {
+        Ok(lock(&self.0).save_recipe(id.as_deref(), &typed.into(), now)?)
+    }
+
+    /// A recipe's ingredients with their amounts for so many servings.
+    pub fn recipe_ingredients(&self, id: String, servings: u32) -> Result<Vec<RecipeIngredient>> {
+        Ok(recipe_lines(lock(&self.0).recipe_ingredients(&id, servings)?))
+    }
+
+    /// Says which of a recipe's photos is shown for it.
+    pub fn set_recipe_picture(&self, id: String, photo: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).set_recipe_picture(&id, &photo, now)?)
+    }
+
+    pub fn trash_recipe(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).trash_recipe(&id, now)?)
+    }
+
+    pub fn restore_recipe(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).restore_recipe(&id, now)?)
+    }
+
+    /// Deletes what is in the recipes' bin for good; says how many recipes went.
+    pub fn empty_recipe_bin(&self, now: i64) -> Result<u32> {
+        Ok(lock(&self.0).empty_recipe_bin(now)? as u32)
+    }
+
+    /// Deletes for good the photos of recipes whose deletion this device
+    /// has seen the server take or hand out; says how many went. For
+    /// after a sync.
+    pub fn drop_lost_recipe_parts(&self, now: i64) -> Result<u32> {
+        Ok(lock(&self.0).drop_lost_recipe_parts(now)? as u32)
+    }
+
+    /// The saved searches of the recipes, by name.
+    pub fn recipe_views(&self) -> Vec<RecipeView> {
+        let views = lock(&self.0).recipe_views();
+        views
+            .into_iter()
+            .map(|view| RecipeView {
+                id: view.id,
+                name: view.name,
+                query_json: view.query.and_then(|query| serde_json::to_string(&query).ok()),
+                description: view.description,
+                count: view.count as u32,
+                sort: view.sort.into(),
+                descending: view.descending,
+            })
+            .collect()
+    }
+
+    /// Saves a search under a name, with the order its recipes are shown
+    /// in; a new view when `id` is missing, which needs a name and a
+    /// search. Of a view that is there already, what is missing here stays
+    /// as it is now. Gives back the view's id.
+    pub fn save_recipe_view(
+        &self,
+        id: Option<String>,
+        name: Option<String>,
+        query_json: Option<String>,
+        sort: Option<RecipeSort>,
+        descending: Option<bool>,
+        now: i64,
+    ) -> Result<String> {
+        let typed = recipes::TypedView { name, query: query_json, sort: sort.map(Into::into), descending };
+        Ok(lock(&self.0).save_recipe_view(id.as_deref(), &typed, now)?)
+    }
+
+    /// Deletes a view for good; the recipes it shows are not touched.
+    pub fn delete_recipe_view(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).delete_recipe_view(&id, now)?)
+    }
+
+    /// The photos kept with a recipe, in the order they were added.
+    pub fn recipe_photos_of(&self, recipe: String) -> Vec<RecipePhoto> {
+        lock(&self.0).recipe_photos_of(&recipe).into_iter().map(RecipePhoto::from).collect()
+    }
+
+    /// Every photo of a recipe that is not in the bin, the newest first.
+    pub fn recipe_photos(&self) -> Vec<RecipePhoto> {
+        lock(&self.0).recipe_photos().into_iter().map(RecipePhoto::from).collect()
+    }
+
+    /// The small picture of a photo: a JPEG, PNG or WebP.
+    pub fn recipe_photo_thumb(&self, id: String) -> Option<Vec<u8>> {
+        lock(&self.0).recipe_photo_thumb(&id).map(|thumb| thumb.bytes)
+    }
+
+    /// What [`FileDownload`] reads the photo itself with. It holds the
+    /// photo's key: it is not to leave the device.
+    pub fn recipe_photo_manifest(&self, id: String) -> Result<String> {
+        serde_json::to_string(&lock(&self.0).recipe_photo_manifest(&id)?).map_err(invalid)
+    }
+
+    /// Keeps a photo with a recipe: `manifest` is what [`FileUpload`] gave
+    /// once the photo's chunks were sent, `thumb` the small picture of it
+    /// the app made. Says which photo it is.
+    pub fn add_recipe_photo(
+        &self,
+        recipe: String,
+        manifest: String,
+        thumb: Vec<u8>,
+        role: RecipePhotoRole,
+        now: i64,
+    ) -> Result<String> {
+        let manifest: mysync_core::files::Manifest = serde_json::from_str(&manifest).map_err(invalid)?;
+        let role = match role {
+            RecipePhotoRole::Dish => recipes::Role::Dish,
+            RecipePhotoRole::Page => recipes::Role::Page,
+        };
+        Ok(lock(&self.0).add_recipe_photo(&recipe, &manifest, &thumb, role, now)?)
+    }
+
+    /// Deletes a photo for good. What the server keeps of it goes with
+    /// `file_removals`, once the deletion has synced.
+    pub fn delete_recipe_photo(&self, id: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).delete_recipe_photo(&id, now)?)
+    }
+
+    /// The account's settings for recipes. The key itself is not in them.
+    pub fn recipe_settings(&self) -> RecipeSettings {
+        let settings = lock(&self.0).recipe_settings();
+        RecipeSettings {
+            language: settings.language,
+            model: settings.model,
+            has_key: settings.has_key,
+            key_ending: settings.key_ending,
+        }
+    }
+
+    /// The language every recipe that is read is written down in.
+    pub fn set_recipe_language(&self, language: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).set_recipe_language(&language, now)?)
+    }
+
+    /// The model that reads: the id of one of [`recipe_models`].
+    pub fn set_recipe_model(&self, model: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).set_recipe_model(&model, now)?)
+    }
+
+    /// Keeps the key recipes are read with; an empty one forgets it.
+    pub fn set_recipe_key(&self, key: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).set_recipe_key(&key, now)?)
+    }
+
+    /// What to send to have a recipe read. `source` says what is handed
+    /// over: pages, a dish, text or a link; `text` is the pasted text, the
+    /// page's address, or a word about the pictures. Fails, with the
+    /// reason, when there is nothing to read or no key.
+    pub fn scan_recipe_request(
+        &self,
+        source: RecipeOrigin,
+        text: String,
+        pictures: Vec<RecipePicture>,
+    ) -> Result<ModelRequest> {
+        let scan = recipes::Scan {
+            source: source.into(),
+            pictures: pictures
+                .into_iter()
+                .map(|picture| recipes::Picture { mime: picture.mime, bytes: picture.bytes })
+                .collect(),
+            text,
+        };
+        Ok(lock(&self.0).scan_request(&scan, false)?.into())
+    }
+
+    /// Every recipe that is not in the bin, as JSON. Nothing in it is
+    /// encrypted; the photos and the key are not in it.
+    pub fn export_recipes_json(&self) -> String {
+        lock(&self.0).export_recipes_json()
     }
 
     // ---- The tasks ----
