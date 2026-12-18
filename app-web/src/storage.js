@@ -106,6 +106,24 @@ export function saveBookOrders(orders) {
 }
 export const forgetBookOrders = () => localStorage.removeItem(BOOK_ORDERS)
 
+// The same for the lists of recipes.
+const RECIPE_ORDERS = 'mysync.recipes.orders'
+export function loadRecipeOrders() {
+  try {
+    return JSON.parse(localStorage.getItem(RECIPE_ORDERS)) || {}
+  } catch {
+    return {}
+  }
+}
+export function saveRecipeOrders(orders) {
+  try {
+    localStorage.setItem(RECIPE_ORDERS, JSON.stringify(orders))
+  } catch {
+    // No room for it: the order holds until the page is closed.
+  }
+}
+export const forgetRecipeOrders = () => localStorage.removeItem(RECIPE_ORDERS)
+
 /** Calls `changed` when an app on another page of the site syncs. */
 export function watchSynced(changed) {
   addEventListener('storage', (event) => {
