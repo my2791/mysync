@@ -62,6 +62,8 @@ private struct Draft: Equatable {
     var year = ""
     var pages = ""
     var isbn = ""
+    /// The language it is written in, in the reader's own words.
+    var language = ""
     /// As typed, with commas between.
     var tags = ""
     var rating: UInt8?
@@ -73,7 +75,7 @@ private struct Draft: Equatable {
     init(_ book: Book) {
         title = book.title
         authors = book.authors.map { Name(text: $0) }
-        (publisher, year, isbn) = (book.publisher, book.year, book.isbn)
+        (publisher, year, isbn, language) = (book.publisher, book.year, book.isbn, book.language)
         pages = book.pages.map { String($0) } ?? ""
         tags = book.tags.joined(separator: ", ")
         (rating, notes) = (book.rating, book.notes)
@@ -84,7 +86,7 @@ private struct Draft: Equatable {
     init(_ found: FoundBook) {
         title = found.title
         authors = found.authors.map { Name(text: $0) }
-        (publisher, year, isbn) = (found.publisher, found.year, found.isbn)
+        (publisher, year, isbn, language) = (found.publisher, found.year, found.isbn, found.language)
         pages = found.pages.map { String($0) } ?? ""
     }
 
@@ -101,6 +103,7 @@ private struct Draft: Equatable {
             year: year,
             pages: UInt32(pages.trimmingCharacters(in: .whitespaces)),
             isbn: isbn,
+            language: language,
             tags: tagList,
             rating: rating,
             notes: notes,
@@ -295,7 +298,7 @@ struct BookForm: View {
         }
     }
 
-    /// Who brought it out, when, how long it is and its number.
+    /// Who brought it out, when, how long it is, its number and its language.
     private var factsSection: some View {
         Section {
             Field(label: "Publisher", prompt: "", text: $draft.publisher)
@@ -306,6 +309,8 @@ struct BookForm: View {
                 .keyboardType(.numberPad)
             Field(label: "ISBN", prompt: "10 or 13 digits", text: $draft.isbn)
                 .keyboardType(.numbersAndPunctuation)
+            Field(label: "Language", prompt: "English", text: $draft.language)
+                .textInputAutocapitalization(.words)
         }
     }
 

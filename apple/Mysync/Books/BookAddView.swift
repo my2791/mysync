@@ -146,6 +146,7 @@ private struct FoundRow: View {
     private var facts: String {
         var parts = [book.publisher, book.year].filter { !$0.isEmpty }
         if let pages = book.pages, pages > 0 { parts.append("\(pages) pages") }
+        if !book.language.isEmpty { parts.append(book.language) }
         return parts.joined(separator: " · ")
     }
 }

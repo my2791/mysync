@@ -140,12 +140,12 @@ pub fn totp_code(key: &str, now: f64) -> JsResult<Option<String>> {
     vault::totp_code(key, now as i64).map(|code| to_json(&code)).transpose()
 }
 
-/// The question to send to Open Library for what was typed: an ISBN, or
-/// some words of a title. Fails, with the reason, when nothing was typed or
-/// an ISBN has a wrong digit.
+/// The questions to send to Open Library for what was typed, an ISBN or
+/// some words of a title: a list of requests, one or two. Fails, with the
+/// reason, when nothing was typed or an ISBN has a wrong digit.
 #[wasm_bindgen]
-pub fn book_lookup_request(typed: &str) -> JsResult<String> {
-    to_json(&books::lookup_request(typed).map_err(|error| fail(error.into()))?)
+pub fn book_lookup_requests(typed: &str) -> JsResult<String> {
+    to_json(&books::lookup_requests(typed).map_err(|error| fail(error.into()))?)
 }
 
 /// The longer side of a cover as the app stores it, in pixels.
@@ -788,8 +788,8 @@ impl Replica {
     }
 
     /// Writes a book, a new one when `id` is empty; `typed_json` is
-    /// `{ title, authors, publisher, year, pages, isbn, tags, rating, notes,
-    /// readings: [{ id, start, finish, done }] }`, and without `readings`
+    /// `{ title, authors, publisher, year, pages, isbn, language, tags,
+    /// rating, notes, readings: [{ id, start, finish, done }] }`, and without `readings`
     /// they stay as they are. Says which book it is.
     pub fn save_book(&mut self, id: &str, typed_json: &str, now: f64) -> JsResult<String> {
         let typed: books::Typed = serde_json::from_str(typed_json)?;
@@ -890,11 +890,13 @@ impl Replica {
         Ok(self.0.remove_book_cover(book, now as i64)?)
     }
 
-    /// Reads Open Library's answer to `book_lookup_request`: `[{ title,
-    /// authors, publisher, year, pages, isbn, coverUrl, known }]`, `known`
-    /// being the id of a book here that is the same one.
-    pub fn read_book_lookup(&self, response: &str) -> JsResult<String> {
-        sent(self.0.read_book_lookup(&answer(response)?))
+    /// Reads Open Library's answers to `book_lookup_requests`, a list in the
+    /// order of the questions: `[{ title, authors, publisher, year, pages,
+    /// isbn, language, coverUrl, known }]`, `known` being the id of a book
+    /// here that is the same one.
+    pub fn read_book_lookup(&self, responses: &str) -> JsResult<String> {
+        let responses: Vec<client::Response> = serde_json::from_str(responses)?;
+        sent(self.0.read_book_lookup(&responses))
     }
 
     /// Every book that is not in the bin, as JSON. Nothing in it is encrypted.
