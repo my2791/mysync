@@ -56,8 +56,10 @@ final class BookQuery: Identifiable {
         return fields
     }
 
+    /// Written the same way every time, so that two of them can be compared.
     var json: String {
-        String(data: (try? JSONSerialization.data(withJSONObject: fields)) ?? Data(), encoding: .utf8) ?? "{}"
+        let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
+        return String(data: data ?? Data(), encoding: .utf8) ?? "{}"
     }
 }
 
@@ -78,15 +80,25 @@ struct BookSearchView: View {
     @State private var order: BookOrder
     @State private var problem = ""
     @State private var confirmingDelete = false
+    /// The view as the form found it, to tell what was changed here and
+    /// what another device changed since; and its search as the form
+    /// writes it.
+    @State private var opened: SavedBookView?
+    @State private var openedQuery: String
+    /// What was last said to have been changed on another device too.
+    @State private var warned = ""
 
     init(books: BooksModel, editing: String?, done: @escaping (String) -> Void) {
         self.books = books
         self.editing = editing
         self.done = done
         let view = editing.flatMap { books.view($0) }
-        _root = State(initialValue: BookQuery(text: view?.queryJson) ?? .group())
+        let root = BookQuery(text: view?.queryJson) ?? .group()
+        _root = State(initialValue: root)
         _name = State(initialValue: view?.name ?? "")
         _order = State(initialValue: view.map { BookOrder(sort: $0.sort, descending: $0.descending) } ?? BookOrder.remembered(for: "search"))
+        _opened = State(initialValue: view)
+        _openedQuery = State(initialValue: root.json)
     }
 
     private var info: QueryInfo? { try? describeBookQuery(queryJson: root.json) }
@@ -100,7 +112,7 @@ struct BookSearchView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 BookQueryGroup(
-                    node: root, parent: nil,
+                    node: root, parent: nil, depth: 0,
                     genres: books.genres.map(\.genre), tags: books.tags.map(\.tag),
                     revision: revision
                 ) { revision += 1 }
@@ -195,10 +207,28 @@ struct BookSearchView: View {
     }
 
     private func save() {
+        let name = name.trimmingCharacters(in: .whitespaces)
+        var said: (name: String?, query: String?, order: BookOrder?) = (name, root.json, order)
+        if let editing, let opened {
+            // Of a view that is there, only what was changed here is written:
+            // what another device made of the rest while the form was open stays.
+            let was = BookOrder(sort: opened.sort, descending: opened.descending)
+            said = (name == opened.name ? nil : name, root.json == openedQuery ? nil : root.json, order == was ? nil : order)
+            // What was changed here and there is said once before it is written over.
+            let now = books.view(editing)
+            let both = [
+                said.name != nil && now?.name != opened.name ? "the name" : nil,
+                said.query != nil && now?.queryJson != opened.queryJson ? "the search" : nil,
+                said.order != nil && now.map({ BookOrder(sort: $0.sort, descending: $0.descending) }) != was ? "the order" : nil,
+            ].compactMap { $0 }.joined(separator: ", ")
+            if !both.isEmpty && both != warned {
+                warned = both
+                problem = "Changed on another device while this form was open: \(both). Save again to keep what is here, or go back to keep what is there."
+                return
+            }
+        }
         do {
-            let saved = try books.saveView(
-                editing, name: name.trimmingCharacters(in: .whitespaces), queryJson: root.json, order: order
-            )
+            let saved = try books.saveView(editing, name: said.name, queryJson: said.query, order: said.order)
             problem = ""
             books.say("View saved.")
             done(saved)
@@ -228,6 +258,8 @@ private let shelves = [("want", BookStatus.want), ("reading", BookStatus.reading
 private struct BookQueryGroup: View {
     let node: BookQuery
     let parent: BookQuery?
+    /// How many groups down this one is; the outermost is at 0.
+    let depth: Int
     let genres: [String]
     let tags: [String]
     /// Only so that the form is drawn again after a change.
@@ -247,14 +279,20 @@ private struct BookQueryGroup: View {
             }
             ForEach(node.items) { item in
                 if item.isGroup {
-                    BookQueryGroup(node: item, parent: node, genres: genres, tags: tags, revision: revision, changed: changed)
+                    BookQueryGroup(
+                        node: item, parent: node, depth: depth + 1,
+                        genres: genres, tags: tags, revision: revision, changed: changed
+                    )
                 } else {
                     BookQueryLine(node: item, parent: node, genres: genres, tags: tags, revision: revision, changed: changed)
                 }
             }
             HStack(spacing: 16) {
                 Button { node.items.append(.condition()); changed() } label: { Label("Condition", systemImage: "plus") }
-                Button { node.items.append(.group()); changed() } label: { Label("Group", systemImage: "plus.rectangle.on.rectangle") }
+                // No deeper than a line in the new group would still be read.
+                if depth + 2 <= Int(bookQueryDepth()) {
+                    Button { node.items.append(.group()); changed() } label: { Label("Group", systemImage: "plus.rectangle.on.rectangle") }
+                }
             }
             .font(.subheadline.weight(.medium))
         }

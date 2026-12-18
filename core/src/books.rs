@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashMap};
 pub mod genres;
 mod search;
 
-pub use search::{Field, GenreCount, Listing, Query, SavedView, Sort};
+pub use search::{Field, GenreCount, Listing, Query, SavedView, Sort, TypedView, QUERY_DEPTH};
 
 const BOOK: &str = "book";
 const QUOTE: &str = "quote";
@@ -246,7 +246,8 @@ impl Book {
             pages: number(fields, "pages"),
             isbn: string("isbn"),
             language: string(LANGUAGE),
-            genres: strings(fields, GENRES),
+            // Two devices may each have given it the same genre, with their own capitals.
+            genres: genres::unique(strings(fields, GENRES)),
             tags: strings(fields, "tags"),
             status,
             rating: number(fields, "rating").and_then(|n| u8::try_from(n).ok()).filter(|n| *n <= 5),
@@ -281,6 +282,7 @@ impl Book {
             rating: self.rating,
             notes: self.notes.clone(),
             readings: Some(self.readings.clone()),
+            untouched: Vec::new(),
         }
     }
 
@@ -322,7 +324,16 @@ pub struct Typed {
     /// Every time it was read. Without them they stay as they are, so a
     /// form that does not show them does not lose them.
     pub readings: Option<Vec<Reading>>,
+    /// The fields the form left as it found them, by name ("title",
+    /// "genres"). In a book that is there already they stay as they are
+    /// now, whatever the form holds: what another device changed while
+    /// the form was open is not put back. A new book has no use for it.
+    pub untouched: Vec<String>,
 }
+
+/// What a form of a book can leave untouched.
+pub const TYPED_FIELDS: [&str; 11] =
+    ["title", "authors", "publisher", "year", "pages", "isbn", "language", "genres", "tags", "rating", "notes"];
 
 /// The digits of an ISBN as typed, hyphens and spaces left out: ten of
 /// them, the last of which may be an X, or thirteen.
@@ -392,10 +403,13 @@ fn tidy_readings(typed: &[Reading]) -> Result<Vec<Reading>> {
 }
 
 impl Typed {
-    /// Tidied, as it is stored: no spaces around, no empty entries, nothing twice.
-    fn tidy(&self) -> Result<Typed> {
+    /// Tidied, as it is stored: no spaces around, no empty entries, nothing
+    /// twice. The fields named in `untouched` are not looked at: they are
+    /// not written either.
+    fn tidy(&self, untouched: &[String]) -> Result<Typed> {
+        let touched = |name: &str| !untouched.iter().any(|field| field == name);
         let title = one_line(&self.title);
-        if title.is_empty() {
+        if touched("title") && title.is_empty() {
             return Err(Error::Refused("a book needs a title".into()));
         }
         let mut authors: Vec<String> = Vec::new();
@@ -411,24 +425,24 @@ impl Typed {
             }
         }
         let year = self.year.trim();
-        if !(year.len() <= 4 && year.bytes().all(|b| b.is_ascii_digit())) {
+        if touched("year") && !(year.len() <= 4 && year.bytes().all(|b| b.is_ascii_digit())) {
             return Err(Error::Refused("the year a book came out is written like 1998".into()));
         }
         let pages = self.pages.filter(|pages| *pages > 0);
-        if pages.is_some_and(|pages| pages > 99_999) {
+        if touched("pages") && pages.is_some_and(|pages| pages > 99_999) {
             return Err(Error::Refused("a book has fewer than 100,000 pages".into()));
         }
-        let isbn = if self.isbn.trim().is_empty() {
+        let isbn = if !touched("isbn") || self.isbn.trim().is_empty() {
             String::new()
         } else {
             isbn_of(&self.isbn).ok_or_else(|| Error::Refused("an ISBN has 10 or 13 digits".into()))?
         };
         let language = one_line(&self.language);
-        if language.chars().count() > LANGUAGE_LENGTH {
+        if touched("language") && language.chars().count() > LANGUAGE_LENGTH {
             return Err(Error::Refused(format!("a language is named in {LANGUAGE_LENGTH} letters at most")));
         }
         let rating = self.rating.filter(|stars| *stars > 0);
-        if rating.is_some_and(|stars| stars > 5) {
+        if touched("rating") && rating.is_some_and(|stars| stars > 5) {
             return Err(Error::Refused("a book is given one to five stars".into()));
         }
         Ok(Typed {
@@ -439,37 +453,53 @@ impl Typed {
             pages,
             isbn,
             language,
-            genres: genres::tidy(&self.genres),
+            genres: if touched("genres") { genres::typed(&self.genres)? } else { Vec::new() },
             tags,
             rating,
             notes: self.notes.trim_end().into(),
             readings: self.readings.as_deref().map(tidy_readings).transpose()?,
+            untouched: untouched.to_vec(),
         })
     }
 
+    /// Writes what was filled in over what the book holds, but for the
+    /// fields that were left untouched.
     fn write(&self, fields: &mut Fields) {
+        let touched = |name: &str| !self.untouched.iter().any(|field| field == name);
         for (name, value) in
             [("title", &self.title), ("publisher", &self.publisher), ("year", &self.year), ("isbn", &self.isbn)]
         {
-            fields.insert(name.into(), value.clone().into());
+            if touched(name) {
+                fields.insert(name.into(), value.clone().into());
+            }
         }
         // A book of before there were languages has none, and gets none
         // written until one is named: saving it changes nothing else.
-        if self.language.is_empty() {
-            fields.remove(LANGUAGE);
-        } else {
-            fields.insert(LANGUAGE.into(), self.language.clone().into());
+        if touched("language") {
+            if self.language.is_empty() {
+                fields.remove(LANGUAGE);
+            } else {
+                fields.insert(LANGUAGE.into(), self.language.clone().into());
+            }
         }
         // The same of genres: a list that is not there is not begun empty.
-        if !self.genres.is_empty() || fields.contains_key(GENRES) {
+        if touched("genres") && (!self.genres.is_empty() || fields.contains_key(GENRES)) {
             fields.insert(GENRES.into(), self.genres.clone().into());
         }
-        fields.insert("notes".into(), self.notes.clone().into());
+        if touched("notes") {
+            fields.insert("notes".into(), self.notes.clone().into());
+        }
         // Once there, a list stays, empty or not: two devices changing it
         // at once then merge entry by entry.
-        fields.insert("authors".into(), self.authors.clone().into());
-        fields.insert("tags".into(), self.tags.clone().into());
+        for (name, list) in [("authors", &self.authors), ("tags", &self.tags)] {
+            if touched(name) {
+                fields.insert(name.into(), list.clone().into());
+            }
+        }
         for (name, value) in [("pages", self.pages), ("rating", self.rating.map(u32::from))] {
+            if !touched(name) {
+                continue;
+            }
             match value {
                 Some(value) => fields.insert(name.into(), value.into()),
                 None => fields.remove(name),
@@ -728,14 +758,18 @@ impl Replica {
     }
 
     /// Writes a book: a new one without `id`, else that one changed.
-    /// Fields a later version of an app may have added are kept. Says
-    /// which book it is.
+    /// Fields a later version of an app may have added are kept, and so
+    /// are those the form says it left untouched (`Typed::untouched`):
+    /// they are as they are now, not as they were when the form opened.
+    /// Says which book it is.
     pub fn save_book(&mut self, id: Option<&str>, typed: &Typed, now: i64) -> Result<String> {
         let mut fields = match id {
             Some(id) => self.book_fields(id)?,
             None => Fields::new(),
         };
-        typed.tidy()?.write(&mut fields);
+        // A new book has every field to write.
+        let untouched: &[String] = if id.is_some() { &typed.untouched } else { &[] };
+        typed.tidy(untouched)?.write(&mut fields);
         match id {
             Some(id) => self.update(id, fields, now).map(|_| id.to_string()),
             None => self.create(BOOK, fields, now),
@@ -1549,6 +1583,7 @@ mod tests {
             rating: Some(5),
             notes: "Anarres and Urras.\n\n".into(),
             readings: None,
+            untouched: Vec::new(),
         };
         let id = replica.save_book(None, &filled, 10).unwrap();
         let book = replica.book(&id).unwrap();
@@ -1844,6 +1879,93 @@ mod tests {
         assert!(replica.book_cover(&id).is_some());
         replica.empty_book_bin(8).unwrap();
         assert!(replica.live_items().next().is_none());
+    }
+
+    #[test]
+    fn a_form_left_open_does_not_undo_what_synced_meanwhile() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let first = Typed { genres: vec!["Essays".into()], notes: "Woods.".into(), ..typed("Walden") };
+        let id = a.save_book(None, &first, 1).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+
+        // A form opens here, and holds the book as it is now.
+        let form = Typed { readings: None, ..a.book(&id).unwrap().typed() };
+        // Meanwhile the other device gives the book a genre and a publisher, and this one hears of it.
+        let there =
+            Typed { genres: vec!["Essays".into(), "Nature".into()], publisher: "Ticknor".into(), ..form.clone() };
+        b.save_book(Some(&id), &there, 10).unwrap();
+        sync(&mut b, &mut server);
+        sync(&mut a, &mut server);
+        // The form changed the notes and says it left the rest alone: the rest is as it is now.
+        let untouched: Vec<String> =
+            TYPED_FIELDS.iter().filter(|field| **field != "notes").map(|f| f.to_string()).collect();
+        a.save_book(Some(&id), &Typed { notes: "Simplify.".into(), untouched: untouched.clone(), ..form.clone() }, 20)
+            .unwrap();
+        sync(&mut a, &mut server);
+        let outcome = sync(&mut b, &mut server);
+        assert!(outcome.conflicts.is_empty());
+        for replica in [&a, &b] {
+            let book = replica.book(&id).unwrap();
+            assert_eq!(book.genres, ["Essays", "Nature"]);
+            assert_eq!(
+                (book.publisher.as_str(), book.notes.as_str(), book.title.as_str()),
+                ("Ticknor", "Simplify.", "Walden")
+            );
+        }
+        // What is left alone is not looked at: only what was typed can be refused.
+        let odd =
+            Typed { title: String::new(), year: "long ago".into(), notes: "Still.".into(), untouched, ..form.clone() };
+        a.save_book(Some(&id), &odd, 21).unwrap();
+        assert_eq!((a.book(&id).unwrap().title.as_str(), a.book(&id).unwrap().notes.as_str()), ("Walden", "Still."));
+        // A form that says nothing of it writes all it holds, and a new book has nothing to leave alone.
+        a.save_book(Some(&id), &form, 22).unwrap();
+        assert_eq!(
+            (a.book(&id).unwrap().genres, a.book(&id).unwrap().publisher),
+            (vec!["Essays".to_string()], String::new())
+        );
+        let new = Typed { untouched: vec!["title".into()], ..typed("Civil Disobedience") };
+        let other = a.save_book(None, &new, 23).unwrap();
+        assert_eq!(a.book(&other).unwrap().title, "Civil Disobedience");
+    }
+
+    #[test]
+    fn a_genre_two_devices_gave_a_book_at_once_is_one_genre() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let id = a.save_book(None, &typed("Dune"), 1).unwrap();
+        for other in ["Solaris", "Foundation"] {
+            a.save_book(None, &Typed { genres: vec!["science fiction".into()], ..typed(other) }, 1).unwrap();
+        }
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+        let genre = |name: &str| Typed { genres: vec![name.into()], readings: None, ..typed("Dune") };
+        a.save_book(Some(&id), &genre("Science fiction"), 10).unwrap();
+        b.save_book(Some(&id), &genre("Science Fiction"), 11).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+        sync(&mut a, &mut server);
+        for replica in [&a, &b] {
+            // Both spellings are stored; the book is of one genre, and counts once in it.
+            assert_eq!(replica.book(&id).unwrap().genres.len(), 1);
+            let genres: Vec<(String, usize)> = replica.book_genres().into_iter().map(|g| (g.genre, g.count)).collect();
+            // It is written the way most books write it, whichever way this one does.
+            assert_eq!(genres, [("Science fiction".to_string(), 3)]);
+            let listing = Listing { genre: "SCIENCE FICTION".into(), ..Listing::default() };
+            assert_eq!(replica.list_books(&listing).len(), 3);
+            // However a genre is written, it is the one the list of genres has.
+            assert_eq!(replica.book_genre("science FICTION").as_deref(), Some("Science fiction"));
+            assert_eq!(replica.book_genre("Science"), None);
+        }
+        // More genres than a book may have, or one too long, are refused: nothing typed goes missing unseen.
+        let many = Typed { genres: (0..11).map(|n| format!("Genre {n}")).collect(), readings: None, ..typed("Dune") };
+        assert!(
+            matches!(a.save_book(Some(&id), &many, 20), Err(Error::Refused(why)) if why.starts_with("a book has 10 genres at most"))
+        );
+        let long = Typed { genres: vec!["x".repeat(41)], readings: None, ..typed("Dune") };
+        assert!(
+            matches!(a.save_book(Some(&id), &long, 20), Err(Error::Refused(why)) if why.starts_with("a genre is named in 40 letters at most"))
+        );
+        assert_eq!(a.book(&id).unwrap().genres.len(), 1);
     }
 
     #[test]
@@ -2159,7 +2281,9 @@ mod tests {
         let binned = replica.save_book(None, &typed("Binned"), 1_700_000_000_006).unwrap();
         replica.trash_book(&binned, 1_700_000_000_007).unwrap();
         let long = r#"{"kind":"group","op":"and","not":false,"items":[{"kind":"cond","field":"pages","cmp":"gt","not":false,"value":"400"}]}"#;
-        let view = replica.save_book_view(None, "Long ones", long, Sort::Pages, true, 1_700_000_000_008).unwrap();
+        let view = replica
+            .save_book_view(None, &TypedView::whole("Long ones", long, Sort::Pages, true), 1_700_000_000_008)
+            .unwrap();
 
         let text = replica.export_books_json();
         assert!(text.starts_with("{\n  \"format\": \"mybooks\",\n  \"version\": 1,\n  \"books\": ["));

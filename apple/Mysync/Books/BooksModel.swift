@@ -124,6 +124,12 @@ final class BooksModel: SyncedModel {
         views.first { $0.id == id }
     }
 
+    /// A genre as the list of genres writes it, however a book writes it:
+    /// "Science Fiction" on one book is the "Science fiction" of the others.
+    func genreNamed(_ name: String) -> String {
+        replica.bookGenre(name: name) ?? name
+    }
+
     /// The quotes kept out of a book, in the order they were written down.
     func quotes(of book: String) -> [BookQuote] {
         replica.quotesOf(book: book)
@@ -231,24 +237,27 @@ final class BooksModel: SyncedModel {
     // ----------------------------------------------------------------- views
 
     /// Keeps a search under a name, with the order its books are shown in:
-    /// a new view without an id, else that view changed. Throws what the
+    /// a new view without an id, which needs a name and a search. Of a view
+    /// that is there, only what is given is written, and what is nil stays
+    /// as it is now: a form says what was changed on it, so that what
+    /// another device changed meanwhile is not put back. Throws what the
     /// core refuses, in words, such as a view with no name.
     @discardableResult
-    func saveView(_ id: String?, name: String, queryJson: String, order: BookOrder) throws -> String {
+    func saveView(_ id: String?, name: String?, queryJson: String?, order: BookOrder?) throws -> String {
         let saved = try replica.saveBookView(
-            id: id, name: name, queryJson: queryJson, sort: order.sort, descending: order.descending, now: now()
+            id: id, name: name, queryJson: queryJson, sort: order?.sort, descending: order?.descending, now: now()
         )
         stored()
         return saved
     }
 
     /// Shows a view's books in another order. The order is the view's own:
-    /// it goes to the other devices with it.
+    /// it goes to the other devices with it. Its name and its search stay
+    /// as they are now.
     func reorder(_ view: SavedBookView, _ order: BookOrder) {
-        guard let query = view.queryJson else { return }
         change {
             _ = try replica.saveBookView(
-                id: view.id, name: view.name, queryJson: query, sort: order.sort, descending: order.descending, now: now()
+                id: view.id, name: nil, queryJson: nil, sort: order.sort, descending: order.descending, now: now()
             )
         }
     }

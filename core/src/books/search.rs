@@ -15,8 +15,10 @@ use serde_json::Value;
 
 /// A search saved under a name.
 pub(super) const VIEW: &str = "bookview";
-/// How deep groups may be put into groups.
-const QUERY_DEPTH: usize = 8;
+/// How deep a search goes at most: its outermost group is at 0, what is
+/// in that at 1, and so on. A line this deep is the deepest there is, so a
+/// group that is to hold one is at `QUERY_DEPTH - 1` at most.
+pub const QUERY_DEPTH: usize = 8;
 const NAME_LENGTH: usize = 60;
 
 /// The order books are listed in.
@@ -216,26 +218,41 @@ fn number(value: &str) -> Option<usize> {
 impl Query {
     /// A stored search, checked; `None` when it is not one. Parts that make
     /// no sense are dropped, and whatever is unknown reads as the default.
+    /// A search that goes deeper than searches go is none: with the lines
+    /// that are too deep left out it would find books it says it does not.
     pub fn parse(json: &str) -> Option<Query> {
         Query::of(&serde_json::from_str(json).ok()?)
     }
 
     /// The same, of JSON that is already read.
     pub fn of(value: &Value) -> Option<Query> {
-        let query = Query::tidy(value, 0)?;
+        if Query::too_deep(value) {
+            return None;
+        }
+        let query = Query::tidy(value)?;
         matches!(query, Query::Group { .. }).then_some(query)
     }
 
-    fn tidy(node: &Value, depth: usize) -> Option<Query> {
-        if depth > QUERY_DEPTH {
-            return None;
+    /// Whether a search has something in it deeper than searches go.
+    pub fn too_deep(value: &Value) -> bool {
+        fn deepest(node: &Value, depth: usize) -> usize {
+            let items = node.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            // No need to go on once it is too deep: what was sent may go any depth.
+            if depth > QUERY_DEPTH {
+                return depth;
+            }
+            items.iter().map(|item| deepest(item, depth + 1)).max().unwrap_or(depth)
         }
+        deepest(value, 0) > QUERY_DEPTH
+    }
+
+    fn tidy(node: &Value) -> Option<Query> {
         let not = node.get("not").and_then(Value::as_bool).unwrap_or(false);
         match node.get("kind")?.as_str()? {
             "group" => Some(Query::Group {
                 op: if node.get("op").and_then(Value::as_str) == Some("or") { Op::Or } else { Op::And },
                 not,
-                items: node.get("items")?.as_array()?.iter().filter_map(|item| Query::tidy(item, depth + 1)).collect(),
+                items: node.get("items")?.as_array()?.iter().filter_map(Query::tidy).collect(),
             }),
             "cond" => {
                 let field = Field::named(node.get("field").and_then(Value::as_str));
@@ -401,6 +418,42 @@ pub struct GenreCount {
     pub count: usize,
 }
 
+/// What a form says of a view: its name, its search as JSON, and the order
+/// its books are shown in. What is `None` the form left as it found it: in
+/// a view that is there already it stays as it is now, whatever another
+/// device made of it while the form was open.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TypedView {
+    pub name: Option<String>,
+    pub query: Option<String>,
+    pub sort: Option<Sort>,
+    pub descending: Option<bool>,
+}
+
+impl TypedView {
+    /// A view with all of it said.
+    pub fn whole(name: &str, query_json: &str, sort: Sort, descending: bool) -> TypedView {
+        TypedView {
+            name: Some(name.into()),
+            query: Some(query_json.into()),
+            sort: Some(sort),
+            descending: Some(descending),
+        }
+    }
+
+    /// A view as the browser writes one: `{ name, query, sort, descending }`,
+    /// each of them left out when the form did not touch it.
+    pub fn parse(json: &str) -> Result<TypedView> {
+        let typed: Value = serde_json::from_str(json).map_err(|_| Error::Refused("that is no view".into()))?;
+        Ok(TypedView {
+            name: typed.get("name").and_then(Value::as_str).map(String::from),
+            query: typed.get("query").filter(|query| !query.is_null()).map(Value::to_string),
+            sort: typed.get("sort").and_then(Value::as_str).map(Sort::named),
+            descending: typed.get("descending").and_then(Value::as_bool),
+        })
+    }
+}
+
 /// A saved search. `query` is `None` when what was stored cannot be read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SavedView {
@@ -435,19 +488,42 @@ impl Replica {
     }
 
     /// The genres of the books that are not in the bin, by name, each with
-    /// how many books are of it.
+    /// how many books are of it. A genre the books write with different
+    /// capitals is one genre, written the way most of them write it, so
+    /// that it is called the same on every device and from one day to the next.
     pub fn book_genres(&self) -> Vec<GenreCount> {
-        let mut counts: Vec<GenreCount> = Vec::new();
+        // Of each genre, how many books write it each way.
+        let mut written: Vec<Vec<(String, usize)>> = Vec::new();
         for book in self.every_book().into_iter().filter(|book| book.trashed_at.is_none()) {
             for genre in book.genres {
-                match counts.iter_mut().find(|known| genres::same(&known.genre, &genre)) {
-                    Some(known) => known.count += 1,
-                    None => counts.push(GenreCount { genre, count: 1 }),
+                match written.iter_mut().find(|ways| genres::same(&ways[0].0, &genre)) {
+                    Some(ways) => match ways.iter_mut().find(|(way, _)| *way == genre) {
+                        Some((_, times)) => *times += 1,
+                        None => ways.push((genre, 1)),
+                    },
+                    None => written.push(vec![(genre, 1)]),
                 }
             }
         }
-        counts.sort_by_key(|known| known.genre.to_lowercase());
+        let mut counts: Vec<GenreCount> = written
+            .into_iter()
+            .map(|mut ways| {
+                let count = ways.iter().map(|(_, times)| times).sum();
+                // The way most books write it; of two as common, the first by its letters.
+                ways.sort_by(|(a, times_a), (b, times_b)| times_b.cmp(times_a).then_with(|| a.cmp(b)));
+                GenreCount { genre: ways.swap_remove(0).0, count }
+            })
+            .collect();
+        counts.sort_by(|a, b| a.genre.to_lowercase().cmp(&b.genre.to_lowercase()).then_with(|| a.genre.cmp(&b.genre)));
         counts
+    }
+
+    /// A genre as the list of genres writes it, however it is written
+    /// here: "science FICTION" is "Science fiction". `None` when no book
+    /// outside the bin is of it.
+    pub fn book_genre(&self, name: &str) -> Option<String> {
+        let name = genres::clean(name);
+        self.book_genres().into_iter().map(|known| known.genre).find(|known| genres::same(known, &name))
     }
 
     fn view_fields(&self, id: &str) -> Option<Fields> {
@@ -480,32 +556,38 @@ impl Replica {
     }
 
     /// Saves a search under a name, with the order its books are shown in;
-    /// `id` names the view to change. What the view holds besides stays.
+    /// `id` names the view to change, and of that view only what `typed`
+    /// says is written: the rest stays as it is now, and so does what a
+    /// later version stored in it. A new view needs a name and a search.
     /// Gives back the view's id.
-    pub fn save_book_view(
-        &mut self,
-        id: Option<&str>,
-        name: &str,
-        query_json: &str,
-        sort: Sort,
-        descending: bool,
-        now: i64,
-    ) -> Result<String> {
-        let name: String = one_line(name).chars().take(NAME_LENGTH).collect();
-        if name.is_empty() {
-            return Err(Error::Refused("a view needs a name".into()));
-        }
-        let query = Query::parse(query_json).filter(|query| !query.is_blank());
-        let query = query.ok_or_else(|| Error::Refused("a view needs a search that says something".into()))?;
+    pub fn save_book_view(&mut self, id: Option<&str>, typed: &TypedView, now: i64) -> Result<String> {
         let mut fields = match id {
             Some(id) => self.view_fields(id).ok_or(Error::NotFound(id.into()))?,
             None => Fields::new(),
         };
-        fields.insert("name".into(), name.into());
-        // As it was read, without what made no sense in it.
-        fields.insert("query".into(), serde_json::to_string(&query).unwrap_or_default().into());
-        fields.insert("sort".into(), sort.name().into());
-        fields.insert("descending".into(), descending.into());
+        if id.is_none() || typed.name.is_some() {
+            let name: String = one_line(typed.name.as_deref().unwrap_or_default()).chars().take(NAME_LENGTH).collect();
+            if name.is_empty() {
+                return Err(Error::Refused("a view needs a name".into()));
+            }
+            fields.insert("name".into(), name.into());
+        }
+        if id.is_none() || typed.query.is_some() {
+            let read: Option<Value> = typed.query.as_deref().and_then(|json| serde_json::from_str(json).ok());
+            if read.as_ref().is_some_and(Query::too_deep) {
+                return Err(Error::Refused(format!("a search goes {QUERY_DEPTH} groups deep at most")));
+            }
+            let query = read.as_ref().and_then(Query::of).filter(|query| !query.is_blank());
+            let query = query.ok_or_else(|| Error::Refused("a view needs a search that says something".into()))?;
+            // As it was read, without what made no sense in it.
+            fields.insert("query".into(), serde_json::to_string(&query).unwrap_or_default().into());
+        }
+        if id.is_none() || typed.sort.is_some() {
+            fields.insert("sort".into(), typed.sort.unwrap_or_default().name().into());
+        }
+        if id.is_none() || typed.descending.is_some() {
+            fields.insert("descending".into(), typed.descending.unwrap_or(false).into());
+        }
         match id {
             Some(id) => self.update(id, fields, now).map(|_| id.to_string()),
             None => self.create(VIEW, fields, now),
@@ -568,6 +650,10 @@ mod tests {
 
     fn query(json: Value) -> Query {
         Query::of(&json).unwrap()
+    }
+
+    fn whole(name: &str, query_json: &str, sort: Sort, descending: bool) -> TypedView {
+        TypedView::whole(name, query_json, sort, descending)
     }
 
     fn cond(field: &str, value: &str) -> Value {
@@ -675,7 +761,8 @@ mod tests {
         );
 
         let search = all(json!([cond("genre", "science fiction"), cond("nonsense", "")])).to_string();
-        let view = replica.save_book_view(None, "  Sci-fi,  best  first ", &search, Sort::Rating, true, 10).unwrap();
+        let view =
+            replica.save_book_view(None, &whole("  Sci-fi,  best  first ", &search, Sort::Rating, true), 10).unwrap();
         let views = replica.book_views();
         assert_eq!(views.len(), 1);
         assert_eq!((views[0].name.as_str(), views[0].count), ("Sci-fi, best first", 2));
@@ -694,27 +781,55 @@ mod tests {
         fields.insert("colour".into(), "green".into());
         replica.update(&view, fields, 12).unwrap();
         let by_year = all(json!([counted("year", "lt", "1900")])).to_string();
-        assert_eq!(replica.save_book_view(Some(&view), "Old", &by_year, Sort::Year, false, 13).unwrap(), view);
+        assert_eq!(replica.save_book_view(Some(&view), &whole("Old", &by_year, Sort::Year, false), 13).unwrap(), view);
         let views = replica.book_views();
         assert_eq!((views.len(), views[0].name.as_str(), views[0].description.as_str()), (1, "Old", "year < 1900"));
         assert_eq!(replica.view_fields(&view).unwrap()["colour"], "green");
+        // Of a view that is there, only what the form says is written. One that was
+        // renamed keeps the search it has now, which another device may just have given it;
+        // one put in another order keeps its name and its search.
+        let renamed = TypedView { name: Some("Older".into()), ..TypedView::default() };
+        replica.save_book_view(Some(&view), &renamed, 13).unwrap();
+        let ordered = TypedView { sort: Some(Sort::Pages), descending: Some(true), ..TypedView::default() };
+        replica.save_book_view(Some(&view), &ordered, 13).unwrap();
+        let views = replica.book_views();
+        assert_eq!(
+            (views[0].name.as_str(), views[0].description.as_str(), views[0].sort, views[0].descending),
+            ("Older", "year < 1900", Sort::Pages, true)
+        );
+        let unnamed = TypedView { name: Some(" ".into()), ..TypedView::default() };
+        assert!(replica.save_book_view(Some(&view), &unnamed, 13).is_err());
+        assert_eq!(
+            TypedView::parse(r#"{"name":"N","query":{"kind":"group"},"sort":"year"}"#).unwrap(),
+            TypedView {
+                name: Some("N".into()),
+                query: Some(r#"{"kind":"group"}"#.into()),
+                sort: Some(Sort::Year),
+                descending: None
+            }
+        );
+        assert_eq!(TypedView::parse("{}").unwrap(), TypedView::default());
 
         let refused = |result: Result<String>| match result {
             Err(Error::Refused(why)) => why,
             other => panic!("expected a refusal, got {other:?}"),
         };
         assert_eq!(
-            refused(replica.save_book_view(None, "  ", &by_year, Sort::Shelf, false, 14)),
+            refused(replica.save_book_view(None, &whole("  ", &by_year, Sort::Shelf, false), 14)),
             "a view needs a name"
         );
         let blank = all(json!([cond("title", " ")])).to_string();
         for nothing in [blank.as_str(), "nonsense"] {
             assert_eq!(
-                refused(replica.save_book_view(None, "Blank", nothing, Sort::Shelf, false, 14)),
+                refused(replica.save_book_view(None, &whole("Blank", nothing, Sort::Shelf, false), 14)),
                 "a view needs a search that says something"
             );
         }
-        assert!(replica.save_book_view(Some("nobody"), "Old", &by_year, Sort::Year, false, 14).is_err());
+        assert!(replica.save_book_view(Some("nobody"), &whole("Old", &by_year, Sort::Year, false), 14).is_err());
+        // A new view has all of it said: one without a name or a search is none.
+        assert_eq!(refused(replica.save_book_view(None, &TypedView::default(), 14)), "a view needs a name");
+        let nameless = TypedView { name: Some("Named".into()), ..TypedView::default() };
+        assert_eq!(refused(replica.save_book_view(None, &nameless, 14)), "a view needs a search that says something");
         // The notes have views of their own, and neither app sees the other's.
         let of_notes =
             replica.save_view(None, "Notes", r#"{"kind":"group","op":"and","not":false,"items":[]}"#, 15).unwrap();
@@ -724,5 +839,30 @@ mod tests {
         replica.delete_book_view(&view, 16).unwrap();
         assert!(replica.book_views().is_empty());
         assert_eq!(replica.books(None, "", "").len(), 4);
+    }
+
+    #[test]
+    fn a_search_that_goes_too_deep_is_none_rather_than_cut_short() {
+        let (mut replica, _) = shelf();
+        // Books by Herbert or Lem that have five stars, the stars `groups` groups down.
+        let deep = |groups: usize| {
+            let mut inner = counted("rating", "eq", "4");
+            for _ in 0..groups {
+                inner = all(json!([inner]));
+            }
+            all(json!([cond("language", "english"), inner]))
+        };
+        // The deepest a line can be: it counts.
+        assert_eq!(found(&replica, deep(QUERY_DEPTH - 1)), ["Emma"]);
+        // One deeper, and the search is no search: without that line it would find Dune too.
+        let too_deep = deep(QUERY_DEPTH);
+        assert!(Query::too_deep(&too_deep) && Query::of(&too_deep).is_none());
+        assert!(Listing::parse(&json!({ "query": too_deep }).to_string()).is_err());
+        let saved = replica.save_book_view(None, &whole("Deep", &too_deep.to_string(), Sort::Shelf, false), 1);
+        assert!(matches!(saved, Err(Error::Refused(why)) if why == "a search goes 8 groups deep at most"));
+        assert!(replica.book_views().is_empty());
+        let saved =
+            replica.save_book_view(None, &whole("Deep", &deep(QUERY_DEPTH - 1).to_string(), Sort::Shelf, false), 1);
+        assert_eq!(replica.book_views()[0].id, saved.unwrap());
     }
 }

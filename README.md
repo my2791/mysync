@@ -208,7 +208,8 @@ what the book is: Open Library files a book under dozens of subjects, in any
 language and of any kind, so the core (`core/src/books/genres.rs`) counts
 which of some fifty genres they name and keeps the three named most. They
 fill the book's genres, which are yours to change like the rest; a book that
-was typed in has the genres you give it. The lookup goes
+was typed in has the genres you give it: ten at most, of 40 letters at most,
+with commas between them. A genre is one genre whatever its capitals. The lookup goes
 straight from your device to openlibrary.org, which is not your server: it
 is sent what you typed in the lookup field and, as with any website, sees
 your network address; a browser also names the site the request comes from.
@@ -228,7 +229,13 @@ the notes: lines on the title, author, publisher, language, genre, tag,
 notes, shelf, year, pages, stars and times read, joined by AND or OR, any of
 them or a group of them turned round with NOT. A search can be saved under a
 name as a view. A view is an item like a book: it syncs, and it keeps the
-order its books are shown in. The iOS app **Mybooks** is the same on a phone.
+order its books are shown in. Groups go into groups eight deep, and a search
+that goes deeper is refused rather than read in part.
+
+The form of a book, and that of a view, writes what was changed on it and
+nothing else. What another device changed while the form was open stays as
+that device left it, and where both changed the same thing the form says so
+once before it writes over it. The iOS app **Mybooks** is the same on a phone.
 
 **Repositories.** `repos/` is a fifth web app: one overview of the git
 repositories kept with GitHub and GitLab (`core/src/repos.rs`). Add as many

@@ -120,6 +120,8 @@ const GENRES: &[Genre] = &[
 /// The words that say a book is a made-up story.
 const STORIES: &[&str] =
     &["fiction", "novel", "novels", "stories", "novela", "novelas", "ficción", "roman", "romans", "romanzo", "romanzi"];
+/// The words that say it is not, though one of the above is among them.
+const NOT_STORIES: &[&str] = &["non fiction", "no ficción"];
 /// What a story is called when no genre says more.
 const FICTION: &str = "Fiction";
 
@@ -138,13 +140,19 @@ fn has(subject: &str, phrase: &str) -> bool {
     subject.contains(&format!(" {phrase} "))
 }
 
+/// Whether a subject says the book is a made-up story. "Non-fiction" says
+/// the opposite, whichever way it is written.
+fn tells_a_story(subject: &str) -> bool {
+    STORIES.iter().any(|word| has(subject, word)) && !NOT_STORIES.iter().any(|phrase| has(subject, phrase))
+}
+
 /// The genres of a book with these subjects: the three that most subjects
 /// name, the most named first. A story is not given the genres of books
 /// about what is so, which its subjects name all the time ("History",
 /// "Religion"), and is called "Fiction" where there is room left.
 pub fn found(subjects: &[String]) -> Vec<String> {
     let subjects: Vec<String> = subjects.iter().map(|subject| words(subject)).collect();
-    let story = subjects.iter().any(|subject| STORIES.iter().any(|word| has(subject, word)));
+    let story = subjects.iter().any(|subject| tells_a_story(subject));
     let mut named: Vec<(usize, usize)> = GENRES
         .iter()
         .enumerate()
@@ -165,28 +173,47 @@ pub fn found(subjects: &[String]) -> Vec<String> {
     genres
 }
 
-/// A genre as it is kept: on one line, without a "#", not too long, and
-/// beginning with a capital, so that "fantasy" and "Fantasy" are one.
+/// A genre as it is written: on one line, without a "#", and beginning
+/// with a capital, so that "fantasy" and "Fantasy" are one.
 pub fn clean(text: &str) -> String {
     let text = super::one_line(text.trim().trim_start_matches('#'));
     let mut letters = text.chars();
-    let genre: String = match letters.next() {
+    match letters.next() {
         Some(first) => first.to_uppercase().chain(letters).collect(),
         None => String::new(),
-    };
-    genre.chars().take(GENRE_LENGTH).collect::<String>().trim_end().to_string()
+    }
 }
 
-/// The genres of a book as they are kept: tidied, none twice whatever the
-/// capitals, and no more than a book may have.
-pub fn tidy(typed: &[String]) -> Vec<String> {
-    let mut genres: Vec<String> = Vec::new();
-    for genre in typed.iter().map(|genre| clean(genre)).filter(|genre| !genre.is_empty()) {
-        if !genres.iter().any(|known| same(known, &genre)) && genres.len() < GENRES_AT_MOST {
-            genres.push(genre);
+/// The genres a person typed for a book, as they are kept: none twice
+/// whatever the capitals. Too many of them, or one that is too long, is
+/// refused rather than cut: what was typed is kept whole or not at all.
+pub fn typed(typed: &[String]) -> crate::Result<Vec<String>> {
+    let genres = unique(typed.iter().map(|genre| clean(genre)).filter(|genre| !genre.is_empty()));
+    if let Some(long) = genres.iter().find(|genre| genre.chars().count() > GENRE_LENGTH) {
+        return Err(crate::Error::Refused(format!(
+            "a genre is named in {GENRE_LENGTH} letters at most, and “{long}” has more"
+        )));
+    }
+    if genres.len() > GENRES_AT_MOST {
+        return Err(crate::Error::Refused(format!(
+            "a book has {GENRES_AT_MOST} genres at most, and here are {}",
+            genres.len()
+        )));
+    }
+    Ok(genres)
+}
+
+/// Genres with none of them twice, whatever the capitals: the first way
+/// each is written stays. Two devices that gave a book the same genre at
+/// once, each with its own capitals, gave it one genre.
+pub fn unique(genres: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut known: Vec<String> = Vec::new();
+    for genre in genres {
+        if !known.iter().any(|other| same(other, &genre)) {
+            known.push(genre);
         }
     }
-    genres
+    known
 }
 
 /// Whether two genres are the same one, whatever their capitals.
@@ -257,17 +284,28 @@ mod tests {
         assert_eq!(of(&["Science fiction", "Martians"]), ["Science fiction", "Fiction"]);
         assert_eq!(of(&["Parties", "Bartholomew", "English literature, history and criticism"]), Vec::<String>::new());
         assert_eq!(of(&["Computer science", "Programming"]), ["Technology"]);
+        // "Non-fiction" is no fiction, however it is written.
+        assert_eq!(of(&["Non-fiction", "History", "Biography"]), ["Biography", "History"]);
+        assert_eq!(of(&["Nonfiction", "History"]), ["History"]);
+        assert_eq!(of(&["Juvenile Nonfiction", "Animals", "Fiction"]), ["Children's", "Fiction"]);
         assert_eq!(of(&[]), Vec::<String>::new());
     }
 
     #[test]
     fn genres_are_tidied() {
+        let all = |genres: &[&str]| genres.iter().map(|genre| genre.to_string()).collect::<Vec<_>>();
         assert_eq!(clean("  #science   fiction "), "Science fiction");
         assert_eq!(clean("éssais"), "Éssais");
-        assert_eq!(clean(&"x".repeat(60)).chars().count(), GENRE_LENGTH);
-        let typed: Vec<String> = ["fantasy", " Fantasy", "", "Mystery"].iter().map(|genre| genre.to_string()).collect();
-        assert_eq!(tidy(&typed), ["Fantasy", "Mystery"]);
-        let many: Vec<String> = (0..20).map(|n| format!("g{n}")).collect();
-        assert_eq!(tidy(&many).len(), GENRES_AT_MOST);
+        assert_eq!(typed(&all(&["fantasy", " Fantasy", "", "Mystery"])).unwrap(), ["Fantasy", "Mystery"]);
+        // What does not fit is refused, not cut: nothing typed goes missing unseen.
+        let many: Vec<String> = (0..11).map(|n| format!("g{n}")).collect();
+        assert_eq!(typed(&many).unwrap_err().to_string(), "a book has 10 genres at most, and here are 11");
+        assert_eq!(typed(&many[..10]).unwrap().len(), 10);
+        let long = "x".repeat(41);
+        assert!(typed(&[long]).unwrap_err().to_string().starts_with("a genre is named in 40 letters at most"));
+        assert_eq!(typed(&["y".repeat(40)]).unwrap().len(), 1);
+        // Those two devices gave one book are one, in the first one's capitals; none is dropped for being many.
+        assert_eq!(unique(all(&["Science fiction", "Science Fiction", "Essays"])), ["Science fiction", "Essays"]);
+        assert_eq!(unique(many.clone()).len(), 11);
     }
 }

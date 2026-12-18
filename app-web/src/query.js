@@ -12,6 +12,9 @@ import { h } from './dom.js'
 
 export const COMPARISONS = [['eq', '=', 'Exactly'], ['lt', '<', 'Fewer than'], ['gt', '>', 'More than'], ['le', '≤', 'At most'], ['ge', '≥', 'At least']]
 
+/** How deep the core reads a search, of the notes (notes.rs) and of the books (books/search.rs). */
+const DEPTH = 8
+
 export const newCondition = () => ({ kind: 'cond', field: 'any', not: false, value: '' })
 export const newGroup = () => ({ kind: 'group', op: 'and', not: false, items: [newCondition()] })
 
@@ -24,9 +27,11 @@ export const newGroup = () => ({ kind: 'group', op: 'and', not: false, items: [n
  *   the fields whose value is chosen from a list: what the list is called, what it says while nothing is
  *   chosen and when it is empty, and its entries, each with its name
  * @param {string} options.things what is searched, in a word: "notes"
+ * @param {number} options.depth how deep the core reads a search: the outermost group is at 0, and what
+ *   is deeper than this it does not take. A group is only offered where a line still fits into it.
  * @param {() => void} options.onChange
  */
-export function createQueryBuilder({ fields, counts = {}, choices = {}, things, onChange }) {
+export function createQueryBuilder({ fields, counts = {}, choices = {}, things, depth = DEPTH, onChange }) {
   let query = newGroup()
   const element = h('div.query')
 
@@ -80,7 +85,8 @@ export function createQueryBuilder({ fields, counts = {}, choices = {}, things, 
     return h('div.q-cond', {}, notButton(node), field, comparison, value, removeButton(node, parent))
   }
 
-  function group(node, parent) {
+  /** A group, `at` groups down from the outermost one, which is at 0. */
+  function group(node, parent, at = 0) {
     const choice = (op) =>
       h('button', { type: 'button', 'aria-pressed': String(node.op === op), title: op === 'and' ? 'Every line below must match' : 'One of the lines below must match', onclick: structure(() => { node.op = op }) }, op.toUpperCase())
     return h(parent ? 'div.q-group.nested' : 'div.q-group', {},
@@ -90,10 +96,11 @@ export function createQueryBuilder({ fields, counts = {}, choices = {}, things, 
         h('span.spacer'),
         parent && removeButton(node, parent),
       ),
-      node.items.map((item) => (item.kind === 'group' ? group(item, node) : condition(item, node))),
+      node.items.map((item) => (item.kind === 'group' ? group(item, node, at + 1) : condition(item, node))),
       h('div.q-add', {},
         h('button.link', { type: 'button', onclick: structure(() => { node.items.push(newCondition()) }) }, '+ Condition'),
-        h('button.link', { type: 'button', onclick: structure(() => { node.items.push(newGroup()) }) }, '+ Group'),
+        // No deeper than a line in the new group would still be read.
+        at + 2 <= depth && h('button.link', { type: 'button', onclick: structure(() => { node.items.push(newGroup()) }) }, '+ Group'),
       ),
     )
   }

@@ -147,7 +147,8 @@ struct BookView: View {
                     HStack(spacing: 6) {
                         ForEach(book.genres, id: \.self) { genre in
                             Button {
-                                show(.genre(genre))
+                                // One genre, however this book writes it.
+                                show(.genre(books.genreNamed(genre)))
                             } label: {
                                 TagChip(text: genre, systemImage: genreImage)
                             }

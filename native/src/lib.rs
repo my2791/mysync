@@ -1096,6 +1096,13 @@ fn book_query(json: &str) -> Result<books::Query> {
     books::Query::parse(json).ok_or_else(|| invalid("not a search"))
 }
 
+/// How deep a search of the books goes at most: its outermost group is at
+/// 0, and nothing in it is deeper than this.
+#[uniffi::export]
+pub fn book_query_depth() -> u32 {
+    books::QUERY_DEPTH as u32
+}
+
 /// A search of the books in words, and whether it says anything yet.
 #[uniffi::export]
 pub fn describe_book_query(query_json: String) -> Result<QueryInfo> {
@@ -1237,6 +1244,10 @@ pub struct TypedBook {
     pub notes: String,
     /// Every time it was read. Without them they stay as they are.
     pub readings: Option<Vec<BookReading>>,
+    /// The fields the form left as it found them, by name ("title",
+    /// "genres"): in a book that is there already they stay as they are
+    /// now, whatever another device made of them while the form was open.
+    pub untouched: Vec<String>,
 }
 
 impl From<TypedBook> for books::Typed {
@@ -1254,6 +1265,7 @@ impl From<TypedBook> for books::Typed {
             rating: typed.rating,
             notes: typed.notes,
             readings: typed.readings.map(readings),
+            untouched: typed.untouched,
         }
     }
 }
@@ -2240,17 +2252,26 @@ impl Replica {
     }
 
     /// Saves a search under a name, with the order its books are shown in;
-    /// a new view when `id` is missing. Gives back the view's id.
+    /// a new view when `id` is missing, which needs a name and a search.
+    /// Of a view that is there already, what is missing here stays as it
+    /// is now: a form says only what it changed. Gives back the view's id.
     pub fn save_book_view(
         &self,
         id: Option<String>,
-        name: String,
-        query_json: String,
-        sort: BookSort,
-        descending: bool,
+        name: Option<String>,
+        query_json: Option<String>,
+        sort: Option<BookSort>,
+        descending: Option<bool>,
         now: i64,
     ) -> Result<String> {
-        Ok(lock(&self.0).save_book_view(id.as_deref(), &name, &query_json, sort.into(), descending, now)?)
+        let typed = books::TypedView { name, query: query_json, sort: sort.map(Into::into), descending };
+        Ok(lock(&self.0).save_book_view(id.as_deref(), &typed, now)?)
+    }
+
+    /// A genre as the list of genres writes it, however it is written
+    /// here; none when no book is of it.
+    pub fn book_genre(&self, name: String) -> Option<String> {
+        lock(&self.0).book_genre(&name)
     }
 
     /// Deletes a view for good; the books it shows are not touched.
