@@ -17,6 +17,8 @@ struct Quoting: Identifiable {
 struct BookView: View {
     @ObservedObject var books: BooksModel
     let id: String
+    /// Opens another place on top of this book: the list of one of its genres.
+    let show: (Place) -> Void
     /// Takes this book off the screen: it was deleted, here or elsewhere.
     let close: () -> Void
 
@@ -123,7 +125,8 @@ struct BookView: View {
         }
     }
 
-    /// What the book is: its cover, what it is called, who wrote it, and its tags.
+    /// What the book is: its cover, what it is called, who wrote it, its
+    /// genres, each the way to the other books of it, and its tags.
     private func head(_ book: Book) -> some View {
         Section {
             HStack(alignment: .top, spacing: 16) {
@@ -139,6 +142,21 @@ struct BookView: View {
                 }
             }
             .padding(.vertical, 4)
+            if !book.genres.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(book.genres, id: \.self) { genre in
+                            Button {
+                                show(.genre(genre))
+                            } label: {
+                                TagChip(text: genre, systemImage: genreImage)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityHint("Shows the books of this genre")
+                        }
+                    }
+                }
+            }
             if !book.tags.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {

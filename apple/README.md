@@ -295,6 +295,15 @@ cover of the book that is then chosen is fetched from there too, made small
 chosen from the photo library, through the system's picker, which hands the
 app that one picture and asks for no permission. Starting, finishing and
 putting back a book can be taken back for a few seconds, as can a deletion.
+A book that is looked up comes with up to three genres, the ones most of
+what Open Library says of it name; they can be changed on the form like
+anything else, and each genre has its list beside the tags. Every list can
+be put in another order (title, author, year, pages, rating, date added,
+date finished, either way round), which the phone remembers for each kind of
+list; nothing a book says is kept with it. Search puts conditions on what
+the books say together with AND, OR and NOT, shows what they find as they
+are set, and keeps a search under a name as a view. A view syncs like the
+books, with the order its books are shown in.
 
 ### The contacts in the iPhone's own Contacts app
 

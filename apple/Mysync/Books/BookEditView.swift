@@ -65,6 +65,8 @@ private struct Draft: Equatable {
     /// The language it is written in, in the reader's own words.
     var language = ""
     /// As typed, with commas between.
+    var genres = ""
+    /// As typed, with commas between.
     var tags = ""
     var rating: UInt8?
     var notes = ""
@@ -77,6 +79,7 @@ private struct Draft: Equatable {
         authors = book.authors.map { Name(text: $0) }
         (publisher, year, isbn, language) = (book.publisher, book.year, book.isbn, book.language)
         pages = book.pages.map { String($0) } ?? ""
+        genres = book.genres.joined(separator: ", ")
         tags = book.tags.joined(separator: ", ")
         (rating, notes) = (book.rating, book.notes)
         readings = book.readings.map { Line($0) }
@@ -88,10 +91,16 @@ private struct Draft: Equatable {
         authors = found.authors.map { Name(text: $0) }
         (publisher, year, isbn, language) = (found.publisher, found.year, found.isbn, found.language)
         pages = found.pages.map { String($0) } ?? ""
+        // The three genres most of what Open Library says of it name.
+        genres = found.genres.joined(separator: ", ")
     }
 
-    var tagList: [String] {
-        tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    var genreList: [String] { parts(of: genres) }
+    var tagList: [String] { parts(of: tags) }
+
+    /// What was typed with commas between, one by one.
+    private func parts(of typed: String) -> [String] {
+        typed.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
     /// As the core takes it. Without the readings, the book's stay as they are.
@@ -104,6 +113,7 @@ private struct Draft: Equatable {
             pages: UInt32(pages.trimmingCharacters(in: .whitespaces)),
             isbn: isbn,
             language: language,
+            genres: genreList,
             tags: tagList,
             rating: rating,
             notes: notes,
@@ -192,6 +202,12 @@ struct BookForm: View {
         return books.tags.map(\.tag).filter { !has.contains($0) }
     }
 
+    /// The genres other books are of that this one is not yet.
+    private var offeredGenres: [String] {
+        let has = draft.genreList.map { $0.lowercased() }
+        return books.genres.map(\.genre).filter { !has.contains($0.lowercased()) }
+    }
+
     var body: some View {
         Form {
             coverSection
@@ -211,6 +227,7 @@ struct BookForm: View {
             }
             authorsSection
             factsSection
+            genresSection
             tagsSection
             Section("Rating") {
                 StarPicker(rating: draft.rating) { stars in draft.rating = stars }
@@ -311,6 +328,28 @@ struct BookForm: View {
                 .keyboardType(.numbersAndPunctuation)
             Field(label: "Language", prompt: "English", text: $draft.language)
                 .textInputAutocapitalization(.words)
+        }
+    }
+
+    /// Its genres, typed, and the ones other books are of to tap.
+    private var genresSection: some View {
+        Section {
+            TextField("Genres", text: $draft.genres, prompt: Text("Genres, with commas between"))
+                .textInputAutocapitalization(.sentences)
+            if !offeredGenres.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(offeredGenres, id: \.self) { genre in
+                            Button {
+                                draft.genres = (draft.genreList + [genre]).joined(separator: ", ")
+                            } label: {
+                                TagChip(text: genre, systemImage: "plus")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
         }
     }
 

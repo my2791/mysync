@@ -2,19 +2,41 @@ import MysyncCore
 import SwiftUI
 import UIKit
 
-/// The books of one place: a shelf, a tag or all of them, with a search field on top.
+/// The books of one place: a shelf, a tag, a genre, a saved search or all
+/// of them, in the order chosen for it, with a search field on top.
 struct BookListView: View {
     @ObservedObject var books: BooksModel
     let place: Place
+    /// Opens another place on top of this one: the form a view is changed on.
+    let show: (Place) -> Void
     /// Opens the sheet a book is added on.
     let add: () -> Void
 
     @State private var typed = ""
+    /// The order chosen here for anything but a view: this device remembers
+    /// it for each kind of list.
+    @State private var chosen: BookOrder
+
+    init(books: BooksModel, place: Place, show: @escaping (Place) -> Void, add: @escaping () -> Void) {
+        self.books = books
+        self.place = place
+        self.show = show
+        self.add = add
+        _chosen = State(initialValue: place.orderKey.map { BookOrder.remembered(for: $0) } ?? BookOrder())
+    }
+
+    /// The saved search this shows, when it shows one that is still there.
+    private var view: SavedBookView? {
+        if case let .view(id) = place { return books.view(id) }
+        return nil
+    }
 
     private var title: String {
         switch place {
         case let .shelf(status): return shelfName(status)
         case let .tag(tag): return "#\(tag)"
+        case let .genre(genre): return genre
+        case .view: return view?.name ?? "View"
         default: return "All books"
         }
     }
@@ -30,6 +52,27 @@ struct BookListView: View {
         return ""
     }
 
+    private var genre: String {
+        if case let .genre(genre) = place { return genre }
+        return ""
+    }
+
+    /// The order the books are shown in. A view's is its own, kept with it
+    /// on every device; any other list's is this device's to remember.
+    private var order: Binding<BookOrder> {
+        Binding(
+            get: { view.map { BookOrder(sort: $0.sort, descending: $0.descending) } ?? chosen },
+            set: { order in
+                if let view {
+                    books.reorder(view, order)
+                } else {
+                    chosen = order
+                    if let key = place.orderKey { order.remember(for: key) }
+                }
+            }
+        )
+    }
+
     /// What to say when there is nothing here, and what to do about it.
     private var nothing: (title: String, hint: String) {
         switch place {
@@ -37,14 +80,33 @@ struct BookListView: View {
         case .shelf(.want): return ("Nothing is waiting to be read.", "Add a book with +.")
         case .shelf(.read): return ("Nothing read yet.", "A book you finish comes here.")
         case .tag: return ("No book carries this tag.", "")
+        case .genre: return ("No book is of this genre.", "")
+        case .view: return view == nil ? ("This view was deleted.", "") : ("No book matches this view.", "Edit changes what it looks for.")
         default: return ("No books yet.", "Add one with +: look it up by its ISBN or its title, or type it in.")
         }
     }
 
+    /// The books to show. A view that is gone shows none.
+    private func shown(_ sought: String) -> [Book] {
+        if case .view = place, view == nil { return [] }
+        let order = order.wrappedValue
+        return books.list(BookListing(
+            shelf: shelf, tag: tag, genre: genre, text: sought, queryJson: view?.queryJson,
+            sort: order.sort, descending: order.descending
+        ))
+    }
+
     var body: some View {
         let sought = typed.trimmingCharacters(in: .whitespaces)
-        let shown = books.books(shelf: shelf, tag: tag, text: sought)
+        let shown = shown(sought)
         List {
+            if let view, !view.description.isEmpty {
+                // What the view looks for, in words.
+                Text(view.description)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .listRowSeparator(.hidden)
+            }
             ForEach(shown, id: \.id) { book in
                 NavigationLink(value: Place.book(book.id)) {
                     BookRow(book: book, cover: books.cover(of: book), showsShelf: shelf == nil)
@@ -77,7 +139,12 @@ struct BookListView: View {
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                if let view {
+                    // The form the view's search is changed on, on top of its books.
+                    Button("Edit") { show(.search(view.id)) }
+                }
+                BookSortMenu(order: order)
                 Button(action: add) { Label("Add a book", systemImage: "plus") }
             }
         }

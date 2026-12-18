@@ -1,4 +1,5 @@
 @import '../style.css';
+@import '../query.css';
 
 select, textarea { font: inherit; color: inherit; border: 1px solid var(--line); background: var(--bg); border-radius: 8px; padding: 0.5rem 0.7rem; min-width: 0; }
 textarea { resize: vertical; }
@@ -19,7 +20,26 @@ blockquote, .notes, .book .title, .book .by, .book .facts { -webkit-user-select:
 .pane.reading .back, .pane.reading .bar h2 { display: none; }
 .sheet { flex: 1; min-height: 0; overflow-y: auto; }
 .sheet > * { width: 100%; max-width: 44rem; margin: 0 auto; padding: 0 1rem; }
-.sheet > .find { display: block; width: calc(100% - 2rem); max-width: 42rem; margin: 1rem auto 0.4rem; padding: 0.5rem 0.7rem; }
+/* Above a list: what to look for in it, and the order it is in. */
+.sheet > .tools { display: flex; align-items: center; gap: 0.5rem; margin: 1rem auto 0.4rem; }
+.tools .find { flex: 1; min-width: 0; padding: 0.5rem 0.7rem; }
+.tools select { flex-shrink: 1; min-width: 6rem; padding: 0.45rem 0.6rem; font-size: 0.9rem; }
+.tools .find.hidden + select { margin-left: auto; }
+.tools .way { flex-shrink: 0; padding: 0.4rem 0.75rem; }
+
+/* The form a search is put together in, and what a saved one says. */
+.sheet > .searchbox { display: flex; flex-direction: column; gap: 0.55rem; margin-top: 1rem; padding-bottom: 0.9rem; border-bottom: 1px solid var(--line); font-size: 0.9rem; }
+.searchbox-head, .searchbox-save { display: flex; align-items: center; gap: 0.4rem; }
+.searchbox-save input { flex: 1; min-width: 0; padding: 0.35rem 0.6rem; }
+.searchbox-save button { white-space: nowrap; padding: 0.35rem 0.7rem; }
+.searchbox > .danger { align-self: flex-start; padding: 0.3rem 0.7rem; }
+.searchbox p { margin: 0; }
+.searchbox .words { overflow-wrap: anywhere; }
+.searchbox .message:empty { display: none; }
+.sheet > .saved { display: flex; align-items: baseline; gap: 0.7rem; margin: 1rem auto 0; font-size: 0.85rem; color: var(--muted); }
+.saved .words { min-width: 0; overflow-wrap: anywhere; }
+.saved .link { flex-shrink: 0; }
+.saved + .tools { margin-top: 0.5rem; }
 
 /* A cover, and what stands in for one. */
 .cover { flex-shrink: 0; width: 3rem; height: 4.5rem; border-radius: 4px; object-fit: cover; background: var(--panel); box-shadow: 0 1px 3px rgb(0 0 0 / 0.25); }
@@ -37,6 +57,8 @@ blockquote, .notes, .book .title, .book .by, .book .facts { -webkit-user-select:
 .stars { color: var(--accent); letter-spacing: 0.05em; font-size: 0.9rem; }
 .tags { display: flex; flex-wrap: wrap; gap: 0.3rem; }
 .tag { font-size: 0.75rem; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border: 0; border-radius: 999px; padding: 0.05rem 0.5rem; }
+/* A genre is what the book is; a tag is what was stuck on it. */
+.tag.genre { color: var(--text); background: transparent; box-shadow: inset 0 0 0 1px var(--line); }
 .books li.binned button { flex-shrink: 0; padding: 0.3rem 0.7rem; font-size: 0.85rem; }
 .books .none, .quotes .none { padding: 1.2rem 0.4rem; color: var(--muted); border-bottom: 0; }
 
@@ -49,6 +71,7 @@ blockquote, .notes, .book .title, .book .by, .book .facts { -webkit-user-select:
 .book .info .title { margin: 0; font-size: 1.4rem; font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }
 .book .facts { font-size: 0.85rem; color: var(--muted); }
 .book .tags button.tag { cursor: pointer; }
+.book .tags button.genre:hover { box-shadow: inset 0 0 0 1px var(--accent); }
 .book .standing { margin-top: 0.4rem; font-weight: 600; }
 .book .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .book .rate { display: flex; gap: 0.1rem; margin-left: -0.3rem; }
@@ -90,6 +113,11 @@ dialog.lookup .found li + li { border-top: 1px solid var(--line); }
 dialog.lookup .found button { display: flex; flex-direction: column; align-items: flex-start; gap: 0.1rem; width: 100%; border: 0; border-radius: 0; padding: 0.5rem 0.7rem; text-align: left; }
 dialog.lookup .found button:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 dialog.lookup .found .title { font-weight: 600; overflow-wrap: anywhere; }
+dialog.lookup .found .genres { font-size: 0.75rem; }
+.choices { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: -0.3rem; }
+.choices:empty { display: none; }
+.choices .tag { cursor: pointer; padding: 0.15rem 0.6rem; font-size: 0.8rem; }
+.choices .tag[aria-pressed='true'] { color: var(--accent-text); background: var(--accent); box-shadow: none; }
 dialog.lookup .found .none { padding: 0.5rem 0.7rem; color: var(--muted); font-size: 0.9rem; }
 .coverfield { display: flex; align-items: center; gap: 0.9rem; }
 .coverfield .buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
