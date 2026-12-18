@@ -35,6 +35,9 @@ struct RecipeAddView: View {
     @State private var picked: [PhotosPickerItem] = []
     /// How many of the pictures that were picked are still being taken in.
     @State private var taking = 0
+    /// The pictures that are being taken in, and those that wait for them:
+    /// the last of the batches, which ends when all before it have.
+    @State private var takingIn: Task<Void, Never>?
     @State private var shooting = false
     /// What there is to say about the pictures.
     @State private var hint = ""
@@ -161,14 +164,22 @@ struct RecipeAddView: View {
                 shooting = false
                 // As the camera took it, at the weight of a photo.
                 guard let picture = image?.jpegData(compressionQuality: 0.92) else { return }
-                Task { await take([picture]) }
+                let taken: [Data?] = [picture]
+                takeIn(1) { taken }
             }
             .ignoresSafeArea()
         }
         .onChange(of: picked) { items in
             guard !items.isEmpty else { return }
             picked = []
-            Task { await load(items) }
+            takeIn(items.count) {
+                // One after the other, as they were chosen. One that cannot be read is none.
+                var pictures: [Data?] = []
+                for item in items {
+                    pictures.append(try? await item.loadTransferable(type: Data.self))
+                }
+                return pictures
+            }
         }
         .onChange(of: kind) { _ in problem = "" }
         .onDisappear { asking?.cancel() }
@@ -205,7 +216,8 @@ struct RecipeAddView: View {
                 }
             }
             if chosen.count + taking < limit {
-                PhotosPicker(selection: $picked, maxSelectionCount: limit - chosen.count - taking, matching: .images) {
+                // The pages are read in the order they are chosen in, and the picker numbers them so.
+                PhotosPicker(selection: $picked, maxSelectionCount: limit - chosen.count - taking, selectionBehavior: .ordered, matching: .images) {
                     Label(chosen.isEmpty ? (kind == .dish ? "Choose a photo" : "Choose photos") : "Add more photos", systemImage: "photo.on.rectangle")
                 }
                 .disabled(busy)
@@ -242,30 +254,31 @@ struct RecipeAddView: View {
             : "\(model) is reading. This can take a minute…"
     }
 
-    /// Takes in the pictures chosen from the library, in their order.
-    private func load(_ items: [PhotosPickerItem]) async {
-        taking += items.count
-        var pictures: [Data] = []
-        var unread = 0
-        for item in items {
-            if let picture = try? await item.loadTransferable(type: Data.self) {
-                pictures.append(picture)
-            } else {
-                unread += 1
+    /// Takes pictures in: puts them with those to read, each with a small
+    /// one of it to show. `count` of them are on their way, from the
+    /// library or from the camera, and `pictures` fetches them.
+    ///
+    /// One batch at a time, each after the one before it: a page that has
+    /// to come from iCloud first is not overtaken by one that is on the
+    /// phone, chosen after it. The pages are sent to be read in the order
+    /// they stand in here, and that is the order they were chosen in.
+    private func takeIn(_ count: Int, _ pictures: @escaping () async -> [Data?]) {
+        taking += count
+        let before = takingIn
+        takingIn = Task {
+            await before?.value
+            var unread = 0
+            for picture in await pictures() {
+                guard let picture else {
+                    unread += 1
+                    taking -= 1
+                    continue
+                }
+                let small = await Task.detached { smallPicture(from: picture, side: 240, limit: 64 * 1024) }.value
+                taking -= 1
+                if chosen.count < limit { chosen.append(Chosen(picture: picture, small: small.flatMap { UIImage(data: $0) })) }
             }
-        }
-        taking -= items.count
-        await take(pictures)
-        if unread > 0 { problem = unread == 1 ? "A picture could not be read." : "\(unread) pictures could not be read." }
-    }
-
-    /// Puts pictures with those to read, each with a small one of it to show.
-    private func take(_ pictures: [Data]) async {
-        taking += pictures.count
-        for picture in pictures {
-            let small = await Task.detached { smallPicture(from: picture, side: 240, limit: 64 * 1024) }.value
-            taking -= 1
-            if chosen.count < limit { chosen.append(Chosen(picture: picture, small: small.flatMap { UIImage(data: $0) })) }
+            if unread > 0 { problem = unread == 1 ? "A picture could not be read." : "\(unread) pictures could not be read." }
         }
     }
 
