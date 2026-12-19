@@ -11,6 +11,7 @@ struct MyrecipesApp: App {
             Group {
                 if let recipes = app.recipes {
                     RecipeHomeView(recipes: recipes, signOut: app.signOut)
+                        .modifier(AccountTheme(model: recipes))
                         .transition(.opacity)
                 } else {
                     SignInView(

@@ -11,6 +11,7 @@ struct MybooksApp: App {
             Group {
                 if let books = app.books {
                     BookHomeView(books: books, signOut: app.signOut)
+                        .modifier(AccountTheme(model: books))
                         .transition(.opacity)
                 } else {
                     SignInView(

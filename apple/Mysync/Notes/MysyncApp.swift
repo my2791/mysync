@@ -11,6 +11,7 @@ struct MysyncApp: App {
             Group {
                 if let notes = app.notes {
                     NoteListView(notes: notes, signOut: app.signOut)
+                        .modifier(AccountTheme(model: notes))
                         .transition(.opacity)
                 } else {
                     SignInView(

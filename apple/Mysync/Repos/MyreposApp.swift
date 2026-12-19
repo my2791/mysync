@@ -11,6 +11,7 @@ struct MyreposApp: App {
             Group {
                 if let repos = app.repos {
                     RepoHomeView(repos: repos, signOut: app.signOut)
+                        .modifier(AccountTheme(model: repos))
                         .transition(.opacity)
                 } else {
                     SignInView(

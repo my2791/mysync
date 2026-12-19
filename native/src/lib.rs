@@ -1837,7 +1837,7 @@ pub struct RecipeModel {
     pub name: String,
 }
 
-/// The models a recipe can be read by, the most able first.
+/// The models a recipe can be read by, grouped by provider.
 #[uniffi::export]
 pub fn recipe_models() -> Vec<RecipeModel> {
     recipes::MODELS.iter().map(|(id, name)| RecipeModel { id: (*id).into(), name: (*name).into() }).collect()
@@ -2584,6 +2584,14 @@ impl Replica {
     /// The notes whose text links to this note.
     pub fn linking_to(&self, id: String) -> Vec<Note> {
         all(lock(&self.0).linking_to(&id))
+    }
+
+    pub fn theme(&self) -> String {
+        lock(&self.0).theme().into()
+    }
+
+    pub fn set_theme(&self, theme: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).set_theme(&theme, now)?)
     }
 
     /// Number of changes not yet confirmed by the server.

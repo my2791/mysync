@@ -11,6 +11,7 @@ struct MycontactsApp: App {
             Group {
                 if let contacts = app.contacts {
                     ContactListView(contacts: contacts, signOut: app.signOut)
+                        .modifier(AccountTheme(model: contacts))
                         .transition(.opacity)
                 } else {
                     SignInView(

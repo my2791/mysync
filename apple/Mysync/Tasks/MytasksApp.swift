@@ -11,6 +11,7 @@ struct MytasksApp: App {
             Group {
                 if let tasks = app.tasks {
                     TaskHomeView(tasks: tasks, signOut: app.signOut)
+                        .modifier(AccountTheme(model: tasks))
                         .transition(.opacity)
                 } else {
                     SignInView(
