@@ -12,6 +12,7 @@ struct MyfilesApp: App {
             Group {
                 if let files = app.files {
                     FileHomeView(files: files, signOut: app.signOut)
+                        .modifier(AccountTheme(model: files))
                         .id(ObjectIdentifier(files))
                         .transition(.opacity)
                 } else {

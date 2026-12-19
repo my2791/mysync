@@ -2,7 +2,9 @@
 // its two-step sign-in are changed, for the notes, the vault, the tasks and the contacts alike. Its
 // sign-in is the site's: signed in here is signed in to the apps.
 
-import init, { Session } from '../core/mysync_core.js'
+import init, { Replica, Session } from '../core/mysync_core.js'
+import { core, send } from '../api.js'
+import { applyTheme, rememberTheme } from '../theme.js'
 import { accountState, createAccount, devices, endDevice, maySignOut, signIn, signOut, signOutOthers, signedOutByServer } from '../account.js'
 import { passwordForm, signInForm, twoStepForm } from '../account-forms.js'
 import { h } from '../dom.js'
@@ -25,6 +27,7 @@ async function boot() {
 }
 
 function showSignIn(last, notice = '') {
+  applyTheme('system')
   show(signInForm({
     here: 'account',
     title: 'mysync account',
@@ -47,6 +50,7 @@ async function showAccount(session, notice = '') {
   const page = h('main.account')
 
   function leave(notice) {
+    document.removeEventListener('visibilitychange', refreshTheme)
     link.free()
     showSignIn(session, notice)
   }
@@ -149,9 +153,56 @@ async function showAccount(session, notice = '') {
     othersButton.disabled = false
   }
 
+  const themeHint = h('span.hint', { id: 'theme-hint', role: 'status' })
+  const themeHelp = 'Applies to all apps. System follows this device’s appearance.'
+  const theme = h('select', { id: 'theme', 'aria-label': 'Theme', 'aria-describedby': 'theme-hint' },
+    h('option', { value: 'system' }, 'System'),
+    h('option', { value: 'light' }, 'Light'),
+    h('option', { value: 'dark' }, 'Dark'),
+  )
+  // The account page has no app database. Read just this setting, including
+  // before a change in case another device updated it while the page was open.
+  async function syncTheme(choice) {
+    const prefs = new Replica(session.masterKey, '[]')
+    theme.disabled = true
+    themeHint.textContent = choice ? 'Saving…' : themeHelp
+    try {
+      const history = await send(link.history_request(prefs.theme_id()))
+      if (!page.isConnected) return
+      core(() => prefs.load_theme(history))
+      if (choice) {
+        prefs.set_theme(choice, Date.now())
+        for (let attempt = 0; prefs.unsent() && attempt < 3; attempt++) {
+          const answer = await send(core(() => link.theme_sync_request(prefs)))
+          if (!page.isConnected) return
+          core(() => link.finish_sync(prefs, answer))
+        }
+        if (prefs.unsent()) throw new Error('Please try again.')
+      }
+      rememberTheme(session, prefs)
+      themeHint.textContent = themeHelp
+      if (choice) accountState(link).then((state) => setStored(state.items), () => {})
+    } catch (error) {
+      if (!page.isConnected) return
+      applyTheme()
+      themeHint.textContent = choice ? 'Could not save the theme. ' + error.message : 'Could not check the saved theme. Showing the last choice on this device.'
+    } finally {
+      prefs.free()
+      theme.disabled = false
+    }
+  }
+  theme.onchange = () => {
+    applyTheme(theme.value)
+    syncTheme(theme.value)
+  }
+  function refreshTheme() {
+    if (!document.hidden && !theme.disabled) syncTheme()
+  }
+
   page.append(
     h('h1', {}, 'mysync account'),
     h('p.who', {}, 'Signed in as ', h('strong', {}, session.username), ' on ', new URL(session.server).host, '.'),
+    h('section', {}, h('span', {}, h('strong', {}, 'Theme'), themeHint), theme),
     h('section', {},
       h('span', {}, h('strong', {}, 'Password'), h('span.hint', {}, 'The one password for your notes, your passwords, your tasks and your contacts. Changing it signs your other devices out.')),
       h('button', { type: 'button', onclick: () => passwordForm({ link, parent: page, say }) }, 'Change…'),
@@ -171,6 +222,9 @@ async function showAccount(session, notice = '') {
     appMenu('account'),
   )
   show(page)
+  applyTheme()
+  document.addEventListener('visibilitychange', refreshTheme)
+  syncTheme()
   try {
     const state = await accountState(link)
     setTwoStep(state.twoStep)

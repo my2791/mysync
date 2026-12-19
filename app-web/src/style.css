@@ -14,19 +14,23 @@
   color: var(--text);
   background: var(--bg);
 }
+/* Match the loading screen to the browser while the app script downloads. */
 @media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #171a18;
-    --panel: #1f2421;
-    --text: #e8e6df;
-    --muted: #9aa19c;
-    --line: #333a36;
-    --accent: #7fc4ae;
-    --accent-text: #0f1a16;
-    --danger: #ff8d7f;
-    --warn-bg: #3d3214;
-    --warn-text: #f3dfa4;
-  }
+  :root:not([data-theme]) { --bg: #171a18; --muted: #9aa19c; }
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #171a18;
+  --panel: #1f2421;
+  --text: #e8e6df;
+  --muted: #9aa19c;
+  --line: #333a36;
+  --accent: #7fc4ae;
+  --accent-text: #0f1a16;
+  --danger: #ff8d7f;
+  --warn-bg: #3d3214;
+  --warn-text: #f3dfa4;
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }

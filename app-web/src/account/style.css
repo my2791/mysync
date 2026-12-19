@@ -6,6 +6,7 @@
 .account section { display: flex; align-items: center; gap: 1rem; border: 1px solid var(--line); border-radius: 10px; padding: 0.8rem 0.9rem; background: var(--panel); }
 .account section > span { display: flex; flex-direction: column; gap: 0.2rem; flex: 1; min-width: 0; }
 .account section button { flex-shrink: 0; background: var(--bg); }
+.account select { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 0.45rem 0.6rem; }
 .account .said { min-height: 1.5em; margin: 0; font-size: 0.9rem; }
 .account nav.apps { padding: 0; }
 .account .synced { display: flex; flex-direction: column; gap: 0.15rem; }

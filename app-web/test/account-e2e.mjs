@@ -12,10 +12,11 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { extname, join, normalize } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright'
 
-const root = new URL('../..', import.meta.url).pathname
+const root = fileURLToPath(new URL('../..', import.meta.url))
 const port = 19000 + Math.floor(Math.random() * 900)
 const api = `http://127.0.0.1:${port}`
 const site = `http://localhost:${port + 2000}`
@@ -28,7 +29,7 @@ const binary = process.env.MYSYNC_BIN || join(root, 'target/debug/mysync')
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json' }
 const serve = (folder, origin) =>
   createServer((request, response) => {
-    const path = normalize(new URL(request.url, origin).pathname).replace(/\/$/, '/index.html')
+    const path = normalize(new URL(request.url, origin).pathname.replace(/\/$/, '/index.html'))
     try {
       const body = readFileSync(join(root, 'app-web', folder, path))
       response.writeHead(200, { 'content-type': types[extname(path)] || 'application/octet-stream' }).end(body)
@@ -146,6 +147,30 @@ try {
   assert.match(await account.locator('.synced').innerText(), /Tasks: not synced yet/)
   await picture(account, 'last-synced')
 
+  // System follows each device live. Explicit choices reach open tabs,
+  // survive signing back in and sync to a browser without any local cache.
+  const theme = account.getByLabel('Theme', { exact: true })
+  const scheme = (page, expected) => page.waitForFunction((value) => {
+    const style = getComputedStyle(document.documentElement)
+    const background = value === 'dark' ? '#171a18' : '#fbfaf7'
+    return style.colorScheme === value && style.getPropertyValue('--bg').trim() === background &&
+      document.querySelector('meta[name="theme-color"]').content === background
+  }, expected)
+  assert.equal(await theme.inputValue(), 'system')
+  await notes.emulateMedia({ colorScheme: 'dark' })
+  await scheme(notes, 'dark')
+  await notes.emulateMedia({ colorScheme: 'light' })
+  await scheme(notes, 'light')
+  await vault.emulateMedia({ colorScheme: 'dark' })
+  await theme.selectOption('light')
+  await scheme(vault, 'light')
+  await theme.selectOption('system')
+  await scheme(vault, 'dark')
+  await scheme(notes, 'light')
+  await theme.selectOption('dark')
+  await scheme(notes, 'dark')
+  await scheme(account, 'dark')
+
   // The menu leads from the vault to the account page and back, signed in all along.
   await vault.locator('nav.apps').getByRole('link', { name: 'Account' }).click()
   await vault.getByText('Signed in as davide').waitFor()
@@ -158,6 +183,10 @@ try {
   // Signing out anywhere is signing out everywhere, and says what would be
   // lost with it; signing in anywhere is signing in everywhere.
   await context.setOffline(true)
+  await theme.selectOption('light')
+  await account.getByText(/Could not save the theme/).waitFor()
+  assert.equal(await theme.inputValue(), 'dark')
+  await scheme(account, 'dark')
   await notes.getByRole('button', { name: 'New note' }).first().click()
   await notes.locator('.cm-content').click()
   await notes.keyboard.type('not sent yet')
@@ -191,6 +220,8 @@ try {
   await notes.getByRole('button', { name: 'Sign in' }).waitFor()
   await account.getByRole('button', { name: 'Sign in' }).waitFor()
   await eventually(async () => assert.deepEqual(await databases(), []), 'nothing of the account is left')
+  assert.equal(await account.evaluate(() => localStorage.getItem('mysync.theme')), null)
+  await scheme(notes, 'light')
   assert.deepEqual(await account.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith('mysync.synced.'))), [])
   assert.equal(await account.getByLabel('Username').inputValue(), 'davide')
 
@@ -203,6 +234,8 @@ try {
   await account.getByText('Signed in as davide').waitFor()
   await vault.locator('.sidebar').waitFor()
   await notes.locator('.notes li', { hasText: 'not sent yet' }).waitFor()
+  await scheme(notes, 'dark')
+  assert.equal(await theme.inputValue(), 'dark')
 
   // Signing out everywhere else: this browser stays signed in, another one
   // is signed out and gets back in with the same password.
@@ -210,6 +243,7 @@ try {
   await fill(elsewhere, first)
   await elsewhere.getByRole('button', { name: 'Sign in' }).click()
   await elsewhere.locator('.sidebar').waitFor()
+  await scheme(elsewhere, 'dark')
   const phone = await open('phone', vaultPage, 'Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Mobile/15E148 Safari/604.1')
   await fill(phone, first)
   await phone.getByRole('button', { name: 'Sign in' }).click()
@@ -319,5 +353,5 @@ try {
   await browser.close()
   server.kill()
   for (const web of webs) web.close()
-  rmSync(dir, { recursive: true, force: true })
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 }

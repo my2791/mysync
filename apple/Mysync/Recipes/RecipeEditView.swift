@@ -2,7 +2,7 @@ import MysyncCore
 import SwiftUI
 import UIKit
 
-/// What Claude made of what it was given, to be checked before it is
+/// What the model made of what it was given, to be checked before it is
 /// saved, and the pictures it read: they are the recipe's once it is.
 struct ScanRead {
     let scanned: ScannedRecipe
@@ -182,7 +182,7 @@ struct RecipeEditView: View {
     }
 }
 
-/// The form a recipe is written on: a new one, empty or as Claude read it,
+/// The form a recipe is written on: a new one, empty or as the model read it,
 /// or one being changed. It stands inside a NavigationStack.
 struct RecipeForm: View {
     @ObservedObject var recipes: RecipesModel
@@ -334,6 +334,9 @@ struct RecipeForm: View {
                     .font(.footnote)
             } icon: {
                 Image(systemName: read.kind == .dish ? "sparkles" : "text.viewfinder")
+            }
+            if read.kind == .link, let link = linkOf(read.scanned.typed.source) {
+                Link("Original recipe on \(hostName(of: link))", destination: link)
             }
             if !read.scanned.unclear.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {

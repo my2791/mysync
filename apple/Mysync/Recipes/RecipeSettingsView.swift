@@ -29,6 +29,19 @@ struct RecipeSettingsView: View {
                         Label(done, systemImage: "checkmark.circle.fill").foregroundStyle(Color.mysync)
                     }
                 }
+                Section {
+                    Picker("Model", selection: Binding(get: { recipes.settings.model }, set: { recipes.setModel($0) })) {
+                        ForEach(recipeModels(), id: \.id) { model in
+                            Text(model.id.hasPrefix("gpt-") ? "ChatGPT · \(model.name)" : model.name).tag(model.id)
+                        }
+                    }
+                } header: {
+                    Text("Read by")
+                } footer: {
+                    Text(recipes.usesOpenAI
+                        ? "Choose mini for lower cost or GPT-5.4 for more complex recipes."
+                        : "Opus works best for handwriting and identifying dishes. Sonnet costs less, and Haiku suits printed recipes and text.")
+                }
                 keySection
                 Section {
                     TextField("English", text: $language)
@@ -48,15 +61,6 @@ struct RecipeSettingsView: View {
                     Text("Every recipe is written in this language when it is read, whatever language it was in. Recipes you already have stay as they are.")
                 }
                 Section {
-                    Picker("Model", selection: Binding(get: { recipes.settings.model }, set: { recipes.setModel($0) })) {
-                        ForEach(recipeModels(), id: \.id) { Text($0.name).tag($0.id) }
-                    }
-                } header: {
-                    Text("Read by")
-                } footer: {
-                    Text("Opus reads handwriting and guesses dishes best, at roughly 5 cents a recipe; Sonnet at roughly 3; Haiku well under one, and best kept for printed recipes and text. Anthropic bills your API key for it.")
-                }
-                Section {
                     Button {
                         export = JsonFile(data: recipes.exportJson())
                     } label: {
@@ -65,7 +69,7 @@ struct RecipeSettingsView: View {
                 } header: {
                     Text("Backup")
                 } footer: {
-                    Text("The export is a .json file with every recipe, readable without mysync. Photos are left out, and so is the API key. The file is not encrypted; keep one somewhere that is not this device or your server.")
+                    Text("The export is a readable .json file with every recipe. Photos and API keys are left out. Keep a copy outside this device and your server.")
                 }
                 Section {
                     NavigationLink {
@@ -93,7 +97,7 @@ struct RecipeSettingsView: View {
             .confirmationDialog("Forget the API key?", isPresented: $confirmingForget, titleVisibility: .visible) {
                 Button("Forget the key", role: .destructive, action: forgetKey)
             } message: {
-                Text("It is forgotten on all your devices. Recipes cannot be read from photos, texts or links until a key is kept again; the recipes you have stay.")
+                Text("This provider’s key will be forgotten on all your devices. Your recipes and other keys stay.")
             }
             .fileExporter(
                 isPresented: Binding(get: { export != nil }, set: { if !$0 { export = nil } }),
@@ -108,6 +112,12 @@ struct RecipeSettingsView: View {
                 }
             }
             .onAppear { language = recipes.settings.language }
+            .onChange(of: recipes.usesOpenAI) { _ in
+                key = ""
+                keyProblem = ""
+                done = ""
+                confirmingForget = false
+            }
             .onChange(of: recipes.settings.language) { changed in
                 // Changed on another device while this is open.
                 language = changed
@@ -115,7 +125,7 @@ struct RecipeSettingsView: View {
         }
     }
 
-    /// The key Claude is asked with: whether one is kept, how it ends, and
+    /// The selected provider's key: whether one is kept, how it ends, and
     /// the way to keep another or to forget it.
     private var keySection: some View {
         Section {
@@ -140,9 +150,12 @@ struct RecipeSettingsView: View {
                 Button("Forget the key", role: .destructive) { confirmingForget = true }
             }
         } header: {
-            Text("API key for Claude")
+            Text(recipes.usesOpenAI ? "OpenAI API key" : "API key for Claude")
         } footer: {
-            Text("Recipes are read by Claude, with a key of your own from the Claude Console (platform.claude.com): a Claude subscription alone does not come with one. The key is kept with your account, encrypted like your recipes, so that every device of yours has it and your mysync server cannot read it. It is sent to Anthropic alone, with what is to be read.")
+            Text(recipes.usesOpenAI
+                ? "Use a key from platform.openai.com. OpenAI bills API usage separately from your ChatGPT subscription."
+                : "Use a key from the Claude Console (platform.claude.com). Anthropic bills API usage separately from your Claude subscription.")
+            Text("Each provider’s key is encrypted and synced across your devices. Only the selected provider receives its key when you read a recipe.")
         }
     }
 

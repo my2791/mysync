@@ -258,8 +258,10 @@ async function openBooks(session) {
     const genres = books.genres()
     const saved = books.views()
     views.replaceChildren(
+      h('li.label', {}, 'Default views'),
       ...SHELVES.map(([shelf, name]) => entry({ shelf }, name, counts[shelf])),
       entry({ shelf: '' }, 'All books', counts.want + counts.reading + counts.read),
+      h('li.label', {}, 'Explore'),
       entry('quotes', 'Quotes', counts.quotes),
       entry('photos', 'Photos', counts.photos),
       entry('search', 'Search', ''),

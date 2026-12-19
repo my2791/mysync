@@ -73,12 +73,14 @@ const FIELDS = [
 const COUNTS = { time: 'Minutes it takes', servings: 'Number of servings', calories: 'kcal a serving', photos: 'Number of photos' }
 const CAME_FROM = [['paper', 'A photo of the recipe'], ['dish', 'A photo of the dish'], ['text', 'Text'], ['link', 'A web page'], ['typed', 'Typed in']]
 const BY_TITLE = { sort: 'title', descending: false }
+const providerOf = (model) => model.startsWith('gpt-') ? 'openai' : 'anthropic'
+const modelName = (id) => recipeModels().find(([model]) => id === model || id.startsWith(model + '-20'))?.[1] || id || 'The model'
 /** What a recipe is read from, as the core names each, and what the form says of it. */
 const KINDS = [
   ['paper', 'A recipe on paper', 'Photos of its pages, in their order: handwritten, printed, a page of a book.'],
-  ['dish', 'A finished dish', 'A photo of what was cooked. Claude suggests a recipe that makes it: a guess, to cook from and to correct.'],
+  ['dish', 'A finished dish', 'Use a photo of the finished dish to get a suggested recipe you can adjust.'],
   ['text', 'Text', 'A recipe as text, from anywhere: a message, a page, your own words.'],
-  ['link', 'A link', 'The address of a page with a recipe. Claude fetches the page itself; one that needs a sign-in, or that a script draws, cannot be read: paste its text instead.'],
+  ['link', 'A link', 'Enter a public recipe URL. If the page cannot be read, paste its text instead.'],
 ]
 
 async function openRecipes(session) {
@@ -745,7 +747,7 @@ async function openRecipes(session) {
   }
 
   /**
-   * The way to a new recipe: read by Claude from photos of it, from a
+   * The way to a new recipe: read from photos of it, from a
    * photo of the dish, from text or from a page on the web; or typed in.
    */
   function addRecipe() {
@@ -757,7 +759,7 @@ async function openRecipes(session) {
     let kind = 'paper'
     /** The photos chosen, in the order they are read in: `[{ file, url }]`. */
     let chosen = []
-    /** While Claude reads: what gives it up. */
+    /** Cancels an active request. */
     let asking = null
     const forget = () => {
       for (const { url } of chosen) URL.revokeObjectURL(url)
@@ -776,7 +778,18 @@ async function openRecipes(session) {
       close()
     }
     const about = h('p.hint')
-    const noKey = h('p.nokey', {}, 'Reading a recipe needs your own API key for Claude. ', h('button.link', { type: 'button', onclick: () => { close(); showSettings() } }, 'Add it in the settings'), '.')
+    const keyNeeded = h('span')
+    const noKey = h('p.nokey', {}, keyNeeded, h('button.link', { type: 'button', onclick: () => { close(); showSettings() } }, 'Add it in the settings'), '.')
+    const destination = h('p.hint')
+    function refreshReader() {
+      const { model, hasKey } = recipes.settings()
+      const openai = providerOf(model) === 'openai'
+      keyNeeded.textContent = `Reading a recipe needs your own ${openai ? 'OpenAI' : 'Claude'} API key. `
+      noKey.classList.toggle('hidden', hasKey)
+      const service = openai ? 'OpenAI (api.openai.com)' : 'Anthropic (api.anthropic.com)'
+      destination.textContent = `Reading sends this directly to ${service} with your API key. Your mysync server does not receive the request.`
+      if (openai && kind === 'link') destination.textContent += ' OpenAI uses web search to open the page.'
+    }
     const picker = h('input', { type: 'file', name: 'pictures', accept: 'image/*', multiple: true, hidden: true, 'aria-label': 'Photos to read', onchange: () => {
       const files = [...picker.files]
       picker.value = ''
@@ -822,7 +835,7 @@ async function openRecipes(session) {
       for (const field of [hint, text, link]) field.disabled = !!asking
       readButton.classList.toggle('hidden', !!asking)
       stopButton.classList.toggle('hidden', !asking)
-      noKey.classList.toggle('hidden', recipes.settings().hasKey)
+      refreshReader()
       showChosen()
     }
     function stop() {
@@ -846,7 +859,7 @@ async function openRecipes(session) {
       const mine = (asking = new AbortController())
       showKind()
       tellUnsent()
-      const model = recipeModels().find(([id]) => id === recipes.settings().model)?.[1] || 'Claude'
+      const model = modelName(recipes.settings().model)
       message.textContent = kind === 'link' ? `${model} is fetching the page and reading it. This can take a minute or two…` : `${model} is reading. This can take a minute…`
       try {
         const scanned = await recipes.scan({ source: kind, text: said, pictures: files }, mine.signal)
@@ -866,7 +879,7 @@ async function openRecipes(session) {
         message.textContent = error?.message || String(error)
       }
     }
-    reading = { dialog, close, busy: () => !!asking, refresh: () => noKey.classList.toggle('hidden', recipes.settings().hasKey) }
+    reading = { dialog, close, busy: () => !!asking, refresh: () => { if (!asking) refreshReader() } }
     dialog.append(
       h('header.bar', {}, h('strong', {}, 'Add a recipe'), h('span.spacer'), h('button', { type: 'button', onclick: cancel }, 'Close')),
       // What is typed is checked by the core, which says what is wrong with it in words.
@@ -877,7 +890,7 @@ async function openRecipes(session) {
         pictures,
         text,
         link,
-        h('p.hint', {}, 'Reading sends this from your device straight to Anthropic (api.anthropic.com), with your API key. It does not go through your mysync server, and nothing else of your account goes with it.'),
+        destination,
         message,
         h('div.actions', {}, h('button.link', { type: 'button', onclick: () => { if (asking) return; close(); edit(null) } }, 'Type it in instead'), h('span.spacer'), stopButton, h('button', { type: 'button', onclick: cancel }, 'Cancel'), readButton),
       ),
@@ -890,7 +903,7 @@ async function openRecipes(session) {
 
   /**
    * The form a recipe is written in: that of the recipe `id`, or of a new
-   * one. `read` is what Claude made of what it was given: `{ typed,
+   * one. `read` is what the model returned: `{ typed,
    * unclear, model, pictures, kind }`, which fills the form of a new one
    * in, to be checked before it is saved.
    */
@@ -1044,7 +1057,7 @@ async function openRecipes(session) {
       changed,
       // Leaves the form without the user's say (the page closes, the site
       // is signed out): what was typed is kept if the core will take it,
-      // but not over what another device changed meanwhile. What Claude
+      // but not over what another device changed meanwhile. What the model
       // read is not: that is a recipe only once the cook has checked it
       // and said so. Until then it is a draft, which the browser warns of
       // losing (`hasDraft`) and which goes with the form.
@@ -1053,7 +1066,8 @@ async function openRecipes(session) {
         close()
       },
     }
-    const reader = read && (recipeModels().find(([model]) => model === read.model)?.[1] || 'Claude')
+    const reader = read && modelName(read.model)
+    const original = read?.kind === 'link' && linkOf(read.typed.source)
     dialog.append(
       h('header.bar', {}, h('strong', {}, recipe ? 'Recipe' : read ? 'Check the recipe' : 'New recipe'), h('span.spacer'), h('button', { type: 'button', onclick: cancel }, 'Close')),
       h('form.body.fields', { onsubmit, oninput: tellUnsent },
@@ -1061,6 +1075,7 @@ async function openRecipes(session) {
           h('p', {}, read.kind === 'dish'
             ? `${reader} suggests this from the photo: a guess at how the dish is made, not the recipe it was cooked from. Correct what you know better.`
             : `${reader} read this. Check it against the original before you save: amounts above all.`),
+          original && h('a', { href: original.href, target: '_blank', rel: 'noopener noreferrer' }, `Original recipe on ${original.host}`),
           read.unclear.length > 0 && h('p', {}, 'Not certain:'),
           read.unclear.length > 0 && h('ul.unclear', {}, read.unclear.map((what) => h('li', {}, what)))),
         h('label', {}, 'Title', title),
@@ -1095,11 +1110,13 @@ async function openRecipes(session) {
       if (settingsShown?.dialog === dialog) settingsShown = null
       dialog.remove()
     }
+    const keyTitle = h('strong')
+    const keyHint = h('span.hint')
     const keyState = h('span.hint')
     const key = h('input', { type: 'password', name: 'apikey', placeholder: 'sk-ant-…', 'aria-label': 'API key', autocomplete: 'off', spellcheck: 'false' })
     const keyMessage = h('p.message', { role: 'status' })
     const forgetKey = h('button.danger', { type: 'button', onclick: () => {
-      if (!confirm('Forget the API key?\n\nIt is forgotten on all your devices. Recipes cannot be read until a key is added again.')) return
+      if (!confirm(`Forget the ${provider.value === 'openai' ? 'OpenAI' : 'Claude'} API key on all your devices?`)) return
       keyMessage.textContent = ''
       attempt(() => recipes.setKey(''), keyMessage)
     } }, 'Forget the key')
@@ -1112,11 +1129,35 @@ async function openRecipes(session) {
       key.value = ''
     }
     const language = h('input', { type: 'text', name: 'language', maxlength: '60', autocomplete: 'off', 'aria-label': 'Language', onchange: () => { attempt(() => recipes.setLanguage(language.value)); refresh() } })
-    const model = h('select', { name: 'model', 'aria-label': 'Model', onchange: () => attempt(() => recipes.setModel(model.value)) },
-      recipeModels().map(([id, name]) => h('option', { value: id }, name)))
+    const models = recipeModels()
+    const provider = h('select', { name: 'provider', 'aria-label': 'Provider', onchange: () => {
+      const [id] = models.find(([id]) => providerOf(id) === provider.value)
+      attempt(() => recipes.setModel(id))
+      refresh()
+    } }, h('option', { value: 'anthropic' }, 'Claude'), h('option', { value: 'openai' }, 'ChatGPT (OpenAI)'))
+    const model = h('select', { name: 'model', 'aria-label': 'Model', onchange: () => attempt(() => recipes.setModel(model.value)) })
+    const modelHint = h('span.hint')
+    let displayedProvider
     // The settings are the account's: another device may change them while this is open.
     const refresh = () => {
       const settings = recipes.settings()
+      const current = providerOf(settings.model)
+      provider.value = current
+      if (current !== displayedProvider) {
+        displayedProvider = current
+        key.value = ''
+        keyMessage.textContent = ''
+        const openai = current === 'openai'
+        keyTitle.textContent = openai ? 'OpenAI API key' : 'API key for Claude'
+        key.placeholder = openai ? 'sk-…' : 'sk-ant-…'
+        keyHint.textContent = openai
+          ? 'Use a key from platform.openai.com. OpenAI bills API usage separately from your ChatGPT subscription.'
+          : 'Use a key from the Claude Console (platform.claude.com). Anthropic bills API usage separately from your Claude subscription.'
+        modelHint.textContent = openai
+          ? 'Choose mini for lower cost or GPT-5.4 for more complex recipes.'
+          : 'Opus works best for handwriting and identifying dishes. Sonnet costs less, and Haiku suits printed recipes and text.'
+        model.replaceChildren(...models.filter(([id]) => providerOf(id) === current).map(([id, name]) => h('option', { value: id }, name)))
+      }
       keyState.textContent = settings.hasKey ? `A key is kept${settings.keyEnding ? `: it ends in ${settings.keyEnding}` : ''}.` : 'No key yet.'
       forgetKey.classList.toggle('hidden', !settings.hasKey)
       if (document.activeElement !== language) language.value = settings.language
@@ -1127,16 +1168,17 @@ async function openRecipes(session) {
     dialog.append(
       h('header.bar', {}, h('strong', {}, 'Settings'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')),
       h('div.body', {},
-        h('div.option', {}, h('span', {}, h('strong', {}, 'API key for Claude'),
-          h('span.hint', {}, 'Recipes are read by Claude, with a key of your own from the Claude Console (platform.claude.com): a Claude subscription alone does not come with one. The key is kept with your account, encrypted like your recipes, so that every device of yours has it and your mysync server cannot read it. Reading a recipe costs a few cents on that key.'),
+        h('label.setting', {}, h('strong', {}, 'Provider'), provider),
+        h('label.setting', {}, h('span', {}, h('strong', {}, 'Model'), modelHint), model),
+        h('div.option', {}, h('span', {}, keyTitle, keyHint,
+          h('span.hint', {}, 'Each provider’s key is encrypted and synced across your devices. Only the selected provider receives its key when you read a recipe.'),
           keyState)),
         h('form.fields.key', { onsubmit: saveKey }, h('div.row', {}, key, h('button', { type: 'submit' }, 'Keep this key')), keyMessage),
         forgetKey,
         h('hr'),
         h('label.setting', {}, h('span', {}, h('strong', {}, 'Language'), h('span.hint', {}, 'Every recipe that is read is written down in this language, whatever it was written in. Recipes that are there stay as they are.')), language),
-        h('label.setting', {}, h('span', {}, h('strong', {}, 'Model'), h('span.hint', {}, 'Opus reads handwriting and guesses dishes best, at roughly 5 cents a recipe; Sonnet at roughly 3; Haiku well under one, and best kept for printed recipes and text.')), model),
         h('hr'),
-        h('div.option', {}, h('span', {}, h('strong', {}, 'Export all recipes'), h('span.hint', {}, 'A .json file with every recipe and the saved views, readable without mysync; photos and the API key are left out. Keep one somewhere that is not this browser or your server.'))),
+        h('div.option', {}, h('span', {}, h('strong', {}, 'Export all recipes'), h('span.hint', {}, 'A readable .json file with every recipe and saved view. Photos and API keys are left out. Keep a copy outside this browser and your server.'))),
         h('button', { type: 'button', onclick: () => { close(); exportRecipes() } }, 'Export…'),
         h('hr'),
         accountSetting(),
