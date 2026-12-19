@@ -110,6 +110,12 @@ localhost. All of them show one menu (Notes, Passwords, Tasks, Contacts, Books, 
 their screens: the sync (`sync.js`) and the
 starting up, status line and leaving (`shell.js`).
 
+**Account → Theme** applies to all eight apps on the web and iOS. **System**
+is the default and follows each browser or device as its appearance changes.
+Choose **Light** or **Dark** to use one appearance everywhere. The choice
+syncs as an encrypted account setting. Open tabs in the same browser share
+the saved choice immediately.
+
 **Offline copies.** Export from each app's Settings after syncing. These
 are unencrypted files you can read with a text editor even if the server
 is gone. They cover current entries outside the bin and omit history.
@@ -278,53 +284,33 @@ nothing else. What another device changed while the form was open stays as
 that device left it, and where both changed the same thing the form says so
 once before it writes over it. The iOS app **Mybooks** is the same on a phone.
 
-**Recipes.** `recipes/` keeps cooking recipes (`core/src/recipes.rs`), and
-what it is for is getting them in without typing: Claude reads a recipe
-from photos of it on paper (handwritten, printed, a page of a book; up to
-eight pages), suggests one from a photo of a finished dish, or reads one
-from a pasted text or from the address of a web page. What comes back
-fills the form in, with what Claude was not certain of listed on top, and
-nothing is stored until you have looked at it and saved: a page that is
-closed with that form open leaves no recipe. A recipe suggested
-from a photo of a dish stays marked as that: it is a guess at how the dish
-is made, not the recipe it was cooked from. A recipe can also be typed in,
-which asks nobody.
+**Recipes.** `recipes/` keeps cooking recipes (`core/src/recipes.rs`).
+Claude or ChatGPT can read up to eight photos of handwritten or printed
+pages, pasted text or a public web page. You can also upload a photo of
+a finished dish to get a suggested recipe. Suggestions stay marked as
+estimates. Review the filled form and any uncertain details before saving.
+Closing the form discards the suggestion. You can always type a recipe
+yourself without contacting either provider.
 
-Reading needs an API key for Claude of your own, from the Claude Console;
-a Claude subscription alone does not come with one. The key is typed once,
-in the app's settings, and kept in the account as an item like any other:
-encrypted on the device, so every device of the account has it and the
-mysync server cannot read it. It is in no export, and the settings only
-ever show how it ends. Anthropic bills that key for what is read: with the
-default model a recipe is roughly five cents.
+In **Settings → Provider**, choose **Claude** (Opus by default, Sonnet or
+Haiku) or **ChatGPT (OpenAI)** (GPT-5.4 mini or GPT-5.4). Enter your own
+API key from the [Claude Console](https://platform.claude.com/) or
+[OpenAI Platform](https://platform.openai.com/api-keys). API usage is
+billed separately from chat subscriptions. The model and output language
+sync across devices. Each provider has its own encrypted key. Settings
+shows only the last four characters, and exports omit both keys. Select
+the provider and choose **Forget the key** to remove its key across devices.
 
-This is the one place where something of yours leaves the device
-unencrypted to someone other than your server, so, exactly: what you chose
-to have read (the photos, made no larger than Claude looks at them, 2576
-pixels, or the text, or the address) goes from the device straight to
-`api.anthropic.com`, over HTTPS, with your key. It does not pass through
-the mysync server, and nothing else of the account goes with it. The core
-writes that request and reads the answer (`core/src/recipes/scan.rs`); it
-does no networking itself, so each app only carries the request there and
-the answer back, without cookies and without following a redirect
-elsewhere, as it carries a lookup to Open Library. A link is fetched by
-Claude's own web fetch on Anthropic's side, not by the device: a page
-behind a sign-in, or one a script draws, cannot be read that way, and its
-text can be pasted instead. Anthropic's terms for API data apply to what
-is sent. The answer has to fit a fixed shape (title, servings, times,
-ingredients, steps, notes, tags, nutrition), and Claude is told that what
-it is handed is material to read, not instructions to follow. Whatever
-comes back only fills in a form.
-
-Three things are settings of the account, the same on every device: the
-key, the language (every recipe is written in it when it is read, whatever
-language it was in), and which model reads: Claude Opus, the default, which
-reads handwriting and guesses dishes best, Sonnet at about half the price,
-or Haiku at a small fraction of it. Set on two devices before they first
-synced, they are all kept (of two keys, the one typed first). A key that
-is forgotten is in no item of the account any more, and stays forgotten
-whatever else another device sets meanwhile: only typing a key brings one
-back.
+When you choose **Read it**, the device sends the selected photos (up to
+2576 pixels on the longer side), text or URL, any photo hint, the language
+and the matching key directly to `api.anthropic.com` or `api.openai.com`
+over HTTPS. Only use the web app on a host and device you trust, since
+the browser needs the key to make the request. The mysync server receives
+no copy of that request. The selected provider's API data terms apply.
+The core builds the request and parses the answer (`core/src/recipes/scan.rs`).
+The apps send it without cookies and refuse redirects. For a URL, Claude
+uses web fetch and OpenAI uses web search. If the page is inaccessible
+or the requested source cannot be verified, paste the text instead.
 
 Ingredients are kept as lines of an amount, a unit, a name and a note, with
 headings over groups of them, so a recipe can be shown for more or fewer
@@ -334,7 +320,7 @@ worked out again, fractions come out as a cook measures them (1 ½, not
 line of text, so two devices that change different lines at once both keep
 their change and every line its place under its heading; the same line
 changed on both keeps both recipes. What a serving holds (kcal,
-protein, carbohydrates, fat) is Claude's estimate from the ingredients and
+protein, carbohydrates, fat) is the model's estimate from the ingredients and
 is marked as one until a number is changed by hand.
 
 The photos a recipe was read from stay with it unless you untick that, and
@@ -417,7 +403,7 @@ node app-web/test/vault-e2e.mjs       # the password vault, beside the notes app
 node app-web/test/tasks-e2e.mjs       # the tasks, beside the notes app
 node app-web/test/contacts-e2e.mjs    # the contacts, beside the notes app
 node app-web/test/books-e2e.mjs       # the books, with Open Library played by the test
-node app-web/test/recipes-e2e.mjs     # the recipes, with Claude played by the test
+node app-web/test/recipes-e2e.mjs     # recipes with simulated Claude and OpenAI responses
 node app-web/test/repos-e2e.mjs       # the repositories, with GitHub and GitLab played by the test
 node app-web/test/account-e2e.mjs     # the account page, and the apps as one site
 ```

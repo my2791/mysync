@@ -517,6 +517,14 @@ impl Session {
         self.post("/v1/sync", &request).inspect_err(|_| replica.abort_sync())
     }
 
+    /// The account page holds just the theme. Push it without pulling a
+    /// page of unrelated items. The change still checks its base revision.
+    pub fn theme_sync_request(&self, replica: &mut Replica) -> Result<Request> {
+        let mut request = replica.begin_sync()?;
+        request.since = i64::MAX as u64;
+        self.post("/v1/sync", &request).inspect_err(|_| replica.abort_sync())
+    }
+
     /// Takes in the answer to a sync. After a failure nothing is lost: every
     /// change stays marked as unsent, and the next sync sends it again.
     pub fn finish_sync(&self, replica: &mut Replica, response: &Response) -> Result<SyncOutcome> {

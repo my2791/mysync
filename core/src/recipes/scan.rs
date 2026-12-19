@@ -1,15 +1,15 @@
 //! Having a recipe read: from photos of a page, from a photo of the dish,
 //! from pasted text or from a page on the web.
 //!
-//! The reading is done by a model of Anthropic's, asked over its Messages
-//! API with the account's own key. This writes the question and reads the
+//! The selected model uses Anthropic Messages or OpenAI Responses with
+//! the account's key for that provider. This writes the question and reads the
 //! answer; the app carries both, as it carries a book's lookup, and what
 //! is read goes into the form of a recipe for the cook to check. Nothing
 //! is kept until the cook saves that form.
 //!
 //! What leaves the device is what the cook handed over, the language the
 //! recipe is to be written in and the key: no name, no account, nothing
-//! of the other recipes. It goes to `api.anthropic.com` and nowhere else;
+//! of the other recipes. It goes only to the selected provider;
 //! the server that keeps the account never sees it.
 //!
 //! A page on the web is fetched by the model's provider, not by the app:
@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const MESSAGES: &str = "https://api.anthropic.com/v1/messages";
+const RESPONSES: &str = "https://api.openai.com/v1/responses";
 const VERSION: &str = "2026-10-21";
 /// Lets a model that declines be stood in for by another, where there is one.
 const FALLBACK: &str = "server-side-fallback-2026-07-01";
@@ -189,7 +190,7 @@ fn refused(what: &str) -> Error {
 }
 
 /// The pictures of a scan, as the model takes them.
-fn pictures(scan: &Scan, most: usize, what: &str) -> Result<Vec<Value>> {
+fn pictures(scan: &Scan, most: usize, what: &str, openai: bool) -> Result<Vec<Value>> {
     if scan.pictures.is_empty() {
         return Err(refused(&format!("{what} needs a photo")));
     }
@@ -204,10 +205,12 @@ fn pictures(scan: &Scan, most: usize, what: &str) -> Result<Vec<Value>> {
         if picture.bytes.len() > PICTURE_LIMIT {
             return Err(refused(&format!("a photo to read takes {} MB at most", PICTURE_LIMIT / 1024 / 1024)));
         }
-        blocks.push(json!({
-            "type": "image",
-            "source": { "type": "base64", "media_type": picture.mime, "data": BASE64.encode(&picture.bytes) },
-        }));
+        let data = BASE64.encode(&picture.bytes);
+        blocks.push(if openai {
+            json!({ "type": "input_image", "image_url": format!("data:{};base64,{data}", picture.mime), "detail": "high" })
+        } else {
+            json!({ "type": "image", "source": { "type": "base64", "media_type": picture.mime, "data": data } })
+        });
     }
     Ok(blocks)
 }
@@ -229,18 +232,19 @@ pub fn request(key: &str, model: &str, language: &str, scan: &Scan, browser: boo
     if key.is_empty() {
         return Err(refused("reading a recipe needs an API key: add one in the settings"));
     }
-    let mut tools = Vec::new();
+    let openai = super::uses_openai(model);
+    let text_block = |text: String| json!({ "type": if openai { "input_text" } else { "text" }, "text": text });
     let content = match scan.source {
         Origin::Paper => {
-            let mut content = pictures(scan, PAGES, "a recipe on paper")?;
+            let mut content = pictures(scan, PAGES, "a recipe on paper", openai)?;
             let said = "These photos show a recipe on paper, in the order of its pages. Read it.";
-            content.push(json!({ "type": "text", "text": format!("{said}{}", hint(&scan.text)?) }));
+            content.push(text_block(format!("{said}{}", hint(&scan.text)?)));
             content
         }
         Origin::Dish => {
-            let mut content = pictures(scan, PAGES, "a dish")?;
+            let mut content = pictures(scan, PAGES, "a dish", openai)?;
             let said = "This is a finished dish. Suggest a recipe that makes it.";
-            content.push(json!({ "type": "text", "text": format!("{said}{}", hint(&scan.text)?) }));
+            content.push(text_block(format!("{said}{}", hint(&scan.text)?)));
             content
         }
         Origin::Text => {
@@ -251,7 +255,7 @@ pub fn request(key: &str, model: &str, language: &str, scan: &Scan, browser: boo
             if text.chars().count() > TEXT_LIMIT {
                 return Err(refused(&format!("a text to read takes {TEXT_LIMIT} letters at most")));
             }
-            vec![json!({ "type": "text", "text": format!("Read the recipe in this text.\n\n<text>\n{text}\n</text>") })]
+            vec![text_block(format!("Read the recipe in this text.\n\n<text>\n{text}\n</text>"))]
         }
         Origin::Link => {
             let link = scan.text.trim();
@@ -262,12 +266,42 @@ pub fn request(key: &str, model: &str, language: &str, scan: &Scan, browser: boo
             if link.len() > LINK_LIMIT {
                 return Err(refused(&format!("the address of a page takes {LINK_LIMIT} letters at most")));
             }
-            tools.push(json!({ "type": "web_fetch_20260318", "name": "web_fetch", "max_uses": 3 }));
-            let said = "Fetch this page with the web fetch tool and read the recipe on it:";
-            vec![json!({ "type": "text", "text": format!("{said} {link}") })]
+            if openai {
+                let said =
+                    "Use web search to open this exact URL. Read only this page. If unavailable, set found to false:";
+                vec![text_block(said.into()), text_block(link.into())]
+            } else {
+                vec![text_block(format!("Fetch this page with the web fetch tool and read the recipe on it: {link}"))]
+            }
         }
         Origin::Typed => return Err(refused("there is nothing to read")),
     };
+    let header = |name: &str, value: &str| Header { name: name.into(), value: value.into() };
+    if openai {
+        let mut body = json!({
+            "model": model,
+            "store": false,
+            "max_output_tokens": MAX_TOKENS,
+            "instructions": instructions(language),
+            "input": [{ "role": "user", "content": content }],
+            "text": { "format": { "type": "json_schema", "name": "recipe", "strict": true, "schema": schema() } },
+        });
+        if scan.source == Origin::Link {
+            body["tools"] = json!([{ "type": "web_search" }]);
+            body["tool_choice"] = "required".into();
+            body["reasoning"] = json!({ "effort": "low" });
+            body["max_tool_calls"] = 3.into();
+        }
+        return Ok(ModelRequest {
+            url: RESPONSES.into(),
+            headers: vec![
+                header("content-type", "application/json"),
+                header("authorization", &format!("Bearer {key}")),
+            ],
+            body: body.to_string(),
+            source: scan.source,
+        });
+    }
     let mut body = json!({
         "model": model,
         "max_tokens": MAX_TOKENS,
@@ -275,14 +309,13 @@ pub fn request(key: &str, model: &str, language: &str, scan: &Scan, browser: boo
         "output_config": { "effort": "medium", "format": { "type": "json_schema", "schema": schema() } },
         "messages": [{ "role": "user", "content": content }],
     });
-    let header = |name: &str, value: &str| Header { name: name.into(), value: value.into() };
     let mut headers = vec![
         header("content-type", "application/json"),
         header("x-api-key", key),
         header("anthropic-version", VERSION),
     ];
-    if !tools.is_empty() {
-        body["tools"] = tools.into();
+    if scan.source == Origin::Link {
+        body["tools"] = json!([{ "type": "web_fetch_20260318", "name": "web_fetch", "max_uses": 3 }]);
     }
     if WITH_FALLBACK.contains(&model) {
         body["fallbacks"] = "default".into();
@@ -358,18 +391,25 @@ fn recipe(said: &Value, source: Origin) -> Typed {
 }
 
 /// Why the provider did not answer with a recipe, in words fit to show.
-fn problem(response: &Response) -> client::Failure {
+fn problem(response: &Response, openai: bool) -> client::Failure {
+    let provider = if openai { "OpenAI" } else { "Claude" };
     let body: Value = serde_json::from_str(&response.body).unwrap_or(Value::Null);
-    let said = body.pointer("/error/message").and_then(Value::as_str).unwrap_or_default().trim();
+    // OpenAI errors may quote the submitted key. Never display their raw text.
+    let said =
+        if openai { "" } else { body.pointer("/error/message").and_then(Value::as_str).unwrap_or_default().trim() };
     let it_says = if said.is_empty() { String::new() } else { format!(" It says: {}.", said.trim_end_matches('.')) };
     let message = match response.status {
-        0 => "Claude cannot be reached. Check the connection and try again.".into(),
+        0 => format!("{provider} cannot be reached. Check the connection and try again."),
         401 if said.starts_with("CORS requests are not allowed") => {
             "The organization of this API key does not take requests from a browser. Read the recipe in the app \
              on the phone, or use a key of another organization."
                 .into()
         }
         401 => "The API key was not accepted. Check it in the settings.".into(),
+        _ if openai && (response.status == 402 || body["error"]["code"] == "insufficient_quota") => {
+            "Check your OpenAI API credit balance and spending limit.".into()
+        }
+        404 if openai => "This model is unavailable for your OpenAI key. Choose another model in Settings.".into(),
         _ if said.to_lowercase().contains("credit balance") || response.status == 402 => {
             "The account of the API key has no credit left. Add some in the Claude Console.".into()
         }
@@ -380,8 +420,8 @@ fn problem(response: &Response) -> client::Failure {
                 "Too much was asked in a short time, or a spending limit is reached. Try again in a minute.{it_says}"
             )
         }
-        status if status >= 500 => "Claude is busy or has a problem right now. Try again in a moment.".into(),
-        status => format!("Claude answered with an error ({status}).{it_says}"),
+        status if status >= 500 => format!("{provider} is busy or has a problem right now. Try again in a moment."),
+        status => format!("{provider} answered with an error ({status}).{it_says}"),
     };
     failure(response.status, message)
 }
@@ -400,8 +440,12 @@ fn json_in(text: &str) -> Option<Value> {
 /// what to send next, where the provider paused while it fetched a page;
 /// or why there is no recipe.
 pub fn read(request: &ModelRequest, response: &Response) -> client::Result<ScanStep> {
+    let openai = request.url == RESPONSES;
     if !(200..300).contains(&response.status) {
-        return Err(problem(response));
+        return Err(problem(response, openai));
+    }
+    if openai {
+        return read_openai(request, response);
     }
     let unread = || failure(response.status, "Claude’s answer could not be read. Try again.".into());
     let answer: Value = serde_json::from_str(&response.body).map_err(|_| unread())?;
@@ -440,20 +484,66 @@ pub fn read(request: &ModelRequest, response: &Response) -> client::Result<ScanS
             None => unread(),
         });
     };
+    let model = answer.get("model").and_then(Value::as_str).unwrap_or_default();
+    finish(said, request.source, model, response.status)
+}
+
+/// Responses can mix tool calls, reasoning and messages. Only a completed
+/// message's structured text can become a recipe.
+fn read_openai(request: &ModelRequest, response: &Response) -> client::Result<ScanStep> {
+    let status = response.status;
+    let unread = || failure(status, "OpenAI’s answer could not be read. Try again.".into());
+    let answer: Value = serde_json::from_str(&response.body).map_err(|_| unread())?;
+    if answer["incomplete_details"]["reason"] == "max_output_tokens" {
+        return Err(failure(status, "This is too long to read in one go. Try it in parts.".into()));
+    }
+    if answer["status"] != "completed" {
+        return Err(failure(status, "OpenAI could not finish reading this. Try again.".into()));
+    }
+    let output = answer["output"].as_array().ok_or_else(unread)?;
+    let message = output.iter().rev().find(|item| item["type"] == "message").ok_or_else(unread)?;
+    let content = message["content"].as_array().ok_or_else(unread)?;
+    if content.iter().any(|part| part["type"] == "refusal") {
+        return Err(failure(status, "OpenAI declined to read this.".into()));
+    }
+    let part = content.iter().find(|part| part["type"] == "output_text").ok_or_else(unread)?;
+    let mut said: Value = serde_json::from_str(part["text"].as_str().ok_or_else(unread)?).map_err(|_| unread())?;
+    let found = said["found"].as_bool().ok_or_else(unread)?;
+    if found && request.source == Origin::Link {
+        // A search hit for another page is not the recipe the cook asked for.
+        let body: Value = serde_json::from_str(&request.body).map_err(|_| unread())?;
+        let link = body.pointer("/input/0/content/1/text").and_then(Value::as_str).ok_or_else(unread)?;
+        let same_page =
+            |url: &Value| url.as_str().is_some_and(|url| url.trim_end_matches('/') == link.trim_end_matches('/'));
+        let opened = output.iter().any(|item| {
+            item["type"] == "web_search_call"
+                && item["status"] == "completed"
+                && item["action"]["type"] == "open_page"
+                && same_page(&item["action"]["url"])
+        });
+        let cited = part["annotations"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["type"] == "url_citation" && same_page(&item["url"])));
+        if !opened && !cited {
+            return Err(failure(status, "OpenAI could not verify this page. Paste its text instead.".into()));
+        }
+        said["source"] = link.into();
+    }
+    let model = answer["model"].as_str().unwrap_or_default();
+    finish(said, request.source, model, status)
+}
+
+fn finish(said: Value, source: Origin, model: &str, status: u16) -> client::Result<ScanStep> {
     if said.get("found").and_then(Value::as_bool) == Some(false) {
         let why = one_line(said.get("problem"));
         let why = if why.is_empty() { "No recipe was found in this.".to_string() } else { why };
-        return Err(failure(response.status, why));
+        return Err(failure(status, why));
     }
-    let typed = recipe(&said, request.source);
+    let typed = recipe(&said, source);
     if typed.title.is_empty() && typed.ingredients.is_empty() && typed.steps.is_empty() {
-        return Err(failure(response.status, "No recipe was found in this.".into()));
+        return Err(failure(status, "No recipe was found in this.".into()));
     }
-    Ok(ScanStep::Done(Box::new(Scanned {
-        typed,
-        unclear: strings(said.get("unclear")),
-        model: answer.get("model").and_then(Value::as_str).unwrap_or_default().into(),
-    })))
+    Ok(ScanStep::Done(Box::new(Scanned { typed, unclear: strings(said.get("unclear")), model: model.into() })))
 }
 
 #[cfg(test)]
@@ -568,6 +658,60 @@ mod tests {
         assert_eq!(body["tools"], json!([{ "type": "web_fetch_20260318", "name": "web_fetch", "max_uses": 3 }]));
         assert!(body["messages"][0]["content"][0]["text"].as_str().unwrap().ends_with(" https://example.com/soup"));
         assert_eq!(request.source, Origin::Link);
+    }
+
+    #[test]
+    fn openai_reads_pictures_and_text_with_the_same_recipe_schema() {
+        for source in [Origin::Paper, Origin::Dish, Origin::Text] {
+            let scan = Scan { source, ..paper() };
+            let req = request("sk-test", "gpt-5.4-mini", "Deutsch", &scan, true).unwrap();
+            assert_eq!(req.url, RESPONSES);
+            assert_eq!(header(&req, "authorization"), Some("Bearer sk-test"));
+            assert_eq!(req.headers.len(), 2);
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(body["store"], false);
+            assert_eq!(body["text"]["format"]["strict"], true);
+            assert_eq!(body["text"]["format"]["schema"], schema());
+            assert!(body.get("tools").is_none() && !req.body.contains("sk-test"));
+            let content = body["input"][0]["content"].as_array().unwrap();
+            assert_eq!(content.last().unwrap()["type"], "input_text");
+            if source != Origin::Text {
+                assert_eq!(content.len(), 3);
+                assert_eq!(content[0]["type"], "input_image");
+                assert_eq!(content[0]["image_url"], "data:image/jpeg;base64,/9j/4AECAw==");
+            } else {
+                assert_eq!(content.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn openai_verifies_links_and_handles_incomplete_or_refused_answers() {
+        let url = "https://example.com/soup";
+        let scan = Scan { source: Origin::Link, text: url.into(), ..Scan::default() };
+        let req = request("sk-test", "gpt-5.4", "Deutsch", &scan, false).unwrap();
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["tools"][0]["type"], "web_search");
+        let reply = |body: Value| read(&req, &Response { status: 200, body: body.to_string() });
+        let mut answer = json!({ "status": "completed", "model": "gpt-5.4", "output": [
+            { "type": "web_search_call", "status": "completed", "action": { "type": "open_page", "url": url } },
+            { "type": "message", "content": [{ "type": "output_text", "text": written().to_string() }] }
+        ]});
+        let ScanStep::Done(reading) = reply(answer.clone()).unwrap() else { panic!("not done") };
+        assert_eq!(reading.typed.title, "Linsensuppe");
+        assert_eq!(reading.typed.source, url);
+        assert_eq!(reading.unclear, ["Menge der Linsen"]);
+        answer["output"][0]["action"]["url"] = "https://example.com/cake".into();
+        assert!(reply(answer.clone()).unwrap_err().message.contains("Paste its text"));
+        answer["output"][1]["content"][0]["type"] = "refusal".into();
+        assert!(reply(answer).unwrap_err().message.contains("declined"));
+        assert!(reply(json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}))
+            .unwrap_err()
+            .message
+            .contains("too long"));
+        let body = json!({"error":{"code":"insufficient_quota", "message":"sk-test"}}).to_string();
+        let error = read(&req, &Response { status: 429, body }).unwrap_err();
+        assert!(error.message.contains("OpenAI") && !error.message.contains("sk-test"));
     }
 
     #[test]

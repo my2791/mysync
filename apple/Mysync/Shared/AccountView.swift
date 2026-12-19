@@ -2,6 +2,17 @@ import CoreImage.CIFilterBuiltins
 import MysyncCore
 import SwiftUI
 
+/// Apply the account choice to the whole window, including presented settings.
+struct AccountTheme: ViewModifier {
+    @ObservedObject var model: SyncedModel
+
+    func body(content: Content) -> some View {
+        content
+            .environmentObject(model)
+            .preferredColorScheme(model.theme == "dark" ? .dark : model.theme == "light" ? .light : nil)
+    }
+}
+
 /// The account's own requests to the server, for every app.
 struct Account {
     let session: Session
@@ -69,6 +80,7 @@ func signOutWarning(unsent: some BinaryInteger, kept: String) -> String {
 /// The account, the same screen in every app: its password, two-step
 /// sign-in, and signing out.
 struct AccountView: View {
+    @EnvironmentObject private var model: SyncedModel
     let account: Account
     let info: SessionInfo
     /// What to say before signing out.
@@ -101,6 +113,15 @@ struct AccountView: View {
                     Label(done, systemImage: "checkmark.circle.fill")
                         .foregroundStyle(Color.mysync)
                 }
+            }
+            Section {
+                Picker("Theme", selection: Binding(get: { model.theme }, set: { model.setTheme($0) })) {
+                    Text("System").tag("system")
+                    Text("Light").tag("light")
+                    Text("Dark").tag("dark")
+                }
+            } footer: {
+                Text("Applies to all apps. System follows this device’s appearance.")
             }
             Section {
                 NavigationLink {

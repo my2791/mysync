@@ -20,6 +20,7 @@ struct FileHomeView: View {
     @State private var deleting: LibraryItem?
     @State private var emptying = false
     @State private var leaving = false
+    @State private var showingAccount = false
 
     private var visible: [LibraryItem] {
         files.items.filter { item in
@@ -77,10 +78,17 @@ struct FileHomeView: View {
                             Button("Empty bin", role: .destructive) { emptying = true }
                         }
                         Button("Sync now") { files.syncNow() }
+                        Button("Account") { showingAccount = true }
                         Button("Sign out", role: .destructive) { leaving = true }
                     } label: { Image(systemName: "ellipsis.circle") }
                     .disabled(files.busy)
                 }
+            }
+            .navigationDestination(isPresented: $showingAccount) {
+                AccountView(
+                    account: files.account, info: files.info,
+                    warning: signOutWarning(unsent: files.unsent, kept: "files"), signOut: signOut
+                )
             }
             .fileImporter(isPresented: $importing, allowedContentTypes: download == nil ? [.data] : [.folder],
                           allowsMultipleSelection: download == nil) { result in

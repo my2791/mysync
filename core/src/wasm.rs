@@ -187,7 +187,7 @@ pub fn describe_recipe_query(json: &str) -> JsResult<String> {
     to_json(&json!({ "description": query.describe(), "blank": query.is_blank() }))
 }
 
-/// The models a recipe can be read by, the most able first: `[[id, name]]`.
+/// The models a recipe can be read by, grouped by provider: `[[id, name]]`.
 #[wasm_bindgen]
 pub fn recipe_models() -> JsResult<String> {
     to_json(&recipes::MODELS)
@@ -283,6 +283,10 @@ impl Session {
 
     pub fn sync_request(&self, replica: &mut Replica) -> JsResult<String> {
         sent(self.0.sync_request(&mut replica.0))
+    }
+
+    pub fn theme_sync_request(&self, replica: &mut Replica) -> JsResult<String> {
+        sent(self.0.theme_sync_request(&mut replica.0))
     }
 
     pub fn finish_sync(&self, replica: &mut Replica, response: &str) -> JsResult<String> {
@@ -536,6 +540,26 @@ impl Replica {
         let records: Vec<(String, String)> = serde_json::from_str(records_json)?;
         let key = crypto::decode_key(master_key)?;
         Ok(Replica(crate::Replica::load(key, records.iter().map(|(k, v)| (k.as_str(), v.as_str())))?))
+    }
+
+    pub fn theme_id(&self) -> String {
+        self.0.theme_id()
+    }
+
+    pub fn theme(&self) -> String {
+        self.0.theme().into()
+    }
+
+    pub fn theme_revision(&self) -> f64 {
+        self.0.theme_revision() as f64
+    }
+
+    pub fn load_theme(&mut self, response: &str) -> JsResult<()> {
+        Ok(self.0.load_theme(answer(response)?.revision_page().map_err(fail)?)?)
+    }
+
+    pub fn set_theme(&mut self, theme: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.set_theme(theme, now as i64)?)
     }
 
     pub fn notes(&self) -> JsResult<String> {

@@ -26,10 +26,12 @@
 
 use crate::crypto::{self, Key};
 use crate::merge::{merge_fields_later, Fields};
-use crate::protocol::{Change, ServerItem, SyncRequest, SyncResponse};
+use crate::protocol::{Change, RevisionPage, ServerItem, SyncRequest, SyncResponse};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+const THEME: &str = "theme";
 
 /// The readable part of an item. This is what gets encrypted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -534,14 +536,72 @@ impl Replica {
 
     pub fn create(&mut self, kind: &str, fields: Fields, now: i64) -> Result<String> {
         let id = crypto::new_id()?;
+        self.create_at(&id, kind, fields, now);
+        Ok(id)
+    }
+
+    fn create_at(&mut self, id: &str, kind: &str, fields: Fields, now: i64) {
         let content =
             Content { kind: kind.into(), created_at: now, updated_at: now, conflict_of: None, version: 1, fields };
         self.entries.insert(
-            id.clone(),
+            id.into(),
             Entry { sent: Vec::new(), server_rev: 0, content, deleted: false, dirty: true, base: None },
         );
-        self.touched.insert(id.clone());
-        Ok(id)
+        self.touched.insert(id.into());
+    }
+
+    /// One encrypted preference, addressable even before the first sync.
+    /// The account page can fetch just this item without copying every app's data.
+    pub fn theme_id(&self) -> String {
+        crypto::derived_id(&[b"mysync account theme", &self.key])
+    }
+
+    pub fn theme(&self) -> &str {
+        match self
+            .entries
+            .get(&self.theme_id())
+            .filter(|e| !e.deleted)
+            .and_then(|e| e.content.fields.get(THEME))
+            .and_then(|v| v.as_str())
+        {
+            Some("light") => "light",
+            Some("dark") => "dark",
+            _ => "system",
+        }
+    }
+
+    pub fn theme_revision(&self) -> u64 {
+        self.entries.get(&self.theme_id()).map_or(0, |entry| entry.server_rev)
+    }
+
+    pub fn set_theme(&mut self, theme: &str, now: i64) -> Result<()> {
+        if !matches!(theme, "system" | "light" | "dark") {
+            return Err(Error::Invalid("unknown theme".into()));
+        }
+        if self.theme() == theme {
+            return Ok(());
+        }
+        let id = self.theme_id();
+        let fields = [(THEME.into(), theme.into())].into_iter().collect();
+        if self.entries.contains_key(&id) {
+            self.update(&id, fields, now)?;
+        } else {
+            self.create_at(&id, THEME, fields, now);
+        }
+        Ok(())
+    }
+
+    /// Load the newest theme revision into the account page's temporary replica.
+    pub fn load_theme(&mut self, page: RevisionPage) -> Result<()> {
+        if let Some(latest) = page.revisions.into_iter().next() {
+            let item = ServerItem { id: self.theme_id(), rev: latest.rev, deleted: latest.deleted, blob: latest.blob };
+            let mut outcome = SyncOutcome::default();
+            self.apply_remote(&item, &mut outcome)?;
+            if !outcome.unreadable.is_empty() {
+                return Err(Error::Decrypt);
+            }
+        }
+        Ok(())
     }
 
     /// Replaces an item's fields. Returns whether anything changed.
@@ -950,10 +1010,18 @@ fn later(kind: &str) -> &'static [&'static str] {
 
 /// Both sides edited: combine them if that takes no choosing.
 fn merged(ours: &Entry, theirs: &Content) -> Option<Content> {
-    let base = ours.base.as_ref()?;
     if ours.content.kind != theirs.kind || ours.content.conflict_of != theirs.conflict_of {
         return None;
     }
+    // Even two offline first choices refer to one preference. The most
+    // recent choice wins, with the server's value breaking a timestamp tie.
+    if theirs.kind == THEME {
+        if ours.content.updated_at <= theirs.updated_at {
+            return Some(theirs.clone());
+        }
+        return Some(Content { version: ours.content.version.max(theirs.version) + 1, ..ours.content.clone() });
+    }
+    let base = ours.base.as_ref()?;
     Some(Content {
         kind: theirs.kind.clone(),
         created_at: ours.content.created_at.min(theirs.created_at),
@@ -1070,6 +1138,44 @@ mod tests {
             replica.list().iter().map(|i| i.content.fields["text"].as_str().unwrap().to_string()).collect();
         texts.sort();
         texts
+    }
+
+    #[test]
+    fn theme_is_one_encrypted_account_item_and_system_is_the_default() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        assert_eq!(a.theme(), "system");
+        assert_ne!(a.theme_id(), Replica::new([8; 32]).theme_id());
+        a.set_theme("system", 1).unwrap();
+        assert!(a.set_theme("invalid", 2).is_err());
+        assert_eq!(a.unsent(), 0);
+        // First choices on two devices before either has synced.
+        a.set_theme("light", 3).unwrap();
+        b.set_theme("dark", 4).unwrap();
+        settle(&mut a, &mut server);
+        assert!(settle(&mut b, &mut server).conflicts.is_empty());
+        settle(&mut a, &mut server);
+        assert_eq!(a.theme(), "dark");
+        assert_eq!(a.list().len(), 1);
+        assert!(a.notes().is_empty());
+        let newest = &server.items[&a.theme_id()];
+        let mut page = Replica::new(KEY);
+        page.load_theme(RevisionPage {
+            revisions: vec![crate::protocol::Revision {
+                rev: newest.rev,
+                blob: newest.blob.clone(),
+                deleted: false,
+                created_at: 4,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(page.theme(), "dark");
+        assert_eq!(page.theme_revision(), newest.rev);
+        page.set_theme("system", 5).unwrap();
+        settle(&mut page, &mut server);
+        settle(&mut b, &mut server);
+        assert_eq!(b.theme(), "system");
+        assert_eq!(b.list().len(), 1);
     }
 
     #[test]

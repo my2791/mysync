@@ -14,8 +14,10 @@ struct MyvaultApp: App {
                 if let vault = app.vault {
                     if app.locked {
                         LockView(app: app, vault: vault)
+                            .modifier(AccountTheme(model: vault))
                     } else {
                         LoginListView(vault: vault, lock: app.lock, signOut: app.signOut)
+                            .modifier(AccountTheme(model: vault))
                     }
                 } else {
                     SignInView(

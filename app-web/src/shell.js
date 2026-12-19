@@ -6,6 +6,7 @@ import init from './core/mysync_core.js'
 import { signedOutByServer } from './account.js'
 import { h } from './dom.js'
 import { loadSession, openRecords, watchSession } from './storage.js'
+import { rememberTheme } from './theme.js'
 
 const root = document.getElementById('app')
 
@@ -57,7 +58,10 @@ export async function openStored(Model, session, app, what) {
   let records
   try {
     records = await openRecords(session, app)
-    return { records, model: new Model({ session, records, stored: await records.all(), app }) }
+    const model = new Model({ session, records, stored: await records.all(), app })
+    rememberTheme(session, model.replica)
+    model.addEventListener('synced', () => rememberTheme(session, model.replica))
+    return { records, model }
   } catch (error) {
     // The sign-in is the whole site's and stays: the other pages have
     // nothing to do with what went wrong here.

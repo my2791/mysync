@@ -73,7 +73,8 @@ pub(crate) fn is_theirs(kind: &str) -> bool {
 }
 
 /// The settings there are, by the names of their fields.
-const SETTING_NAMES: [&str; 3] = ["key", "language", "model"];
+const OPENAI_KEY: &str = "openaiKey";
+const SETTING_NAMES: [&str; 4] = ["key", OPENAI_KEY, "language", "model"];
 
 /// The fields of which one value holds without anyone choosing when two
 /// devices changed them at once: the settings. Which of two languages
@@ -502,13 +503,27 @@ pub struct Counts {
     pub binned: usize,
 }
 
-/// The models a recipe can be read by, the most able first, each with what
-/// it is called.
-pub const MODELS: [(&str, &str); 3] = [
+/// The first model is the default. The model determines both the endpoint and the key.
+pub const MODELS: [(&str, &str); 5] = [
     ("claude-opus-5-5", "Claude Opus 5.5"),
     ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
     ("claude-haiku-5-5", "Claude Haiku 5.5"),
+    ("gpt-5.4-mini", "GPT-5.4 mini"),
+    ("gpt-5.4", "GPT-5.4"),
 ];
+
+fn uses_openai(model: &str) -> bool {
+    model.starts_with("gpt-")
+}
+
+fn key_field(model: &str) -> &'static str {
+    // Keep the original Claude field so existing accounts need no migration.
+    if uses_openai(model) {
+        OPENAI_KEY
+    } else {
+        "key"
+    }
+}
 const LANGUAGE: &str = "English";
 
 /// The account's settings for recipes, the same on every device.
@@ -779,20 +794,20 @@ impl Replica {
         said.into_iter().find(|said| !said.is_empty()).unwrap_or_default().to_string()
     }
 
-    /// The key recipes are read with; empty without one.
-    fn recipe_key(&self) -> String {
-        self.recipe_setting("key")
+    fn recipe_model(&self) -> String {
+        let model = self.recipe_setting("model");
+        MODELS.iter().find(|(id, _)| *id == model).unwrap_or(&MODELS[0]).0.into()
     }
 
-    /// What is not set is as it was at the start: English, the most able
-    /// model, no key.
+    /// Settings default to English, Claude Opus and no API keys.
     pub fn recipe_settings(&self) -> Settings {
-        let (language, model, key) = (self.recipe_setting("language"), self.recipe_setting("model"), self.recipe_key());
-        let known = MODELS.iter().any(|(id, _)| *id == model);
+        let language = self.recipe_setting("language");
+        let model = self.recipe_model();
+        let key = self.recipe_setting(key_field(&model));
         let ending: Vec<char> = key.chars().rev().take(4).collect();
         Settings {
             language: if language.is_empty() { LANGUAGE.into() } else { language },
-            model: if known { model } else { MODELS[0].0.into() },
+            model,
             has_key: !key.is_empty(),
             // Of a key too short to be one, nothing is shown.
             key_ending: if key.chars().count() >= 12 { ending.into_iter().rev().collect() } else { String::new() },
@@ -854,7 +869,14 @@ impl Replica {
         if key.len() > 400 || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Error::Refused("that is no API key: one is a single line without spaces".into()));
         }
-        self.set_recipe_setting("key", key, now)
+        let field = key_field(&self.recipe_model());
+        if field == OPENAI_KEY && key.starts_with("sk-ant-") {
+            return Err(Error::Refused("this looks like a Claude key. Choose Claude or enter an OpenAI key".into()));
+        }
+        if field != OPENAI_KEY && key.starts_with("sk-") && !key.starts_with("sk-ant-") {
+            return Err(Error::Refused("this looks like an OpenAI key. Choose ChatGPT or enter a Claude key".into()));
+        }
+        self.set_recipe_setting(field, key, now)
     }
 
     // ---- reading a recipe ----
@@ -864,7 +886,8 @@ impl Replica {
     /// `browser` says that a web page sends it.
     pub fn scan_request(&self, scan: &Scan, browser: bool) -> Result<ModelRequest> {
         let settings = self.recipe_settings();
-        scan::request(&self.recipe_key(), &settings.model, &settings.language, scan, browser)
+        let key = self.recipe_setting(key_field(&settings.model));
+        scan::request(&key, &settings.model, &settings.language, scan, browser)
     }
 
     // ---- a copy of everything, and what a sync did ----
@@ -1418,6 +1441,40 @@ mod tests {
                 assert!(!replica.recipe_settings().has_key && keys_kept(replica).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn recipe_keys_follow_the_provider_across_devices_and_are_forgotten_separately() {
+        let mut server = MemoryServer::default();
+        let (mut phone, mut laptop) = (Replica::new([7; 32]), Replica::new([7; 32]));
+        let text = Scan { source: Origin::Text, text: "Soup".into(), ..Scan::default() };
+        let claude = "sk-ant-test-old1111";
+        let openai = "sk-proj-test-new2222";
+        phone.set_recipe_key(claude, 1).unwrap();
+        phone.set_recipe_model("gpt-5.4-mini", 2).unwrap();
+        assert!(!phone.recipe_settings().has_key);
+        assert!(phone.scan_request(&text, false).is_err());
+        assert!(phone.set_recipe_key(claude, 3).is_err());
+        phone.set_recipe_key(openai, 4).unwrap();
+        sync(&mut phone, &mut server);
+        sync(&mut laptop, &mut server);
+        assert_eq!(laptop.recipe_settings().key_ending, "2222");
+        let request = laptop.scan_request(&text, true).unwrap();
+        assert_eq!(request.url, "https://api.openai.com/v1/responses");
+        assert!(request.headers.iter().any(|h| h.name == "authorization" && h.value == format!("Bearer {openai}")));
+        assert!(!serde_json::to_string(&request).unwrap().contains(claude));
+        assert!(!laptop.export_recipes_json().contains(openai));
+        laptop.set_recipe_model("gpt-5.4", 5).unwrap();
+        assert_eq!(laptop.recipe_settings().key_ending, "2222");
+        laptop.set_recipe_key("", 6).unwrap();
+        phone.set_recipe_language("Italiano", 7).unwrap();
+        sync(&mut laptop, &mut server);
+        sync(&mut phone, &mut server);
+        assert!(!phone.recipe_settings().has_key);
+        phone.set_recipe_model("claude-haiku-5-5", 8).unwrap();
+        assert!(phone.set_recipe_key(openai, 9).is_err());
+        assert_eq!(phone.recipe_settings().key_ending, "1111");
+        assert!(phone.scan_request(&text, false).unwrap().headers.iter().any(|h| h.value == claude));
     }
 
     #[test]

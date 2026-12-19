@@ -22,7 +22,7 @@ const pages = [
  */
 export function accountSetting() {
   return [
-    h('div.option', {}, h('span', {}, h('strong', {}, 'Account'), h('span.hint', {}, 'Password, two-step sign-in and signing out, for your notes, your passwords, your tasks and your contacts alike.'))),
+    h('div.option', {}, h('span', {}, h('strong', {}, 'Account'), h('span.hint', {}, 'Theme, password, two-step sign-in and sign-out for all apps.'))),
     h('a.button', { href: '../account/' }, 'Open the account page'),
   ]
 }

@@ -1,5 +1,9 @@
 # mysync on Apple devices
 
+Choose **Account → Theme** in any app to set the appearance for all eight
+apps and the web. **System** follows iOS by default. **Light** and **Dark**
+override it. Other apps pick up the change when they sync.
+
 ## Myfiles
 
 The Myfiles target uses the same Keychain session and encrypted replica as
@@ -131,7 +135,7 @@ MYSYNC_TEST_SERVER=http://127.0.0.1:3199 swift test
 **Myvault**, the password vault, **Mytasks**, the tasks, **Mycontacts**,
 the contacts, **Myrepos**, the overview of git repositories, **Myfiles**,
 encrypted file storage, **Mybooks**, the reading log, and **Myrecipes**, the
-recipes that Claude reads from a photo, a text or a link. All are SwiftUI,
+recipes that Claude or ChatGPT reads from a photo, text or a link. All are SwiftUI,
 iOS 16 or later. The project file is written by hand (no generator): it names
 its folders, so a new Swift file needs no change to it.
 
@@ -321,26 +325,22 @@ a JPEG of the same size, which the web app can show too. **Photos** in the
 sidebar has every book's photos in one grid, each leading to its book.
 
 The recipes app opens on all the recipes. **+** adds one, and what it is for
-is having Claude read it: from photos of a recipe on paper (up to eight
+is having a model read it from photos of a recipe on paper (up to eight
 pages, from the photo library or the camera), from a photo of a finished
 dish, from a text or from the address of a web page. What is read fills the
-form in, with what Claude was not certain of said on top, and nothing is
+form in, with uncertain details listed on top, and nothing is
 stored until the form is saved; a recipe can also be typed in. A recipe
 suggested from a photo of a dish is marked as that: it is a guess at how
 the dish is made.
 
-Reading needs an API key for Claude of your own (Settings → API key), from
-the Claude Console; a Claude subscription alone does not come with one. The
-key is kept in the account, encrypted like the recipes, so it is typed once
-and every device has it; the mysync server cannot read it, and it is in no
-export. What is read (the pictures made no larger than Claude looks at
-them, the text or the address) goes from the phone straight to
-`api.anthropic.com` with that key, and nothing else of the account goes with
-it. The core writes that request and reads the answer; the app only carries
-it, over an encrypted connection that follows no redirect elsewhere and
-keeps no cookies. A link is fetched by Claude's own web fetch, not by the
-phone. The language every recipe is written in and the model that reads
-(Opus, Sonnet or Haiku) are settings of the account.
+Choose a Claude or ChatGPT model under **Settings → Model** and enter
+your own API key for the selected provider. API usage is billed separately
+from chat subscriptions. Both keys are encrypted and synced independently,
+and neither is exported. The output language and model sync too.
+The phone sends the selected material directly to `api.anthropic.com` or
+`api.openai.com` with the corresponding key over HTTPS, without cookies
+or redirects. Claude uses web fetch for links and OpenAI uses web search.
+If a page cannot be read, paste the text instead.
 
 On a recipe's screen the ingredients can be shown for more or fewer
 servings: the core works the amounts out, and what is no number stays as it

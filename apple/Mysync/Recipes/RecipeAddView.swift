@@ -7,9 +7,9 @@ import UIKit
 /// says of it.
 private let kinds: [(kind: RecipeOrigin, name: String, about: String)] = [
     (.paper, "Paper", "A recipe on paper. Photos of its pages, in their order: handwritten, printed, a page of a book."),
-    (.dish, "Dish", "A finished dish. A photo of what was cooked: Claude suggests a recipe that makes it, a guess to cook from and to correct."),
+    (.dish, "Dish", "Use a photo of the finished dish to get a suggested recipe you can adjust."),
     (.text, "Text", "A recipe as text, from anywhere: a message, a page, your own words."),
-    (.link, "Link", "The address of a page with a recipe. Claude fetches the page itself; one that needs a sign-in, or that a script draws, cannot be read: paste its text instead."),
+    (.link, "Link", "Enter a public recipe URL. If the page cannot be read, paste its text instead."),
 ]
 
 /// A picture chosen to be read, with a small one of it to show.
@@ -19,7 +19,7 @@ private struct Chosen: Identifiable {
     let small: UIImage?
 }
 
-/// Adding a recipe: Claude reads it from photos of its pages, from a photo
+/// Adding a recipe: the model reads it from photos of its pages, from a photo
 /// of the dish, from a text or from a link, and the form opens filled in
 /// with what it read, to be checked; or it is typed in.
 struct RecipeAddView: View {
@@ -43,10 +43,10 @@ struct RecipeAddView: View {
     @State private var hint = ""
     @State private var text = ""
     @State private var link = ""
-    /// Claude is reading: the task that waits for it.
+    /// The task waiting for the recipe.
     @State private var asking: Task<Void, Never>?
     @State private var problem = ""
-    /// What Claude read, for the form.
+    /// What the model read, for the form.
     @State private var read: ScanRead?
     /// The form is open, on what was read or on nothing.
     @State private var filling = false
@@ -64,7 +64,7 @@ struct RecipeAddView: View {
             Form {
                 if !recipes.settings.hasKey {
                     Section {
-                        Label("Reading a recipe needs your own API key for Claude.", systemImage: "key")
+                        Label(recipes.usesOpenAI ? "Reading a recipe needs your own OpenAI API key." : "Reading a recipe needs your own Claude API key.", systemImage: "key")
                             .font(.subheadline)
                         Button("Add it in the settings", action: settings)
                     }
@@ -113,7 +113,11 @@ struct RecipeAddView: View {
                         Text(problem).foregroundStyle(.red)
                     }
                 } footer: {
-                    Text("Reading sends this from your device straight to Anthropic (api.anthropic.com), with your API key. It does not go through your mysync server, and nothing else of your account goes with it.")
+                    let provider = recipes.usesOpenAI ? "OpenAI (api.openai.com)" : "Anthropic (api.anthropic.com)"
+                    Text("Reading sends this directly to \(provider) with your API key. Your mysync server does not receive the request.")
+                    if recipes.usesOpenAI && kind == .link {
+                        Text("OpenAI uses web search to open the page.")
+                    }
                 }
                 Section {
                     Button {
@@ -289,7 +293,7 @@ struct RecipeAddView: View {
         filling = true
     }
 
-    /// Has Claude read what is here. What it makes of it opens the form.
+    /// Have the selected model fill in the form.
     private func ask() {
         guard !busy else { return }
         problem = ""
@@ -300,9 +304,10 @@ struct RecipeAddView: View {
         let kind = kind
         let pictures = photos ? chosen.map(\.picture) : []
         let said = photos ? hint : kind == .text ? text : link
+        let model = recipes.settings.model
         asking = Task {
             do {
-                var scanned = try await recipes.scan(source: kind, text: said, pictures: pictures)
+                var scanned = try await recipes.scan(source: kind, text: said, pictures: pictures, model: model)
                 guard !Task.isCancelled else { return }
                 // The page the recipe is from is where it is from, where it does not say so itself.
                 if kind == .link, scanned.typed.source.isEmpty {

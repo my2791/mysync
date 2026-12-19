@@ -5,17 +5,18 @@
 //   cargo build -p mysync-server && sh scripts/build-web.sh
 //   node app-web/test/recipes-e2e.mjs
 //
-// Claude is played by the test: nothing here leaves the machine, and no
+// Both providers are played by the test: nothing here leaves the machine, and no
 // key is needed. Set SHOTS to a folder to keep screenshots.
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { extname, join, normalize } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright'
 
-const root = new URL('../..', import.meta.url).pathname
+const root = fileURLToPath(new URL('../..', import.meta.url))
 const port = 21000 + Math.floor(Math.random() * 900)
 const api = `http://127.0.0.1:${port}`
 const site = `http://localhost:${port + 1000}`
@@ -27,7 +28,7 @@ const binary = process.env.MYSYNC_BIN || join(root, 'target/debug/mysync')
 
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json' }
 const web = createServer((request, response) => {
-  const path = normalize(new URL(request.url, site).pathname).replace(/\/$/, '/index.html')
+  const path = normalize(new URL(request.url, site).pathname.replace(/\/$/, '/index.html'))
   try {
     const body = readFileSync(join(root, 'app-web/dist', path))
     response.writeHead(200, { 'content-type': types[extname(path)] || 'application/octet-stream' }).end(body)
@@ -70,7 +71,7 @@ const browser = await chromium.launch()
 const password = 'correct horse battery'
 // No key of anyone's: it only has the shape of one.
 const KEY = 'sk-ant-test-0123456789abcdefghijWXYZ'
-// What Claude was asked, and what it answers next: each a function of the
+// What the provider was asked, and what it answers next: each a function of the
 // question giving `{ status, body }`, or a promise of that.
 const asked = []
 const answers = []
@@ -108,8 +109,7 @@ const eventually = async (check, what) => {
 
 async function device(name, origin) {
   const context = await browser.newContext({ viewport: { width: 1100, height: 800 } })
-  // Claude, as far as the recipes ask it.
-  await context.route('https://api.anthropic.com/**', async (route) => {
+  await context.route(/^https:\/\/api\.(anthropic|openai)\.com\//, async (route) => {
     const request = route.request()
     const question = { device: name, url: request.url(), method: request.method(), headers: request.headers(), body: JSON.parse(request.postData() || 'null') }
     asked.push(question)
@@ -209,6 +209,42 @@ try {
   assert.deepEqual(await a.page.getByLabel('Model').locator('option').allInnerTexts(), ['Claude Opus 5.5', 'Claude Sonnet 5.5', 'Claude Haiku 5.5'])
   assert.equal(await a.page.getByLabel('Model').inputValue(), 'claude-opus-5-5')
   await shot(a.page, 'settings')
+  // Changing providers must never reuse a saved key or an unfinished entry.
+  const provider = a.page.getByLabel('Provider')
+  const openaiKey = 'sk-proj-test-0123456789abcd5678'
+  await a.page.getByLabel('API key').fill('unfinished')
+  await provider.selectOption('openai')
+  assert.equal(await a.page.getByLabel('API key').inputValue(), '')
+  assert.equal((await model(a.page, 'settings')).hasKey, false)
+  assert.deepEqual(await a.page.getByLabel('Model').locator('option').allInnerTexts(), ['GPT-5.4 mini', 'GPT-5.4'])
+  await a.page.getByLabel('API key').fill(openaiKey)
+  await a.page.getByRole('button', { name: 'Keep this key' }).click()
+  await a.page.locator('dialog.settings .hint', { hasText: 'it ends in 5678' }).waitFor()
+  assert.ok(!(await model(a.page, 'exportJson')).includes(openaiKey))
+  await a.page.locator('dialog.settings').getByRole('button', { name: 'Close' }).click()
+  await a.page.getByRole('button', { name: 'Add a recipe' }).click()
+  await kind(a.page, 'Text')
+  await a.page.locator('dialog.scan .hint', { hasText: 'api.openai.com' }).waitFor()
+  await a.page.locator('dialog.scan [name=text]').fill('Lentil soup. Boil for 25 minutes.')
+  answers.push(() => ({ status: 200, body: {
+    status: 'completed', model: 'gpt-5.4-mini-2026-03-17',
+    output: [{ type: 'reasoning' }, { type: 'message', content: [{ type: 'output_text', text: JSON.stringify(written('Suppe')) }] }],
+  } }))
+  await read(a.page)
+  await a.page.locator('dialog.recipeform .read', { hasText: 'GPT-5.4 mini read this' }).waitFor()
+  assert.equal(await field(a.page, 'title').inputValue(), 'Suppe')
+  const question = asked.at(-1)
+  assert.equal(question.url, 'https://api.openai.com/v1/responses')
+  assert.equal(question.headers.authorization, `Bearer ${openaiKey}`)
+  assert.equal(question.headers['x-api-key'], undefined)
+  assert.equal(question.body.model, 'gpt-5.4-mini')
+  assert.match(question.body.instructions, /in Deutsch/)
+  assert.equal(question.body.store, false)
+  assert.ok(!JSON.stringify(question).includes(KEY))
+  await a.page.locator('dialog.recipeform').getByRole('button', { name: 'Close' }).click()
+  await a.page.locator('.sidebar footer .link', { hasText: 'Settings' }).click()
+  await provider.selectOption('anthropic')
+  await a.page.locator('dialog.settings .hint', { hasText: 'it ends in WXYZ' }).waitFor()
   await a.page.locator('dialog.settings').getByRole('button', { name: 'Close' }).click()
 
   // A recipe is read from text. Claude hears the text and the key, and
@@ -222,7 +258,7 @@ try {
   await read(a.page)
   await a.page.locator('dialog.recipeform').waitFor()
   {
-    const [{ url, method, headers, body }] = asked
+    const { url, method, headers, body } = asked.at(-1)
     assert.equal(`${method} ${url}`, 'POST https://api.anthropic.com/v1/messages')
     assert.equal(headers['x-api-key'], KEY)
     assert.equal(headers['anthropic-version'], '2026-10-21')
@@ -575,6 +611,21 @@ try {
   await sync(b.page)
   await eventually(async () => assert.equal((await model(b.page, 'settings')).hasKey, false), 'the other device has no key either')
 
+  // Forgetting Claude left the OpenAI key available on the other device.
+  await b.page.locator('.sidebar footer .link', { hasText: 'Settings' }).click()
+  await b.page.getByLabel('Provider').selectOption('openai')
+  await b.page.locator('dialog.settings .hint', { hasText: 'it ends in 5678' }).waitFor()
+  await b.page.getByRole('button', { name: 'Forget the key' }).click()
+  await b.page.locator('dialog.settings .hint', { hasText: 'No key yet.' }).waitFor()
+  await b.page.locator('dialog.settings').getByRole('button', { name: 'Close' }).click()
+  await saved(b.page)
+  await sync(a.page)
+  await eventually(async () => {
+    const settings = await model(a.page, 'settings')
+    assert.equal(settings.model, 'gpt-5.4-mini')
+    assert.equal(settings.hasKey, false)
+  }, 'OpenAI key removal and model selection sync independently')
+
   // Signing out leaves nothing of the account's data in the browser.
   const leaving = await b.context.newPage()
   leaving.on('dialog', (dialog) => dialog.accept())
@@ -594,5 +645,6 @@ try {
   web.close()
   forwarding.close()
   taking.close()
-  rmSync(dir, { recursive: true, force: true })
+  // Windows may still be releasing the server's SQLite files after kill().
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 }

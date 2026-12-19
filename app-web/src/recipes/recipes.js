@@ -1,6 +1,6 @@
 // The recipes on this device: the same replica and sync as the notes app
 // (notes.js), with what the core knows about recipes on top. A recipe can
-// be read from a photo, a text or a page on the web by Claude, straight
+// be read from a photo, a text or a page on the web, straight
 // from this browser, with the account's own key and only when the user
 // asks: the core writes the question and reads the answer.
 
@@ -27,7 +27,7 @@ export function describeRecipeQuery(query) {
   return JSON.parse(describe_recipe_query(JSON.stringify(query)))
 }
 
-/** The models a recipe can be read by, the most able first: `[[id, name]]`. */
+/** The models a recipe can be read by, grouped by provider: `[[id, name]]`. */
 export const recipeModels = () => JSON.parse(recipe_models())
 
 /**
@@ -338,13 +338,14 @@ export class Recipes extends Synced {
    * and are made small enough to read first; the photos themselves are
    * not changed.
    *
-   * What is handed over goes from this browser to Anthropic, with the
+   * What is handed over goes from this browser to the selected provider, with the
    * account's key, and nowhere else: no cookie goes with it, and not the
    * page this came from. Gives `{ typed, unclear, model }`: what goes into
    * the form, what could not be read for certain, and the model that read
    * it. Fails with the reason in words; `signal` gives it up.
    */
   async scan({ source, text = '', pictures = [] }, signal) {
+    const model = this.settings().model
     const limits = scanLimits()
     if (pictures.length > limits.pictures) throw Error(`${limits.pictures} photos are read at once at most.`)
     const readable = []
@@ -356,6 +357,8 @@ export class Recipes extends Synced {
       at += each.length
     }
     const mimes = readable.map(() => 'image/jpeg').join(',')
+    if (signal?.aborted) throw signal.reason
+    if (model !== this.settings().model) throw Error('The model changed while preparing the photos. Check the provider and try again.')
     let request = core(() => this.replica.scan_recipe_request(source, text, mimes, bytes, new Uint32Array(readable.map((each) => each.length))))
     // A page that is fetched may take more than one answer: each says what to send next.
     for (;;) {
@@ -389,7 +392,7 @@ export class Recipes extends Synced {
       return { status: response.status, body: await response.text() }
     } catch (error) {
       if (signal?.aborted) throw error
-      if (patience.aborted) throw Error('Claude took too long to answer. Try again.')
+      if (patience.aborted) throw Error('The model took too long to answer. Try again.')
       return { status: 0, body: '' }
     }
   }

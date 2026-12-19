@@ -23,6 +23,7 @@ class SyncedModel: ObservableObject {
 
     /// Number of changes not yet confirmed by the server.
     @Published private(set) var unsent: UInt32 = 0
+    @Published private(set) var theme = "system"
     @Published private(set) var syncing = false
     @Published private(set) var connection = Connection.ok
     /// Nothing is stored here yet, and no sync has said that this is all there is.
@@ -64,6 +65,12 @@ class SyncedModel: ObservableObject {
     /// Reads from the replica what the screens show. A layer adds its own.
     func refresh() {
         unsent = replica.unsent()
+        let choice = replica.theme()
+        if theme != choice { theme = choice }
+    }
+
+    func setTheme(_ choice: String) {
+        change { try replica.setTheme(theme: choice, now: now()) }
     }
 
     /// A sync is done; a layer says here what its user should hear of it.

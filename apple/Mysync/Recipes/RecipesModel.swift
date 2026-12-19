@@ -18,11 +18,11 @@ struct Undoable: Equatable {
 /// that name is the screen of one recipe's.
 typealias SavedRecipeView = MysyncCore.RecipeView
 
-/// How long Claude is waited for: reading a page of handwriting, or
+/// How long the model is given: reading a page of handwriting, or
 /// fetching a web page first, can take minutes.
 private let patience: TimeInterval = 5 * 60
 
-/// What is asked of Claude goes out without cookies, and nothing of it is
+/// What is asked of the provider goes out without cookies, and nothing of it is
 /// kept on this device.
 private let outside: URLSession = {
     let configuration = URLSessionConfiguration.ephemeral
@@ -43,6 +43,7 @@ final class RecipesModel: SyncedModel {
     /// What recipes are read with and into: settings of the account, the
     /// same on every device. The key itself never leaves the core.
     @Published private(set) var settings = RecipeSettings(language: "English", model: "", hasKey: false, keyEnding: "")
+    var usesOpenAI: Bool { settings.model.hasPrefix("gpt-") }
     /// How many photos are on their way to the server.
     @Published private(set) var sendingPhotos = 0
     /// Why the photos a recipe was read from were not kept with it, to say
@@ -140,19 +141,19 @@ final class RecipesModel: SyncedModel {
 
     // --------------------------------------------------------------- reading
 
-    /// Has Claude read a recipe: from photos of its pages, from a photo of
+    /// Reads a recipe from photos of its pages, from a photo of
     /// a dish, from a text or from the address of a page. `text` is the
     /// text, the address, or what there is to say about the photos. What
-    /// is sent goes from this device straight to Anthropic, with the
+    /// is sent goes from this device straight to the selected provider, with the
     /// account's key; the mysync server has no part in it. The core writes
     /// what is sent and reads what comes back; here it is only carried.
     /// Nothing is stored: what comes back fills the form in, to be checked.
-    /// Throws, in words, what the core refuses and what Claude answers
+    /// Throws, in words, what the core refuses and what the model answers
     /// that is no recipe.
-    func scan(source: RecipeOrigin, text: String, pictures: [Data]) async throws -> ScannedRecipe {
+    func scan(source: RecipeOrigin, text: String, pictures: [Data], model: String) async throws -> ScannedRecipe {
         var small: [RecipePicture] = []
         for picture in pictures {
-            // As large as Claude looks at a picture, and no larger.
+            // Resize only the copy sent for reading.
             let made = await Task.detached {
                 smallPicture(from: picture, side: recipePictureSide(), limit: recipePictureLimit())
             }.value
@@ -160,6 +161,9 @@ final class RecipesModel: SyncedModel {
             small.append(RecipePicture(mime: "image/jpeg", bytes: made))
         }
         try Task.checkCancellation()
+        guard replica.recipeSettings().model == model else {
+            throw PhotoProblem(text: "The model changed. Check the provider and try again.")
+        }
         var request = try replica.scanRecipeRequest(source: source, text: text, pictures: small)
         while true {
             let answer = try await Self.ask(request)
@@ -172,7 +176,7 @@ final class RecipesModel: SyncedModel {
         }
     }
 
-    /// Carries one request to Claude and its answer back. An answer that
+    /// Carries one request to the provider and its answer back. An answer that
     /// never came has status 0, which the core says in words. It goes to an
     /// encrypted address only, and follows no redirect to anywhere else.
     private nonisolated static func ask(_ request: ModelRequest) async throws -> Response {
@@ -189,7 +193,7 @@ final class RecipesModel: SyncedModel {
             let status = (answer as? HTTPURLResponse)?.statusCode ?? 0
             return Response(status: UInt16(clamping: status), body: String(decoding: data, as: UTF8.self))
         } catch let error as URLError where error.code == .timedOut {
-            throw PhotoProblem(text: "Claude took too long to answer. Try again.")
+            throw PhotoProblem(text: "The model took too long to answer. Try again.")
         } catch {
             // Stopped by the cook: that is no answer.
             if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
@@ -527,10 +531,9 @@ func minutesText(_ minutes: UInt32) -> String {
     return minutes % 60 == 0 ? "\(minutes / 60) h" : "\(minutes / 60) h \(minutes % 60) min"
 }
 
-/// Which of the models reads, as it is called; "Claude" for one this
-/// version does not know.
+/// OpenAI can return a dated snapshot of the selected model.
 func modelName(_ id: String) -> String {
-    recipeModels().first { $0.id == id }?.name ?? "Claude"
+    recipeModels().first { $0.id == id || id.hasPrefix($0.id + "-20") }?.name ?? (id.isEmpty ? "The model" : id)
 }
 
 /// Where a recipe came from, in words; nil for one that was typed in.
