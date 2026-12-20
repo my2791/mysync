@@ -522,12 +522,16 @@ async function openNotes(session) {
 
   function select(id) {
     save()
-    if (id !== openId) images.clear()
+    const same = id === openId
+    if (!same) images.clear()
     openId = id && notes.get(id) ? id : null
     shell.dataset.open = openId ? 'note' : 'list'
     if (openId) {
       const note = notes.get(openId)
-      editor.open(note.text)
+      // The note that is open keeps its editor, and with it the pictures
+      // that are on their way into it: only what differs is brought in.
+      if (same) editor.merge(note.text)
+      else editor.open(note.text)
       titleInput.value = note.ownTitle
       tagInput.value = ''
     }
@@ -614,7 +618,7 @@ async function openNotes(session) {
                     version.note.tags.length ? h('div.tags-line', {}, version.note.tags.map((tag) => h('span.chip', {}, tag))) : null,
                     // Links are shown by the current title of their target, as in the editor; a picture by its name.
                     h('pre', {}, version.note.text
-                      .replace(/!\[([^\]\n]*)\]\(mysync-file:[0-9a-f-]{36}\)/g, (whole, name) => `[picture: ${name}]`)
+                      .replace(/!\[([^\[\]\n]*)\]\(mysync-file:[0-9a-f-]{36}\)/g, (whole, name) => `[picture: ${name}]`)
                       .replace(/\[\[([0-9a-f-]{36})\]\]/g, (whole, target) => `[[${notes.get(target)?.title ?? 'deleted note'}]]`)),
                   ]
                 : [h('p.hint', {}, version.deleted ? 'The note was deleted here.' : 'This version cannot be read.')]),

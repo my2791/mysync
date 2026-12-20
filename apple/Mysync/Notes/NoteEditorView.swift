@@ -26,6 +26,8 @@ struct NoteEditorView: View {
     @State private var adding = NotePictureRequests()
     @State private var choosingPictures = false
     @State private var chosen: [PhotosPickerItem] = []
+    /// Where the pictures being chosen go: the editor's ticket for the place.
+    @State private var choosingAt: Int?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -77,14 +79,23 @@ struct NoteEditorView: View {
         .onChange(of: chosen) { items in
             if items.isEmpty { return }
             chosen = []
+            let place = choosingAt
             Task {
-                for item in items { await addPicture(try? await item.loadTransferable(type: Data.self)) }
+                for item in items { await addPicture(try? await item.loadTransferable(type: Data.self), at: place) }
             }
         }
         .onAppear {
             load()
-            adding.choose = { choosingPictures = true }
-            adding.add = { picture in Task { await addPicture(picture) } }
+            // The place is taken when the picture is asked for: by the time
+            // it has been sent, the cursor may be in another paragraph.
+            adding.choose = {
+                choosingAt = adding.place()
+                choosingPictures = true
+            }
+            adding.add = { picture in
+                let place = adding.place()
+                Task { await addPicture(picture, at: place) }
+            }
         }
         .onReceive(notes.changedBySync) { ids in
             if ids.contains(id) { load() }
@@ -96,8 +107,9 @@ struct NoteEditorView: View {
         }
     }
 
-    /// Keeps a picture with this note and shows it where the cursor is.
-    private func addPicture(_ picture: Data?) async {
+    /// Keeps a picture with this note and shows it at `place`, where the
+    /// cursor was when it was asked for.
+    private func addPicture(_ picture: Data?, at place: Int?) async {
         guard let picture else {
             notes.say("That picture could not be read.")
             return
@@ -105,8 +117,13 @@ struct NoteEditorView: View {
         notes.say("Adding the picture…")
         do {
             let markdown = try await notes.addPicture(picture, to: id)
-            adding.insert(markdown)
-            notes.say("Picture added.")
+            // The editor is gone when the note was closed meanwhile. The
+            // picture is a file all the same, and that is said.
+            if adding.insert(markdown, place) {
+                notes.say("Picture added.")
+            } else {
+                notes.say("The note was closed before the picture arrived. It is in your files, attached to the note, but not in its text.")
+            }
         } catch {
             notes.say(pictureProblem(error))
         }

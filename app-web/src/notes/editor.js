@@ -53,7 +53,9 @@ class LinkWidget extends WidgetType {
 
 // A picture is a Markdown image whose address is the id of a file in
 // Myfiles. The text keeps that; the editor shows the picture in its place.
-const IMAGE = /!\[([^\]\n]*)\]\(mysync-file:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/g
+// Its name holds no square bracket (images.js writes none): a "![" typed
+// earlier on the line is no part of the picture that follows it.
+const IMAGE = /!\[([^\[\]\n]*)\]\(mysync-file:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/g
 
 class ImageWidget extends WidgetType {
   constructor(id, alt, images) {
@@ -113,8 +115,10 @@ class ImageWidget extends WidgetType {
 }
 
 // A picture on its way to the server: a mark where it will go, which moves
-// with the text around it. Opening another note leaves the marks behind.
-const uploadStarted = StateEffect.define({ map: (value, changes) => ({ ...value, at: changes.mapPos(value.at, 1) }) })
+// with the text around it and stays before what is typed at its place, so
+// that the picture lands where it was asked for. Opening another note
+// leaves the marks behind.
+const uploadStarted = StateEffect.define({ map: (value, changes) => ({ ...value, at: changes.mapPos(value.at, -1) }) })
 const uploadEnded = StateEffect.define()
 
 class UploadWidget extends WidgetType {
@@ -140,8 +144,9 @@ const uploads = StateField.define({
     for (const effect of transaction.effects) {
       if (effect.is(uploadStarted)) {
         const { key, name, at } = effect.value
-        // `side` keeps several at one place in the order they were given.
-        marks = marks.update({ add: [Decoration.widget({ widget: new UploadWidget(name), side: key, key }).range(at)] })
+        // A `side` below zero keeps it before what is typed there, and
+        // several at one place in the order they were given.
+        marks = marks.update({ add: [Decoration.widget({ widget: new UploadWidget(name), side: Math.min(-1, key - 10000), key, name }).range(at)] })
       } else if (effect.is(uploadEnded)) {
         marks = marks.update({ filter: (_from, _to, mark) => mark.spec.key !== effect.value })
       }
@@ -415,22 +420,41 @@ export function createEditor(parent, { onChange, links, images }) {
           images.failed(error.message)
         }
         const from = uploadAt(view.state, key)
-        if (from == null) return
+        if (from == null) {
+          // The file is there all the same: said, so that it is not a surprise in Files.
+          if (text) images.failed('It is in Files, attached to the note, but not in its text: the note was closed, or the place for it deleted, meanwhile.')
+          return
+        }
         const { main } = view.state.selection
+        // The marks stay before what goes in at their place. Those given
+        // later for this place go after this picture, not before it.
+        const later = []
+        view.state.field(uploads).between(from, from, (_from, _to, mark) => {
+          if (mark.spec.key > key) later.push(mark.spec)
+        })
         view.dispatch({
           changes: text ? { from, insert: text } : undefined,
           selection: text && main.empty && main.head === from ? { anchor: from + text.length } : undefined,
-          effects: uploadEnded.of(key),
+          effects: [uploadEnded.of(key), ...later.flatMap((mark) => [uploadEnded.of(mark.key), uploadStarted.of({ key: mark.key, name: mark.name, at: from + text.length })])],
         })
       })
     })
   }
-  const picturesIn = (transfer) => [...(transfer?.files || [])].filter((file) => images.accepts(file))
+  // The pictures in what was pasted or dropped: those a note can show, and
+  // how many it cannot (an SVG, a HEIC). Those are refused here and said:
+  // left to the editor, a paste of one would go in as no text at all, over
+  // what is selected, and a drop of an SVG as its source.
+  const picturesIn = (transfer) => {
+    const all = [...(transfer?.files || [])].filter((file) => /^image\//.test(file.type) || /\.hei[cf]$/i.test(file.name))
+    const pictures = all.filter((file) => images.accepts(file))
+    return { pictures, refused: all.length - pictures.length }
+  }
+  const refuse = () => images.failed('Only JPEG, PNG, GIF, WebP and AVIF pictures can be shown in a note.')
   const chooser = Object.assign(document.createElement('input'), { type: 'file', accept: pictureTypes, multiple: true, hidden: true })
   chooser.setAttribute('aria-label', 'Add a picture')
   chooser.onchange = () => {
     const pictures = [...chooser.files].filter((file) => images.accepts(file))
-    if (pictures.length < chooser.files.length) images.failed('Only JPEG, PNG, GIF, WebP and AVIF pictures can be shown in a note.')
+    if (pictures.length < chooser.files.length) refuse()
     chooser.value = ''
     addPictures(view, pictures, view.state.selection.main.head)
     view.focus()
@@ -493,16 +517,18 @@ export function createEditor(parent, { onChange, links, images }) {
       // itself, as from a spreadsheet, is pasted as the text it is.
       paste(event, view) {
         if (!images || event.clipboardData?.getData('text/plain')) return false
-        const pictures = picturesIn(event.clipboardData)
-        if (!pictures.length) return false
+        const { pictures, refused } = picturesIn(event.clipboardData)
+        if (!pictures.length && !refused) return false
         event.preventDefault()
+        if (refused) refuse()
         addPictures(view, pictures, view.state.selection.main.to)
         return true
       },
       drop(event, view) {
-        const pictures = images ? picturesIn(event.dataTransfer) : []
-        if (!pictures.length) return false
+        const { pictures, refused } = images ? picturesIn(event.dataTransfer) : { pictures: [], refused: 0 }
+        if (!pictures.length && !refused) return false
         event.preventDefault()
+        if (refused) refuse()
         addPictures(view, pictures, view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head)
         view.focus()
         return true

@@ -78,6 +78,15 @@ struct MarkdownTextView: UIViewRepresentable {
         var pictures: NotePictureStore?
         var adding: NotePictureRequests?
         private var watching: AnyCancellable?
+        /// Where the pictures that are on their way go: places in the view
+        /// by ticket, moved with the text around them. A few numbers, kept
+        /// as long as the editor.
+        private var places: [Int: Int] = [:]
+        private var tickets = 0
+        /// The ticket whose picture is going in now.
+        private var landing: Int?
+        /// Whether `linkify` is at work, which moves the places itself.
+        private var linking = false
         private weak var view: UITextView?
         private weak var pane: EditorPane?
         private let placeholder = UILabel()
@@ -135,7 +144,8 @@ struct MarkdownTextView: UIViewRepresentable {
             }
             if let adding {
                 view.pastePicture = { [weak adding] picture in adding?.add(picture) }
-                adding.insert = { [weak self] text in self?.insert(text) }
+                adding.place = { [weak self] in self?.remember() }
+                adding.insert = { [weak self] text, ticket in self?.insert(text, at: ticket) ?? false }
             }
             // A picture is drawn when it has been fetched, and again when a sync brought news of it.
             watching = pictures?.changed.sink { [weak self] _ in self?.drawLinks() }
@@ -184,13 +194,32 @@ struct MarkdownTextView: UIViewRepresentable {
         /// saying so the way it does for typing. Whatever changed the
         /// characters, the note is saved if it now reads differently.
         func textStorage(_ storage: NSTextStorage, didProcessEditing edited: NSTextStorage.EditActions, range: NSRange, changeInLength: Int) {
-            guard edited.contains(.editedCharacters), !checking else { return }
+            guard edited.contains(.editedCharacters) else { return }
+            if !linking { movePlaces(from: range.location, was: range.length - changeInLength, by: changeInLength) }
+            guard !checking else { return }
             checking = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.checking = false
                 guard let view = self.view, view.markedTextRange == nil, self.plain() != self.buffer.shown else { return }
                 self.textViewDidChange(view)
+            }
+        }
+
+        /// Keeps the places of the pictures that are on their way where they
+        /// were asked for, through a change that put other text for `was`
+        /// characters at `from` and made the text `by` longer. What is typed
+        /// at a place comes after it, so that the picture lands before it;
+        /// the picture going in, and those asked for later at its place, go
+        /// after it.
+        private func movePlaces(from: Int, was: Int, by: Int) {
+            for (ticket, place) in places {
+                let behind = was > 0 || place > from || (landing.map { ticket >= $0 } ?? false)
+                if place >= from + was, behind {
+                    places[ticket] = place + by
+                } else if place > from {
+                    places[ticket] = from
+                }
             }
         }
 
@@ -279,16 +308,20 @@ struct MarkdownTextView: UIViewRepresentable {
             let found = Self.marks(in: storage.string)
             if found.isEmpty { return }
             var cursor = view.selectedRange.location
+            // A place after a mark moves up with it; one inside it goes after it.
+            let moved = { (at: Int, range: NSRange) -> Int in
+                at >= NSMaxRange(range) ? at - (range.length - 1) : (at > range.location ? range.location + 1 : at)
+            }
+            // Several marks are one change to the text: the places are moved here, mark by mark.
+            linking = true
             storage.beginEditing()
             for (range, mark) in found.reversed() {
                 storage.replaceCharacters(in: range, with: NSAttributedString(attachment: mark))
-                if cursor >= NSMaxRange(range) {
-                    cursor -= range.length - 1
-                } else if cursor > range.location {
-                    cursor = range.location + 1
-                }
+                cursor = moved(cursor, range)
+                for (ticket, place) in places { places[ticket] = moved(place, range) }
             }
             storage.endEditing()
+            linking = false
             view.selectedRange = NSRange(location: cursor, length: 0)
             view.undoManager?.removeAllActions()
         }
@@ -531,12 +564,28 @@ struct MarkdownTextView: UIViewRepresentable {
             }
         }
 
-        /// Puts Markdown where the cursor is: a picture that was added. As
-        /// text first; the change that follows shows it as the picture.
-        private func insert(_ text: String) {
-            guard let view else { return }
-            let at = NSMaxRange(view.selectedRange)
-            edit(NSRange(location: at, length: 0), text, cursor: at + (text as NSString).length)
+        /// Remembers where the cursor is, for a picture that is on its way.
+        /// Gives the ticket that `insert` takes: by the time the picture has
+        /// been sent, the cursor may be anywhere.
+        private func remember() -> Int? {
+            guard let view else { return nil }
+            tickets += 1
+            places[tickets] = NSMaxRange(view.selectedRange)
+            return tickets
+        }
+
+        /// Puts Markdown where its ticket's place is by now, or at the cursor
+        /// without one: a picture that was added. As text first; the change
+        /// that follows shows it as the picture. The cursor stays where it
+        /// is, and goes after the picture only when it was at that place.
+        private func insert(_ text: String, at ticket: Int?) -> Bool {
+            guard let view else { return false }
+            let cursor = view.selectedRange.location
+            let at = min(ticket.flatMap { places[$0] } ?? NSMaxRange(view.selectedRange), view.textStorage.length)
+            landing = ticket
+            edit(NSRange(location: at, length: 0), text, cursor: cursor >= at ? cursor + (text as NSString).length : cursor)
+            landing = nil
+            return true
         }
 
         /// Puts a link to the note in place of the "[[" and what was typed after it.

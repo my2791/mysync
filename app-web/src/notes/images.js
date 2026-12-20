@@ -2,9 +2,13 @@
 // a file's id, ![name](mysync-file:ID); the picture itself is a file in
 // Myfiles, attached to the note. So it is encrypted, synced, kept in the
 // history and deleted as files are, and the note stays plain text.
+import { FileUpload } from '../core/mysync_core.js'
+import { core } from '../api.js'
 import { Files, bufferLimit } from '../files/files.js'
 
 const SHOWN = /^image\/(jpeg|png|gif|webp|avif)$/
+// How much is sealed and sent at a time, as for any file.
+const CHUNK = 4 * 1024 * 1024
 
 /** What a file chooser should offer. */
 export const pictureTypes = 'image/jpeg,image/png,image/gif,image/webp,image/avif'
@@ -29,6 +33,19 @@ export function noteImages(model, noteId) {
   const forget = () => { files = null }
   model.addEventListener('change', forget)
   model.addEventListener('synced', forget)
+  // What a picture that stopped on its way left on the server is asked to
+  // be removed: after a sync that left nothing to fetch, which is also the
+  // first one after this page was closed in the middle of a picture, and
+  // when the server refuses a sync, as it does when the account is full
+  // and what was left may be what fills it.
+  model.addEventListener('synced', (event) => {
+    if (!event.detail?.more) library.removeDeleted()
+  })
+  model.addEventListener('refused', () => {
+    // The server answers again: a try that found it unreachable is no reason to wait.
+    if (Number.isFinite(library.removeAfter)) library.removeAfter = 0
+    library.removeDeleted()
+  })
 
   // One reading of the files serves every picture of a note.
   function file(id) {
@@ -45,9 +62,35 @@ export function noteImages(model, noteId) {
       if (!note) throw Error('No note is open.')
       if (picture.size > bufferLimit) throw Error('A picture in a note can be 32 MiB at most.')
       const name = picture.name || 'picture'
-      const id = await library.upload(picture, '', null, () => {}, [note])
-      forget()
-      return { id, name }
+      const upload = new FileUpload(BigInt(picture.size), picture.type)
+      // What is sent is written down first, and stored: chunks that end up
+      // with no file (the server is full, the connection drops, the page
+      // is closed) are on the server all the same, counted toward the
+      // account's limit, and only this record lets it be asked to remove
+      // them. Books keep their photos the same way (books.js).
+      const sending = core(() => model.replica.begin_upload())
+      let kept = false
+      try {
+        for (let offset = 0; offset < picture.size; offset += CHUNK) {
+          const sealed = upload.push(new Uint8Array(await picture.slice(offset, offset + CHUNK).arrayBuffer()))
+          if (model.stopped) throw Error('Session ended')
+          core(() => model.replica.upload_sends(sending, upload.last_hash()))
+          if (!(await model.persist())) throw Error(`${model.storageProblem || 'Changes cannot be saved in this browser.'} A picture is not sent while that is so.`)
+          await library.request(upload.last_hash(), sealed)
+        }
+        const id = library.save(null, { name, parent: '', folder: false, data: JSON.parse(upload.manifest()), links: [note] })
+        kept = true
+        forget()
+        return { id, name }
+      } finally {
+        upload.free()
+        model.replica.end_upload(sending, kept)
+        if (!model.stopped) {
+          model.persist()
+          // Asked at once where the server can be: what it kept of this counts toward the account's limit.
+          if (!kept) library.removeDeleted()
+        }
+      }
     },
 
     // `version` changes when the picture does, and after a failure to load
@@ -60,6 +103,9 @@ export function noteImages(model, noteId) {
     load(id) {
       const found = file(id)
       if (!found) return Promise.reject(Error('This picture is no longer available.'))
+      // A version put in its place in Files may be any size: what could
+      // not be added to a note is not fetched to be shown in one either.
+      if (found.data.size > bufferLimit) return Promise.reject(Error('larger than 32 MiB'))
       const known = loaded.get(id)
       if (known?.key === found.data.key) return known.url
       known?.url.then((url) => URL.revokeObjectURL(url), () => {})

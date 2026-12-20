@@ -29,7 +29,9 @@ func pictureProblem(_ error: Error) -> String {
 /// A picture as the editor shows it. To the text view it is one character,
 /// as a link to a note is: the cursor steps over it, Backspace removes it.
 final class NotePicture: NSTextAttachment {
-    static let pattern = try! NSRegularExpression(pattern: "!\\[([^\\]\\n]*)\\]\\(mysync-file:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\)")
+    /// Its name holds no square bracket (`markdown` writes none): a "![" typed
+    /// earlier on the line is no part of the picture that follows it.
+    static let pattern = try! NSRegularExpression(pattern: "!\\[([^\\[\\]\\n]*)\\]\\(mysync-file:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\)")
     /// No picture is shown taller than this.
     private static let tallest: CGFloat = 420
 
@@ -61,6 +63,12 @@ final class NotePicture: NSTextAttachment {
         return "![\(plain)](mysync-file:\(id))"
     }
 
+    /// A name short enough to leave room for what is said after it: how
+    /// the picture stands is what the label is for.
+    private static func short(_ name: String) -> String {
+        name.count > 24 ? String(name.prefix(23)) + "…" : name
+    }
+
     /// Draws it as it stands now, no wider than `width`. False if it
     /// already looks like that.
     func draw(_ shown: NotePictureStore.Shown, width: CGFloat, traits: UITraitCollection) -> Bool {
@@ -75,18 +83,17 @@ final class NotePicture: NSTextAttachment {
             bounds = CGRect(x: 0, y: 0, width: floor(picture.size.width * scale), height: floor(picture.size.height * scale))
             return true
         case .waiting(let file):
-            says = "\(file)…"
+            says = "\(Self.short(file)) (fetching)"
         case .missing:
-            says = name.isEmpty ? "picture not found" : "\(name) (picture not found)"
+            says = name.isEmpty ? "picture not found" : "\(Self.short(name)) (picture not found)"
         case .failed(let file, let why):
-            says = "\(file) (\(why))"
+            says = "\(Self.short(file)) (\(why))"
         }
         let key = "\(says) \(traits.userInterfaceStyle.rawValue) \(MarkdownStyle.body.pointSize)"
         if key == drawn { return false }
         drawn = key
         let font = MarkdownStyle.body.withSize(MarkdownStyle.body.pointSize * 0.9)
-        let cut = says.count > 44 ? String(says.prefix(43)) + "…" : says
-        let label = NSAttributedString(string: cut, attributes: [.font: font, .foregroundColor: UIColor.secondaryLabel])
+        let label = NSAttributedString(string: says, attributes: [.font: font, .foregroundColor: UIColor.secondaryLabel])
         let size = label.size()
         let box = CGSize(width: ceil(size.width) + 16, height: ceil(MarkdownStyle.body.lineHeight) + 4)
         image = UIGraphicsImageRenderer(size: box).image { _ in
@@ -110,8 +117,13 @@ final class NotePictureRequests {
     var choose: () -> Void = {}
     /// A picture was pasted: keep it and show it.
     var add: (Data) -> Void = { _ in }
-    /// Set by the editor: puts this Markdown where the cursor is.
-    var insert: (String) -> Void = { _ in }
+    /// Set by the editor: remembers where the cursor is now, for a picture
+    /// that is on its way, and gives a ticket for that place.
+    var place: () -> Int? = { nil }
+    /// Set by the editor: puts this Markdown where the ticket's place is by
+    /// now, or where the cursor is without one. False when the editor is
+    /// gone: the note was closed meanwhile.
+    var insert: (String, Int?) -> Bool = { _, _ in false }
 }
 
 /// The pictures of the notes on this device: which there are, and each one
@@ -309,8 +321,12 @@ struct PictureChunks {
     }
 
     /// Seals a picture and sends it, chunk by chunk. Gives its manifest,
-    /// for the core to keep with the file's entry.
-    func send(_ picture: Data, mime: String) async throws -> String {
+    /// for the core to keep with the file's entry. `sending` is told each
+    /// chunk before it goes, to write it down: one that is sent and ends
+    /// up with no file is to be removed from the server again.
+    func send(
+        _ picture: Data, mime: String, sending: @MainActor @Sendable (String) throws -> Void
+    ) async throws -> String {
         let upload = try FileUpload(size: UInt64(picture.count), mime: mime)
         var sent = 0
         while sent < picture.count {
@@ -318,6 +334,7 @@ struct PictureChunks {
             let from = picture.startIndex + sent
             let sealed = try upload.push(bytes: picture.subdata(in: from..<(from + count)))
             guard let hash = upload.lastHash() else { throw URLError(.cannotDecodeContentData) }
+            try await sending(hash)
             _ = try await transfer(hash, body: sealed)
             sent += count
         }
@@ -349,7 +366,34 @@ extension NotesModel {
         guard ready.bytes.count <= NotePictureStore.limit else {
             throw PictureProblem(text: "A picture in a note can be 32 MiB at most.")
         }
-        let manifest = try await PictureChunks(info: info).send(ready.bytes, mime: ready.mime)
+        // What is sent is written down first, and stored: chunks that end
+        // up with no file (the server is full, the connection drops, the
+        // app is closed) are on the server all the same, counted toward
+        // the account's limit, and only this record lets it be asked to
+        // remove them. The books app keeps its photos the same way
+        // (`addPhoto` in Books/BooksModel.swift).
+        let upload = try replica.beginUpload()
+        var kept = false
+        defer {
+            replica.endUpload(upload: upload, kept: kept)
+            if kept {
+                stored()
+            } else {
+                // Asked at once where the server can be: what it kept of this counts toward the account's limit.
+                storeQuietly()
+                removeLeftPictures()
+            }
+        }
+        let manifest = try await PictureChunks(info: info).send(ready.bytes, mime: ready.mime) { [self] hash in
+            try replica.uploadSends(upload: upload, chunk: hash)
+            // Not sent unless that is stored: a chunk the server took and
+            // this device has no record of could never be asked to be removed.
+            do {
+                try storeOrThrow()
+            } catch {
+                throw PictureProblem(text: "Changes cannot be saved on this device (\(words(error))), so the picture was not sent.")
+            }
+        }
         let stamp = DateFormatter()
         stamp.locale = Locale(identifier: "en_US_POSIX")
         stamp.dateFormat = "yyyy-MM-dd HH.mm.ss"
@@ -358,7 +402,7 @@ extension NotesModel {
         let fields: [String: Any] = ["folder": false, "parent": "", "name": name, "data": data, "links": [note]]
         let patch = try JSONSerialization.data(withJSONObject: fields)
         let id = try replica.saveFile(id: "", patch: String(decoding: patch, as: UTF8.self), now: now())
-        stored()
+        kept = true
         pictures.filesChanged()
         return NotePicture.markdown(id: id, name: name)
     }

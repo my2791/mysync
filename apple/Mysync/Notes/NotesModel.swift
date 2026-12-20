@@ -23,6 +23,10 @@ final class NotesModel: SyncedModel {
     let changedBySync = PassthroughSubject<[String], Never>()
     /// The pictures the notes show (NotePictures.swift).
     private(set) lazy var pictures = NotePictureStore(replica: replica, info: info)
+    /// Whether the server is being asked to remove what a picture left on it.
+    private var removing = false
+    /// It is not asked again before this: it could not be reached, or cannot remove.
+    private var removeAfter = Date.distantPast
 
     func note(_ id: String) -> Note? {
         replica.note(id: id)
@@ -139,6 +143,61 @@ final class NotesModel: SyncedModel {
         pictures.synced()
         if !outcome.changed.isEmpty { changedBySync.send(outcome.changed) }
         if !outcome.noteNotice.isEmpty { notice = outcome.noteNotice }
+        // Also the first sync after the app was closed in the middle of a picture.
+        if !outcome.more { removeLeftPictures() }
+    }
+
+    /// The account may be full of what a picture that stopped left on the
+    /// server, and nothing here syncs until that is gone: so the server is
+    /// asked to remove it now, and not only after a sync that worked.
+    override func syncRefused() {
+        // The server answers again: a try that found it unreachable is no reason to wait.
+        if removeAfter != .distantFuture { removeAfter = .distantPast }
+        removeLeftPictures()
+    }
+
+    /// A picture that stopped on its way (the server is full, the
+    /// connection drops, the app is closed) leaves chunks on the server
+    /// that no file names, counted toward the account's limit. The upload
+    /// wrote them down (`addPicture` in NotePictures.swift), and the server
+    /// is asked to remove them: at once, after a sync, and when it refuses
+    /// one. The books app does the same for its photos (`removeDeleted` in
+    /// Books/BooksModel.swift).
+    func removeLeftPictures() {
+        guard !removing, Date() >= removeAfter else { return }
+        let ids = replica.fileRemovals()
+        guard !ids.isEmpty else {
+            storeQuietly()
+            return
+        }
+        removing = true
+        let (replica, session) = (replica, session)
+        let waiting = ids.count
+        Task {
+            do {
+                for id in ids {
+                    let history = try await sendHistory(session, id: id)
+                    var answers: [MysyncCore.Response] = []
+                    for request in try session.fileRemovalRequests(replica: replica, id: id, history: history) {
+                        let answer = await send(request)
+                        answers.append(answer)
+                        if !(200..<300).contains(answer.status) { break }
+                    }
+                    // A server from before it could remove data: left until the app is opened again.
+                    if try !session.finishFileRemoval(replica: replica, id: id, responses: answers) {
+                        removeAfter = .distantFuture
+                        break
+                    }
+                }
+            } catch {
+                // Unreachable or failing: what was left stays listed for a later try.
+                removeAfter = Date().addingTimeInterval(5 * 60)
+            }
+            removing = false
+            storeQuietly()
+            // Room was made on the server: what waited for it is sent again at once.
+            if replica.fileRemovals().count < waiting, replica.unsent() > 0 { syncSoon(after: 0) }
+        }
     }
 
     /// What importing a backup the core has read would do, in words.
