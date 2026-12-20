@@ -653,6 +653,43 @@ impl Session {
     /// stays listed for after the next sync: hand the (empty) answers to
     /// [`Session::finish_file_removal`] as always, it knows.
     pub fn file_removal_requests(&self, replica: &mut Replica, id: &str, history: &Response) -> Result<Vec<Request>> {
+        self.removal_requests(replica, id, None, history)
+    }
+
+    /// As [`Session::file_removal_requests`], for what an upload sent
+    /// (`id`, one of `Replica::file_removals`) that was then made into the
+    /// file `file`, in a sync whose answer never came, on a device that
+    /// kept nothing of that file: it does not have it now, having synced.
+    ///
+    /// That the server does not have the file settles nothing. The request
+    /// that was to make it may still be on its way, held up, and the
+    /// server would take it whenever it arrives, with the data gone. So
+    /// the server is told which file the chunks were for: with them it
+    /// gives up the file too, in the one step, and does not make it
+    /// later. Where the file has arrived meanwhile, the account has
+    /// changed, and the server keeps everything (409), as always.
+    ///
+    /// Only for a file that this device made, and that no replica holds:
+    /// one that does could never send it.
+    pub fn upload_removal_requests(
+        &self,
+        replica: &mut Replica,
+        id: &str,
+        file: &str,
+        history: &Response,
+    ) -> Result<Vec<Request>> {
+        self.removal_requests(replica, id, Some(file), history)
+    }
+
+    /// The requests to remove what `id` lists; `gives_up` is an item the
+    /// server is to give up with it.
+    fn removal_requests(
+        &self,
+        replica: &mut Replica,
+        id: &str,
+        gives_up: Option<&str>,
+        history: &Response,
+    ) -> Result<Vec<Request>> {
         let revisions = history.revision_page()?.revisions;
         // What an upload that stopped has sent is no file's: it does not wait.
         let unsent = replica.unsent_files() && !crate::files::is_upload(id);
@@ -663,8 +700,13 @@ impl Session {
         let path = format!("/v1/items/{}/objects/remove", percent_encode(id));
         let chunks = replica.file_removal_chunks(id, &revisions);
         let (seen, epoch) = replica.seen();
-        let request =
-            |digests: &[String]| self.post(&path, &json!({ "digests": digests, "seen": seen, "epoch": epoch }));
+        let request = |digests: &[String]| {
+            let mut body = json!({ "digests": digests, "seen": seen, "epoch": epoch });
+            if let Some(item) = gives_up {
+                body["gives_up"] = json!(item);
+            }
+            self.post(&path, &body)
+        };
         chunks.chunks(REMOVED_AT_ONCE).map(request).collect()
     }
 

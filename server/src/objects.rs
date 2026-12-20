@@ -280,6 +280,10 @@ pub(super) struct Removal {
     seen: u64,
     #[serde(default)]
     epoch: String,
+    /// An item the chunks were for, which the server is to give up with
+    /// them: see `store::GIVEN_UP_HOLD`.
+    #[serde(default)]
+    gives_up: Option<String>,
 }
 
 /// Removes chunks of a file that was deleted for good: `id` is the file's
@@ -298,16 +302,29 @@ pub(super) struct Removal {
 /// forgets what it was told is gone. A device asks this of chunks whose
 /// upload it has given up, and the upload may have reached the server all
 /// the same, as when the app was started again while a chunk was on its way.
+///
+/// An upload that has not reached the server yet, held up on its way, is
+/// not seen here at all, and neither is a sync that is to make the item.
+/// So what is named is put down as given up: the chunks, and the item
+/// the device says they were for (`gives_up`), where the server has never
+/// had it. An upload of such a chunk that arrives later is not taken
+/// (410), and such an item is not made. See `store::GIVEN_UP_HOLD`. Where
+/// an account has given up more than is remembered, the removal waits
+/// (503).
 pub(super) async fn remove(
     State(app): State<App>,
     SignedIn(user): SignedIn,
     Path(id): Path<String>,
     Json(removal): Json<Removal>,
 ) -> ApiResult {
-    let Removal { digests, seen, epoch } = removal;
+    let Removal { digests, seen, epoch, gives_up } = removal;
     let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
     if digests.len() > REMOVED_AT_ONCE || digests.iter().any(|d| d.len() != 64 || !d.bytes().all(hex)) {
         return Err(StoreError::Invalid("invalid digests"));
+    }
+    // As a sync has it for the items it takes.
+    if gives_up.as_ref().is_some_and(|id| id.is_empty() || id.len() > 64 || !id.is_ascii()) {
+        return Err(StoreError::Invalid("bad item id"));
     }
     configured()?;
     tokio::task::spawn_blocking(move || {
@@ -316,10 +333,12 @@ pub(super) async fn remove(
         let Some(held) = Leaving::all(user, &digests) else {
             return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
         };
-        let kept = match app.store.queue_removals(user, &id, &digests, seen, &epoch)? {
+        let kept = match app.store.queue_removals(user, &id, gives_up.as_deref(), &digests, seen, &epoch)? {
             store::Queued::Done => None,
             store::Queued::Live => Some("this file is not deleted; its data is kept"),
             store::Queued::Behind => Some("the account has changed since this device synced; sync and ask again"),
+            // Nothing was removed. The device keeps its list and asks again.
+            store::Queued::Later => return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response()),
         };
         drop(held);
         if let Some(error) = kept {
@@ -374,6 +393,13 @@ async fn transfer(app: App, user: i64, hash: String, upload: Option<Bytes>) -> A
     tokio::task::spawn_blocking(move || {
         let (_permit, _arriving) = (permit, arriving);
         let path = format!("{user}/{hash}");
+        // A chunk a device has asked to have removed: this is the upload it
+        // gave up, arriving late. Nobody waits for the answer, and nothing
+        // on any device names the chunk any more. No removal of it runs
+        // meanwhile: it is `_arriving`, which a removal waits for.
+        if upload.is_some() && app.store.given_up(user, &hash)? {
+            return Ok(StatusCode::GONE.into_response());
+        }
         let known = app.store.has_object(user, &hash)?;
         // The room for a new chunk is taken before it is written anywhere,
         // and given back if it does not get stored.
@@ -474,6 +500,17 @@ mod tests {
         assert_eq!(call(format!("/v1/objects/{others}"), other).await.0, StatusCode::NO_CONTENT);
         assert_eq!(remove().await.0, StatusCode::NO_CONTENT);
         assert_eq!([store.has_object(user, &hash), store.has_object(user, &others)], [Ok(false), Ok(false)]);
+        // An upload of one that arrives only now is the one that was given
+        // up: it is not taken. Nor is one of a chunk that never came.
+        let never = digest(&[9; 1000]);
+        let unseen = json!({ "digests": [&never], "seen": seen["cursor"], "epoch": seen["epoch"] }).to_string();
+        let asked = call("/v1/items/upload-2/objects/remove".into(), unseen.into_bytes()).await;
+        assert_eq!(asked.0, StatusCode::NO_CONTENT);
+        for (late, bytes) in [(&others, vec![8; 1000]), (&never, vec![9; 1000])] {
+            assert_eq!(call(format!("/v1/objects/{late}"), bytes).await.0, StatusCode::GONE);
+            assert_eq!(store.has_object(user, late), Ok(false));
+            assert!(!dir.join(user.to_string()).join(late).exists());
+        }
         // And while a removal has them, an upload of one comes again.
         let held = Leaving::all(user, &[hash.clone(), hash.clone()]).unwrap();
         assert!(Arriving::begin(user, &hash).is_none());

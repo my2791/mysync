@@ -111,6 +111,14 @@ struct Transaction {
     /// where the server knows the file at all, the list is forgotten and
     /// nothing is removed: those chunks go with the file, when it is
     /// deleted for good.
+    ///
+    /// And where the server does not know the file, it may yet: the sync
+    /// that was to make it may be held up on its way, and arrive when the
+    /// chunks are gone. Nothing here can tell, or call it back. So the
+    /// server is told which file the chunks were for, and with them it
+    /// gives up the file too: it does not make it later. If that sync
+    /// arrives first, the account has changed, the server keeps
+    /// everything (409), and the next round finds the file there.
     func reclaim() async throws {
         let session = Session(info: info)
         defer { try? journal?.save(replica) }
@@ -118,13 +126,19 @@ struct Transaction {
         while let id = waiting().first(where: { !asked.contains($0) }) {
             asked.insert(id)
             _ = try authorize()
-            if let file = journal?.file(of: id), try await taken(file, by: session) {
+            let file = journal?.file(of: id)
+            if let file, try await taken(file, by: session) {
                 replica.endUpload(upload: UploadJournal.upload(of: id), kept: true)
                 continue
             }
             let history = try await sendHistory(session, id: id)
+            // Where the upload was made into a file, the server is told
+            // which, and gives the file up with the chunks.
+            let requests = try file.map {
+                try session.uploadRemovalRequests(replica: replica, id: id, file: $0, history: history)
+            } ?? session.fileRemovalRequests(replica: replica, id: id, history: history)
             var answers: [MysyncCore.Response] = []
-            for request in try session.fileRemovalRequests(replica: replica, id: id, history: history) {
+            for request in requests {
                 _ = try authorize()
                 let answer = await send(request)
                 answers.append(answer)

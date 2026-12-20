@@ -3763,6 +3763,22 @@ impl Session {
         Ok(requests.into_iter().map(Request::from).collect())
     }
 
+    /// The same for what an upload sent (`id`) that was made into the file
+    /// `file` in a sync whose answer never came, where this replica, made
+    /// anew and synced, does not have that file. The server gives up the
+    /// file with the chunks, and does not make it when that sync arrives
+    /// late. The answers go to `finish_file_removal`, with `id`.
+    pub fn upload_removal_requests(
+        &self,
+        replica: &Replica,
+        id: String,
+        file: String,
+        history: Response,
+    ) -> Result<Vec<Request>> {
+        let requests = self.0.upload_removal_requests(&mut lock(&replica.0), &id, &file, &history.into())?;
+        Ok(requests.into_iter().map(Request::from).collect())
+    }
+
     /// Takes in their answers. When all are good the file is forgotten
     /// here; otherwise it is asked again later. False when the server is
     /// one from before it could remove data.

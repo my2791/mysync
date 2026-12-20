@@ -185,7 +185,9 @@ struct FileProviderTests {
     /// The server is asked to take a file, and what becomes of the answer
     /// is not known here. Where it never was asked, what the upload sent
     /// is removed, at once and from a replica that has the account as the
-    /// server has it. Where it took the file and only the answer was lost,
+    /// server has it; and the request, which may only have been held up,
+    /// makes no file when it arrives after that, with its data gone.
+    /// Where it took the file and only the answer was lost,
     /// nothing is removed, though the upload is still listed: the file's
     /// first version stays whole after another device has replaced it.
     /// `bytes` is a file of two chunks.
@@ -224,6 +226,9 @@ struct FileProviderTests {
             fatalError("Reported a file that was not sent as made")
         } catch URLError.networkConnectionLost { }
         precondition(unsent.replica.unsent() > 0)
+        // The request as it would have gone out: held up on its way, it
+        // arrives when all of the below is over.
+        let heldUp = try Session(info: info).syncRequest(replica: unsent.replica)
         let idle = await unsent.tidy()
         precondition(idle && journal.all().count == 1 && kept().count == 2)
         // One made anew from what is written down is: the server has no
@@ -237,6 +242,16 @@ struct FileProviderTests {
         let fit = await fresh.tidy()
         let after = try await stored(left, server: server, info: info)
         precondition(fit && after == 0 && kept().isEmpty)
+        // Now the request arrives. The server takes nothing of it, and no
+        // device gets a file whose data is gone.
+        let late = await send(heldUp)
+        guard late.status == 200,
+              let answer = try JSONSerialization.jsonObject(with: Data(late.body.utf8)) as? [String: Any],
+              let accepted = answer["accepted"] as? [Any] else { fatalError("The late request was not answered") }
+        precondition(accepted.isEmpty)
+        let peer = Transaction(info: info, replica: try Replica(masterKey: info.masterKey, records: [])) { info }
+        let seen = try await peer.sync()
+        precondition(!seen.records.values.contains { $0.fields.name == "never-sent.bin" })
 
         // The server takes the file, and the answer is lost.
         let lost = try cut(at: 2)
