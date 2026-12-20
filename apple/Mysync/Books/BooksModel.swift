@@ -322,7 +322,7 @@ final class BooksModel: SyncedModel {
     /// which only a device can. It is asked once it has the deletion, after
     /// a sync that left nothing to fetch. The files app does the same for
     /// its files (`removeDeleted` in Files/FilesModel.swift).
-    private func removeDeleted() {
+    private func removeDeleted(full: Bool = false) {
         guard !removing, Date() >= removeAfter else { return }
         let ids = replica.fileRemovals()
         guard !ids.isEmpty else {
@@ -354,9 +354,15 @@ final class BooksModel: SyncedModel {
             }
             removing = false
             storeQuietly()
-            // Room was made on the server: what waited for it, as a photo
-            // the account was too full to take, is sent again at once.
-            if replica.fileRemovals().count < waiting, replica.unsent() > 0 { syncSoon(after: 0) }
+            if replica.fileRemovals().count < waiting {
+                // Room was made for the photo that was waiting to sync.
+                if replica.unsent() > 0 { syncSoon(after: 0) }
+            } else if full, Date() >= removeAfter {
+                // Another device may have synced, so cleanup was refused (409).
+                // Fetch without sending the photo. After the last page, synced
+                // retries cleanup. A fetch alone never calls syncRefused.
+                syncSoon(after: 0, fetching: true)
+            }
         }
     }
 
@@ -368,7 +374,7 @@ final class BooksModel: SyncedModel {
     override func syncRefused() {
         // The server answers again: a try that found it unreachable is no reason to wait.
         if removeAfter != .distantFuture { removeAfter = .distantPast }
-        removeDeleted()
+        removeDeleted(full: refusedWith == 507)
     }
 
     /// The photos this device fetched leave it with the books.

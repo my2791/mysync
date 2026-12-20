@@ -234,12 +234,15 @@ its chunks, as it is for the photos of a book when the bin is emptied.
 
 A photo's chunks are sent before there is an item to name them, so each is
 written down on the device before it goes, and does not go unless that was
-stored. An upload that stops half way,
-because the server is full, the connection drops or the app is closed,
-leaves that list behind, and the server is asked to remove what it took of
-it, without waiting for other photos to sync, and again whenever the server
-refuses a sync, as it does when the account is full; nothing stays there
-counted toward the account's limit without a photo to show for it. A browser that has no room to keep an opened photo for
+stored. If the server fills up, the connection drops or the app closes
+mid-upload, Mybooks uses that list to ask the server to remove the
+abandoned chunks without waiting for other photos to sync. It tries again
+when the server refuses a sync. The server refuses cleanup until Mybooks
+has seen the latest changes from other devices. If the account is full,
+Mybooks can still fetch those changes without sending pending photos.
+It then retries cleanup and syncs the photos once there is room.
+
+A browser that has no room to keep an opened photo for
 offline shows and downloads it all the same, and says that it will be
 fetched again. A cover or a photo added to a book that another device
 deleted for good in the same moment shows nowhere; the device that added it
