@@ -3675,6 +3675,14 @@ impl Session {
         Ok(self.0.sync_request(&mut lock(&replica.0))?.into())
     }
 
+    /// Starts a sync that fetches what is new and sends nothing, for where
+    /// the server will not take what waits here; its answer goes to
+    /// [`Session::finish_sync`] like any other, and its `more` says only
+    /// whether the server has more to give.
+    pub fn fetch_request(&self, replica: &Replica) -> Result<Request> {
+        Ok(self.0.fetch_request(&mut lock(&replica.0))?.into())
+    }
+
     /// Takes in the answer to a sync. After a failure nothing is lost: every
     /// change stays marked as unsent, and the next sync sends it again.
     pub fn finish_sync(&self, replica: &Replica, response: Response) -> Result<SyncOutcome> {

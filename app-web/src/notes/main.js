@@ -137,6 +137,7 @@ async function openNotes(session) {
 
   const images = noteImages(notes, () => openId)
   images.failed = (message) => say(`The picture could not be added. ${message}`)
+  images.missed = (message) => say(message)
   const editor = createEditor(editorHost, {
     onChange: scheduleSave,
     images,
@@ -522,7 +523,7 @@ async function openNotes(session) {
 
   function select(id) {
     save()
-    const same = id === openId
+    const same = Boolean(id && id === openId && notes.get(id))
     if (!same) images.clear()
     openId = id && notes.get(id) ? id : null
     shell.dataset.open = openId ? 'note' : 'list'
@@ -534,6 +535,14 @@ async function openNotes(session) {
       else editor.open(note.text)
       titleInput.value = note.ownTitle
       tagInput.value = ''
+    } else {
+      // No note is open: back at the list, or the note was deleted, here
+      // or elsewhere. The editor lets go of its text, and with it of the
+      // places kept for pictures that are still on their way. One that
+      // arrived in a text nobody sees would not be saved (`save` has no
+      // note to write to) and be gone, unsaid, when the note is opened
+      // again; as it is, the editor says what became of it.
+      editor.open('')
     }
     renderList()
     renderBanner()

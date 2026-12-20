@@ -502,8 +502,12 @@ try {
   let letGo = () => {}
   let held = Promise.resolve()
   const hold = () => { held = new Promise((resolve) => { letGo = resolve }) }
+  let posts = 0
   await a.page.route('**/v1/objects/*', async (route) => {
-    if (route.request().method() === 'POST') await held
+    if (route.request().method() === 'POST') {
+      posts++
+      await held
+    }
     await route.continue()
   })
   await a.page.keyboard.type('\n# Heading')
@@ -526,6 +530,26 @@ try {
   await a.page.locator('.notes li:has(.title:text-is("Slash")) button').click()
   letGo()
   await eventually(async () => assert.match((await editorText(a.page)).slice(paired.length), new RegExp(`^${picture('one\\.png')}\\n${picture('two\\.png')}$`)), 'both pictures arrived in the note that stayed open')
+  await saved(a.page)
+  // Back to the list, as on a phone, with two pictures on their way: the
+  // note is closed. The one being sent is a file of the note all the same,
+  // the one behind it is not sent, and both are said. Neither goes into a
+  // text nobody sees, to be gone without a word when the note is opened again.
+  const whenLeft = await editorText(a.page)
+  hold()
+  posts = 0
+  await give(a.page, 'paste', [{ name: 'left.png', png: dot }, { name: 'behind.png', png: dot }])
+  await a.page.locator('.cm-image.waiting', { hasText: 'Adding left.png' }).waitFor()
+  await a.page.locator('button.back').evaluate((button) => button.click())
+  assert.equal(await a.page.locator('.shell').getAttribute('data-open'), 'list')
+  letGo()
+  const said = a.page.locator('.toast:not(.hidden)', { hasText: '“behind.png” was not sent' })
+  await said.waitFor()
+  assert.match(await said.innerText(), /“left\.png” is in Files, attached to the note, but not in its text/)
+  assert.equal(posts, 1)
+  await a.page.locator('.notes li:has(.title:text-is("Slash")) button').click()
+  assert.equal(await editorText(a.page), whenLeft)
+  assert.equal(await a.page.locator('.cm-image.waiting', { hasText: 'Adding' }).count(), 0)
   await a.page.unroute('**/v1/objects/*')
   await saved(a.page)
 

@@ -195,7 +195,8 @@ pub struct SyncOutcome {
     pub server_rolled_back: bool,
     /// This sync did not do it all: changes are still waiting to be sent
     /// (made while it was under way, or too many for one request), or the
-    /// server has more to give. Sync again at once.
+    /// server has more to give. Sync again at once. After a sync that only
+    /// fetched (`Replica::begin_fetch`): the server has more to give.
     pub more: bool,
     /// What the notes app should tell the user about this sync; empty when
     /// nothing. Filled in by `Session::finish_sync`.
@@ -265,6 +266,8 @@ pub struct Replica {
     /// that is merely not here proves nothing: it may not be fetched yet.
     seen_deleted: BTreeSet<String>,
     pending: Option<BTreeMap<String, Pushed>>,
+    /// The sync under way sends nothing: see `begin_fetch`. Not kept.
+    fetching: bool,
     /// What last went out for an item that still waits for its answer, and
     /// how it was sealed: it goes out again just so for as long as the item
     /// stays as it is, and needs no new mark. Not kept.
@@ -307,6 +310,7 @@ impl Replica {
             uploads: BTreeSet::new(),
             seen_deleted: BTreeSet::new(),
             pending: None,
+            fetching: false,
             sealed: BTreeMap::new(),
             touched: BTreeSet::new(),
             meta_touched: false,
@@ -686,7 +690,30 @@ impl Replica {
             self.sealed.insert(change.id.clone(), (pushed.clone(), change.blob.clone()));
         }
         self.pending = Some(pending);
+        self.fetching = false;
         Ok(SyncRequest { since: self.cursor, changes })
+    }
+
+    /// Starts a sync that only fetches: what the server has that is new
+    /// comes in, and nothing that waits here goes out. Follow with
+    /// `finish_sync` or `abort_sync` as after `begin_sync`.
+    ///
+    /// For where the server will not take what waits here, as when the
+    /// account is full. It refuses such a sync whole, so the device never
+    /// hears what the others did meanwhile; and what would make room, the
+    /// removal of what an upload left behind, the server does only for a
+    /// device that has seen it all (`Session::file_removal_requests`).
+    ///
+    /// What waits here stays unsent. The outcome's `more` then says only
+    /// whether the server has more to give: when to send is for the
+    /// caller to say, who knows why it held back.
+    pub fn begin_fetch(&mut self) -> Result<SyncRequest> {
+        if self.pending.is_some() {
+            return Err(Error::SyncInProgress);
+        }
+        self.pending = Some(BTreeMap::new());
+        self.fetching = true;
+        Ok(SyncRequest { since: self.cursor, changes: Vec::new() })
     }
 
     /// The request got no usable answer. Nothing is lost: every change is
@@ -696,10 +723,12 @@ impl Replica {
     /// back.
     pub fn abort_sync(&mut self) {
         self.pending = None;
+        self.fetching = false;
     }
 
     pub fn finish_sync(&mut self, response: &SyncResponse) -> Result<SyncOutcome> {
         let pending = self.pending.take().ok_or(Error::NoSyncInProgress)?;
+        let fetching = std::mem::take(&mut self.fetching);
         let mut outcome = SyncOutcome::default();
         let seen = self.cursor;
         for id in pending.keys() {
@@ -763,7 +792,8 @@ impl Replica {
         // A page that moved the cursor on; one that did not would be asked
         // for again and again.
         let more_to_pull = response.more && self.cursor > seen;
-        outcome.more = more_to_push || more_to_pull;
+        // A sync that only fetched held back what waits on purpose.
+        outcome.more = more_to_pull || (more_to_push && !fetching);
         Ok(outcome)
     }
 
@@ -1352,6 +1382,52 @@ mod tests {
         let request = b.begin_sync().unwrap();
         let stalled = SyncResponse { more: true, ..server.sync(&request) };
         assert!(!b.finish_sync(&stalled).unwrap().more);
+    }
+
+    #[test]
+    fn a_sync_that_only_fetches_takes_in_what_is_new_and_sends_nothing() {
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new(KEY), Replica::new(KEY));
+        let shared = a.create("note", text("one\ntwo\nthree\nfour\nfive\n"), 1).unwrap();
+        settle(&mut a, &mut server);
+        settle(&mut b, &mut server);
+        // The other device goes on: three notes more, and a line in the one both have.
+        for n in 0..3 {
+            a.create("note", text(&format!("note {n}")), 2 + n).unwrap();
+        }
+        a.update(&shared, text("ONE\ntwo\nthree\nfour\nfive\n"), 5).unwrap();
+        settle(&mut a, &mut server);
+        server.page = 2;
+        // This one has changes waiting: a note of its own, and another line in the shared one.
+        let own = b.create("note", text("mine"), 6).unwrap();
+        b.update(&shared, text("one\ntwo\nthree\nfour\nFIVE\n"), 7).unwrap();
+        let (accepted, waiting) = (server.history.len(), b.unsent());
+
+        let request = b.begin_fetch().unwrap();
+        assert!(request.changes.is_empty());
+        // One sync at a time, of whichever kind.
+        assert!(b.begin_sync().is_err() && b.begin_fetch().is_err());
+        let first = b.finish_sync(&server.sync(&request)).unwrap();
+        // More to fetch is all that "more" says here: what waits is held back on purpose.
+        assert!((first.changed.len(), first.pushed, first.more) == (2, 0, true));
+        let request = b.begin_fetch().unwrap();
+        let second = b.finish_sync(&server.sync(&request)).unwrap();
+        assert!((second.pushed, second.more) == (0, false));
+        // Nothing went out, and nothing that waited was lost or taken for sent.
+        assert_eq!((server.history.len(), b.unsent()), (accepted, waiting));
+        assert_eq!(text_of(&b, &own), "mine");
+        // What came in for a note that is changed here was merged, as in any sync.
+        assert_eq!(text_of(&b, &shared), "ONE\ntwo\nthree\nfour\nFIVE\n");
+        assert_eq!(b.list().len(), 5);
+
+        // A fetch that got no answer leaves the next sync a full one again.
+        b.begin_fetch().unwrap();
+        b.abort_sync();
+        let last = settle(&mut b, &mut server);
+        assert!(last.conflicts.is_empty() && !last.more);
+        assert_eq!(b.unsent(), 0);
+        settle(&mut a, &mut server);
+        assert_eq!(text_of(&a, &shared), "ONE\ntwo\nthree\nfour\nFIVE\n");
+        assert_eq!(a.list().len(), 5);
     }
 
     #[test]

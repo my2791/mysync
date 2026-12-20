@@ -38,13 +38,33 @@ export function noteImages(model, noteId) {
   // first one after this page was closed in the middle of a picture, and
   // when the server refuses a sync, as it does when the account is full
   // and what was left may be what fills it.
+  const left = () => JSON.parse(model.replica.file_removals()).length
+  // Says whether the server made room.
+  async function reclaim() {
+    const before = left()
+    await library.removeDeleted()
+    const made = !model.stopped && left() < before
+    // What waited for that room is sent at once.
+    if (made && model.replica.unsent() > 0) model.syncSoon(0)
+    return made
+  }
   model.addEventListener('synced', (event) => {
-    if (!event.detail?.more) library.removeDeleted()
+    if (!event.detail?.more) reclaim()
   })
-  model.addEventListener('refused', () => {
+  model.addEventListener('refused', async ({ detail }) => {
     // The server answers again: a try that found it unreachable is no reason to wait.
     if (Number.isFinite(library.removeAfter)) library.removeAfter = 0
-    library.removeDeleted()
+    if (await reclaim()) return
+    // Still there, and the server has no room (507). It
+    // removes nothing for a device that has not seen all of the account
+    // (409), and another device has changed it meanwhile; the sync that
+    // would show this browser what changed is the very one the server
+    // refuses, for what it carries. So what is new is fetched and nothing
+    // sent. The removal follows that sync as it follows any, and then
+    // what waits here is sent. A sync that only fetches is not answered
+    // with 'refused': nothing here asks for one a second time.
+    if (detail?.status !== 507 || model.stopped) return
+    if (left() && Date.now() >= (library.removeAfter ?? 0)) model.syncSoon(0, true)
   })
 
   // One reading of the files serves every picture of a note.

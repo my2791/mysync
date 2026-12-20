@@ -153,7 +153,7 @@ final class NotesModel: SyncedModel {
     override func syncRefused() {
         // The server answers again: a try that found it unreachable is no reason to wait.
         if removeAfter != .distantFuture { removeAfter = .distantPast }
-        removeLeftPictures()
+        removeLeftPictures(full: refusedWith == 507)
     }
 
     /// A picture that stopped on its way (the server is full, the
@@ -163,7 +163,16 @@ final class NotesModel: SyncedModel {
     /// is asked to remove them: at once, after a sync, and when it refuses
     /// one. The books app does the same for its photos (`removeDeleted` in
     /// Books/BooksModel.swift).
-    func removeLeftPictures() {
+    ///
+    /// The server removes nothing for a device that has not seen all of
+    /// the account (409), which another device may have changed meanwhile.
+    /// After a sync that worked this device has; after one the server
+    /// refused because it is `full` it may not, and the sync that would
+    /// show it what changed is the very one refused, for what it carries.
+    /// So where the server was asked and what was left is still there,
+    /// what is new is fetched and nothing sent. The removal follows that
+    /// sync as it follows any (`synced`), and then what waits here is sent.
+    func removeLeftPictures(full: Bool = false) {
         guard !removing, Date() >= removeAfter else { return }
         let ids = replica.fileRemovals()
         guard !ids.isEmpty else {
@@ -195,8 +204,14 @@ final class NotesModel: SyncedModel {
             }
             removing = false
             storeQuietly()
-            // Room was made on the server: what waited for it is sent again at once.
-            if replica.fileRemovals().count < waiting, replica.unsent() > 0 { syncSoon(after: 0) }
+            if replica.fileRemovals().count < waiting {
+                // Room was made on the server: what waited for it is sent again at once.
+                if replica.unsent() > 0 { syncSoon(after: 0) }
+            } else if full, Date() >= removeAfter {
+                // A sync that only fetches is not answered with `syncRefused`:
+                // nothing here asks for one a second time.
+                syncSoon(after: 0, fetching: true)
+            }
         }
     }
 

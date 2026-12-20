@@ -80,6 +80,10 @@ class SyncedModel: ObservableObject {
     /// the account is full; a layer does here what it can about that.
     func syncRefused() {}
 
+    /// The status the server refused the last such sync with: 507 where it
+    /// has no room.
+    private(set) var refusedWith: UInt16 = 0
+
     /// Says what just happened, for a few seconds.
     func say(_ text: String) {
         said = text
@@ -179,13 +183,21 @@ class SyncedModel: ObservableObject {
         whileLeaving { [weak self] in await self?.sync() }
     }
 
-    func syncSoon(after seconds: Double) {
+    /// With `fetching`, the sync takes in what the server has that is new
+    /// and sends nothing that waits here. That is for after the server
+    /// refused a sync for what it carried, as it does when the account is
+    /// full: the device then never hears what the others did, and a layer
+    /// may have to before it can make room (`removeLeftPictures` in
+    /// Notes/NotesModel.swift). `synced` then hears in `more` only whether
+    /// there is more to fetch, and the pages that are left follow by
+    /// themselves.
+    func syncSoon(after seconds: Double, fetching: Bool = false) {
         pending?.cancel()
         pending = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
             if Task.isCancelled { return }
             // On its own, so that a later syncSoon cannot cut a sync short.
-            Task { await self?.sync() }
+            Task { await self?.sync(fetching: fetching) }
         }
     }
 
@@ -209,18 +221,19 @@ class SyncedModel: ObservableObject {
     }
 
     /// `chained` syncs again by itself when there is more; without it the
-    /// caller does, on seeing `again`.
-    private func sync(chained: Bool = true) async {
+    /// caller does, on seeing `again`. `fetching`: see `syncSoon`.
+    private func sync(chained: Bool = true, fetching: Bool = false) async {
         if syncing {
             again = true
             return
         }
         syncing = true
+        var fetchMore = false
         let (replica, session, store) = (replica, session, store)
         do {
             // Sealing and opening records is work: not for the main thread.
             let work = Task.detached {
-                let request = try session.syncRequest(replica: replica)
+                let request = try fetching ? session.fetchRequest(replica: replica) : session.syncRequest(replica: replica)
                 // What is about to go out is marked, and the mark on disk,
                 // before it goes. Should the app be stopped before the
                 // answer, the replica still knows its own change when the
@@ -240,7 +253,13 @@ class SyncedModel: ObservableObject {
             let outcome = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
             connection = .ok
             // More to send or to fetch, as after a large import or on a new device.
-            if outcome.more { again = true } else { first = false }
+            if !outcome.more {
+                first = false
+            } else if fetching {
+                fetchMore = true
+            } else {
+                again = true
+            }
             let now = Date()
             if now.timeIntervalSince(lastWritten ?? .distantPast) >= 60 {
                 SyncTimes.save(app, at: now, for: info)
@@ -259,15 +278,23 @@ class SyncedModel: ObservableObject {
             connection = unreachable ? .offline : .problem(message)
             // The server answered, and would not take the sync: an app may
             // know something to do about that, as where the account is full.
-            if !unreachable { syncRefused() }
+            // Not for a sync that only fetched: a layer asks for that one
+            // because of a refusal, and is not to be asked in turn.
+            if !unreachable, !fetching {
+                refusedWith = status
+                syncRefused()
+            }
         } catch {
             connection = .problem(error.localizedDescription)
         }
         syncing = false
         if adopting { adopt() }
         if again, chained {
+            // A sync that was asked for meanwhile fetches too, and sends.
             again = false
             syncSoon(after: 0)
+        } else if fetchMore {
+            syncSoon(after: 0, fetching: true)
         }
     }
 

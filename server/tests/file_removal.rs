@@ -491,6 +491,82 @@ async fn a_file_replaced_on_the_device_keeps_its_chunk_until_the_replacement_has
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+// An upload stopped on a device and left a chunk, and that chunk is what
+// leaves the account no room for the change that waits there. Another
+// device has synced meanwhile. The sync that would tell the first one so
+// is refused for what it carries (507), and the server removes nothing for
+// a device that has not seen all of the account (409): asked again, both
+// answer the same, for good. The device fetches without sending, and then
+// the chunk goes and the change is taken, with the limit as it was.
+#[tokio::test]
+async fn a_device_that_is_behind_fetches_before_it_makes_room_for_what_waits() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let dir = objects("behind");
+    let store = Arc::new(Store::in_memory(Registration::Open).unwrap().with_storage_limits(LIMITS).unwrap());
+    let app = mysync_server::router(store.clone(), &[]);
+    send(&app, client::register_request(SERVER, "ann", "a long password").unwrap()).await.ok().unwrap();
+    let (laptop, mut on_laptop) = device(&app, "ann", "a long password").await;
+    let (phone, mut on_phone) = device(&app, "ann", "a long password").await;
+    let ann = store.authenticate(&laptop.token).unwrap();
+    let note = |text: String| json!({ "text": text }).as_object().unwrap().clone();
+    sync(&app, &laptop, &mut on_laptop).await;
+    sync(&app, &phone, &mut on_phone).await;
+
+    // The phone goes on: the account is past what the laptop has seen.
+    let elsewhere = on_phone.create("note", note("written on the phone".into()), 1).unwrap();
+    sync(&app, &phone, &mut on_phone).await;
+
+    // On the laptop an upload sends a chunk, more than half of what the
+    // account may hold, and stops before there is a file to name it.
+    let upload = on_laptop.begin_upload().unwrap();
+    let mut manifest = Manifest::new(600_000, String::new()).unwrap();
+    let sealed = manifest.push(&vec![1; 600_000]).unwrap();
+    let left = manifest.chunks[0].clone();
+    on_laptop.upload_sends(&upload, &left).unwrap();
+    assert_eq!(call(&app, "POST", &object(&left), &laptop.token, sealed).await.0, StatusCode::NO_CONTENT);
+    on_laptop.end_upload(&upload, false);
+    let stored = || async { call(&app, "GET", &object(&left), &laptop.token, vec![]).await.0 };
+    // A note waits there that fits only once that chunk is gone. No two
+    // of its lines are alike: it is as long on the server as it is here.
+    let long: String = (0..12_000).map(|line| format!("line {line} of a long note\n")).collect();
+    let waiting = on_laptop.create("note", note(long), 2).unwrap();
+    let full = store.stored_bytes(ann).unwrap();
+
+    // Sync and cleanup as the apps did: neither gets anywhere, however often.
+    for _ in 0..3 {
+        let refused = send(&app, laptop.sync_request(&mut on_laptop).unwrap()).await;
+        assert_eq!(refused.status, 507);
+        assert!(laptop.finish_sync(&mut on_laptop, &refused).is_err());
+        assert_eq!(remove_deleted(&app, &laptop, &mut on_laptop).await, [409]);
+        assert_eq!(on_laptop.file_removals(), [upload.as_str()]);
+    }
+    assert!(on_laptop.get(&elsewhere).is_none());
+    assert_eq!((stored().await, store.stored_bytes(ann)), (StatusCode::OK, Some(full)));
+
+    // What is new is fetched, and nothing sent: the server has room for that.
+    loop {
+        let answer = send(&app, laptop.fetch_request(&mut on_laptop).unwrap()).await;
+        assert_eq!(answer.status, 200);
+        if !laptop.finish_sync(&mut on_laptop, &answer).unwrap().more {
+            break;
+        }
+    }
+    assert!(on_laptop.get(&elsewhere).is_some());
+    assert_eq!((on_laptop.unsent(), store.stored_bytes(ann)), (1, Some(full)));
+
+    // Now the laptop has seen it all: the chunk goes, and its room comes back.
+    assert_eq!(remove_deleted(&app, &laptop, &mut on_laptop).await, [204]);
+    assert!(on_laptop.file_removals().is_empty());
+    assert_eq!(stored().await, StatusCode::NOT_FOUND);
+    assert!(store.stored_bytes(ann).unwrap() < full - 600_000);
+    // And what waited is taken, and reaches the other device.
+    sync(&app, &laptop, &mut on_laptop).await;
+    assert_eq!(on_laptop.unsent(), 0);
+    sync(&app, &phone, &mut on_phone).await;
+    assert!(on_phone.get(&waiting).is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // The storage takes its time over one account's removal: an rclone that
 // does not come back. Nobody else waits for it. Only an upload of the very
 // chunk that is being removed is told to come again.

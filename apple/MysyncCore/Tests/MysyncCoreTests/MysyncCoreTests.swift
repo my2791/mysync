@@ -270,6 +270,41 @@ final class MysyncCoreTests: XCTestCase {
         XCTAssertEqual(restarted.notes().count, 1)
     }
 
+    /// A sync that only fetches takes in what another device did and sends
+    /// nothing: what waits here stays unsent, and is no reason to sync again.
+    func testAFetchTakesInWhatIsNewAndSendsNothing() async throws {
+        guard let server = ProcessInfo.processInfo.environment["MYSYNC_TEST_SERVER"] else {
+            throw XCTSkip("MYSYNC_TEST_SERVER is not set")
+        }
+        let username = "swift\(UInt32.random(in: 0 ..< .max))"
+        let password = "correct horse battery staple"
+        let registered = await send(try registerRequest(server: server, username: username, password: password))
+        try check(response: registered)
+        let phone = try await signIn(server, username, password)
+        let laptop = try await signIn(server, username, password)
+        let onPhone = try Replica(masterKey: phone.masterKey, records: [])
+        let onLaptop = try Replica(masterKey: laptop.masterKey, records: [])
+        let theirs = try onPhone.createNote(title: "From the phone", text: "", tags: [], now: now())
+        try await sync(Session(info: phone), onPhone)
+
+        let mine = try onLaptop.createNote(title: "Waiting", text: "", tags: [], now: now())
+        let session = Session(info: laptop)
+        let answer = await send(try session.fetchRequest(replica: onLaptop))
+        let outcome = try session.finishSync(replica: onLaptop, response: answer)
+        XCTAssertFalse(outcome.more)
+        XCTAssertEqual(outcome.pushed, 0)
+        XCTAssertEqual(Set(onLaptop.notes().map(\.id)), Set([theirs, mine]))
+        XCTAssertEqual(onLaptop.unsent(), 1)
+        // The phone was not sent it.
+        try await sync(Session(info: phone), onPhone)
+        XCTAssertEqual(onPhone.notes().map(\.id), [theirs])
+        // A sync of the usual kind sends it.
+        try await sync(session, onLaptop)
+        XCTAssertEqual(onLaptop.unsent(), 0)
+        try await sync(Session(info: phone), onPhone)
+        XCTAssertEqual(onPhone.notes().count, 2)
+    }
+
     private func signIn(_ server: String, _ username: String, _ password: String) async throws -> SessionInfo {
         let steps = SignIn(server: server, username: username, device: "Swift test")
         let params = await send(steps.paramsRequest())

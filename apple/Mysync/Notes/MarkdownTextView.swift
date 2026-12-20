@@ -142,6 +142,7 @@ struct MarkdownTextView: UIViewRepresentable {
                 self?.dismissed = self?.offer()?.at
                 self?.updateBar()
             }
+            view.pictureStep = { [weak self] step in self?.pictureStep(step) }
             if let adding {
                 view.pastePicture = { [weak adding] picture in adding?.add(picture) }
                 adding.place = { [weak self] in self?.remember() }
@@ -575,17 +576,76 @@ struct MarkdownTextView: UIViewRepresentable {
         }
 
         /// Puts Markdown where its ticket's place is by now, or at the cursor
-        /// without one: a picture that was added. As text first; the change
-        /// that follows shows it as the picture. The cursor stays where it
+        /// without one: a picture that was added. The cursor stays where it
         /// is, and goes after the picture only when it was at that place.
         private func insert(_ text: String, at ticket: Int?) -> Bool {
             guard let view else { return false }
             let cursor = view.selectedRange.location
             let at = min(ticket.flatMap { places[$0] } ?? NSMaxRange(view.selectedRange), view.textStorage.length)
+            let marks = Self.marks(in: text)
             landing = ticket
-            edit(NSRange(location: at, length: 0), text, cursor: cursor >= at ? cursor + (text as NSString).length : cursor)
-            landing = nil
+            if view.markedTextRange == nil, marks.count == 1, marks[0].range.length == (text as NSString).length,
+               let picture = marks[0].mark as? NotePicture {
+                pictureStep(PictureStep(picture, at: at, ticket: ticket))
+                textViewDidChange(view)
+                view.scrollRangeToVisible(view.selectedRange)
+            } else {
+                // While a character is being composed the view puts it in
+                // itself, as text first; the change that follows shows it
+                // as the picture.
+                edit(NSRange(location: at, length: 0), text, cursor: cursor >= at ? cursor + (text as NSString).length : cursor)
+                landing = nil
+            }
             return true
+        }
+
+        /// Adds a picture to the text, or takes it out again: a step of its
+        /// own that can be undone and done again like typing, with what was
+        /// typed before it still there to be undone after. For that the
+        /// picture goes in as the picture, not as its Markdown first:
+        /// turning text into a picture is a change the view knows no way
+        /// back from, and all that could be undone is forgotten with it
+        /// (`linkify`).
+        ///
+        /// Taking it out looks for the picture itself, wherever it is by
+        /// then, and not for a place: a place is only good for as long as
+        /// nothing before it has changed.
+        private func pictureStep(_ step: PictureStep) {
+            guard let view else { return }
+            let storage = view.textStorage
+            var cursor = view.selectedRange.location
+            let back: PictureStep
+            if let at = step.at {
+                var place = min(max(at, 0), storage.length)
+                // Never inside a character made of several, as an emoji is.
+                if place > 0, place < storage.length {
+                    place = (storage.string as NSString).rangeOfComposedCharacterSequence(at: place).location
+                }
+                // Done again after it was undone, it goes before the same
+                // pictures still on their way as the first time (`movePlaces`).
+                landing = step.ticket
+                storage.replaceCharacters(in: NSRange(location: place, length: 0), with: NSAttributedString(attachment: step.picture))
+                landing = nil
+                if cursor >= place { cursor += 1 }
+                back = PictureStep(step.picture, at: nil, ticket: step.ticket)
+            } else {
+                var found: Int?
+                storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, part, stop in
+                    if (value as? NotePicture) === step.picture {
+                        found = part.location
+                        stop.pointee = true
+                    }
+                }
+                // Not there any more: nothing to take out, and nothing to put back.
+                guard let found else { return }
+                storage.deleteCharacters(in: NSRange(location: found, length: 1))
+                if cursor > found { cursor -= 1 }
+                back = PictureStep(step.picture, at: found, ticket: step.ticket)
+            }
+            view.selectedRange = NSRange(location: min(cursor, storage.length), length: 0)
+            // Registered while a step is being undone, this is what does it
+            // again. The note is saved by what watches the text (`textStorage`).
+            view.undoManager?.registerUndo(withTarget: view, selector: #selector(EditorTextView.stepPicture(_:)), object: back)
         }
 
         /// Puts a link to the note in place of the "[[" and what was typed after it.
@@ -657,6 +717,21 @@ struct MarkdownTextView: UIViewRepresentable {
                 }
             }
         }
+    }
+}
+
+/// One step of adding a picture to a note's text, for the view's undo: the
+/// picture, and where it goes in. Without a place, it comes out. The
+/// `ticket` is the one it was added with, if any.
+final class PictureStep: NSObject {
+    let picture: NotePicture
+    let at: Int?
+    let ticket: Int?
+
+    init(_ picture: NotePicture, at: Int?, ticket: Int?) {
+        self.picture = picture
+        self.at = at
+        self.ticket = ticket
     }
 }
 
@@ -738,6 +813,8 @@ final class EditorTextView: UITextView {
     var escape: () -> Void = {}
     /// Takes a picture that is pasted; nil where the editor keeps none.
     var pastePicture: ((Data) -> Void)?
+    /// Undoes or redoes the adding of a picture; set by the editor.
+    var pictureStep: (PictureStep) -> Void = { _ in }
     private var width: CGFloat = 0
 
     // Holding Command lists these by name.
@@ -774,6 +851,11 @@ final class EditorTextView: UITextView {
 
     @objc func runEscape() {
         escape()
+    }
+
+    /// What the undo manager calls to undo or redo the adding of a picture.
+    @objc func stepPicture(_ step: Any?) {
+        if let step = step as? PictureStep { pictureStep(step) }
     }
 
     // Copied text carries its links as the note's text has them.

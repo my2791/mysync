@@ -357,7 +357,8 @@ function completeSlash(context) {
  *   links.create(t)   makes a note titled t and returns its id
  *   links.open(id)    called when a link is clicked
  * `images` keeps the pictures (images.js); `images.failed(message)` is told
- * when one could not be added.
+ * when one could not be added, and `images.missed(message)` when one did not
+ * get into the text because the note was closed meanwhile.
  */
 export function createEditor(parent, { onChange, links, images }) {
   const linkDecorator = new MatchDecorator({
@@ -405,13 +406,26 @@ export function createEditor(parent, { onChange, links, images }) {
   // given, each on a line of its own after the first.
   let uploadCount = 0
   let uploading = Promise.resolve()
+  // What became of the pictures that did not get into the text because
+  // their place was gone: said together, so that a later one does not take
+  // the place of an earlier one before it was read.
+  let missed = []
+  const miss = (line) => {
+    missed.push(line)
+    images.missed(missed.join(' '))
+  }
   function addPictures(view, pictures, at) {
+    if (pictures.length) missed = []
     pictures.forEach((picture, index) => {
       const key = ++uploadCount
+      const called = `“${picture.name || 'picture'}”`
       view.dispatch({ effects: uploadStarted.of({ key, name: picture.name || 'picture', at }) })
       uploading = uploading.then(async () => {
-        // The note was left before this picture's turn came: it is not sent.
-        if (uploadAt(view.state, key) == null) return
+        // The note was left before this picture's turn came: it is not sent, and that is said.
+        if (uploadAt(view.state, key) == null) {
+          miss(`${called} was not sent: the note was closed, or its place deleted, before its turn came.`)
+          return
+        }
         let text = ''
         try {
           const { id, name } = await images.add(picture)
@@ -422,7 +436,7 @@ export function createEditor(parent, { onChange, links, images }) {
         const from = uploadAt(view.state, key)
         if (from == null) {
           // The file is there all the same: said, so that it is not a surprise in Files.
-          if (text) images.failed('It is in Files, attached to the note, but not in its text: the note was closed, or the place for it deleted, meanwhile.')
+          if (text) miss(`${called} is in Files, attached to the note, but not in its text: the note was closed, or its place deleted, meanwhile.`)
           return
         }
         const { main } = view.state.selection
