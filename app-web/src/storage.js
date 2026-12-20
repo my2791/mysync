@@ -237,8 +237,57 @@ export async function openRecords(session, app = 'mysync') {
   // in the background, must not hold that up.
   db.onversionchange = () => db.close()
   let recovery
+  // A tab reads the records when it opens, and only then takes the account
+  // from the tab that had it (tab.js), which goes on storing what it has
+  // until it closes them. `alone` is kept once every tab that had these
+  // records open before this one has closed them, or is gone: from then on
+  // what is stored is all there is. Each tab holds a lock from when it is
+  // granted until it is over, and they are granted in the order asked for.
+  // A tab is over when it has closed the records and has its answer for
+  // whatever it was sending that they speak of (`hold`).
+  let over
+  const ended = new Promise((resolve) => { over = resolve })
+  const held = new Set()
+  const alone = !globalThis.navigator?.locks ? Promise.resolve() : new Promise((resolve) => {
+    navigator.locks
+      .request(`records:${databaseName(session, app)}`, () => {
+        resolve()
+        return ended
+      })
+      .catch(() => {})
+  })
   return {
     get recovery() { return recovery },
+    alone,
+    /**
+     * Something under way that the records speak of and that goes on after
+     * they are closed, as a chunk of a file on its way to the server: the
+     * next tab is not `alone` before it has ended, however it ends.
+     */
+    hold(work) {
+      const kept = Promise.resolve(work).catch(() => {}).finally(() => held.delete(kept))
+      held.add(kept)
+    },
+    /**
+     * The records whose key begins with `prefix`, read now, as
+     * `[[key, value], ...]`: with what a tab that is gone had not yet
+     * stored here, as `all` gives it.
+     */
+    async read(prefix) {
+      const store = db.transaction('records').objectStore('records')
+      const range = IDBKeyRange.bound(prefix, prefix + '\uffff')
+      const [keys, values, committed] = await Promise.all([
+        request(store.getAllKeys(range)), request(store.getAll(range)), request(store.get(COMMITTED)),
+      ])
+      const records = new Map(keys.map((key, i) => [key, values[i]]))
+      const backup = readBackup(localStorage.getItem(recoveryKey(session, app)))
+      for (const { key, value } of backup && backup.id !== committed ? backup.ops : []) {
+        if (!key.startsWith(prefix)) continue
+        if (value === null) records.delete(key)
+        else records.set(key, value)
+      }
+      return [...records]
+    },
     /** All records, as `[[key, value], ...]`. */
     async all() {
       const store = db.transaction('records').objectStore('records')
@@ -267,6 +316,7 @@ export async function openRecords(session, app = 'mysync') {
     },
     close() {
       db.close()
+      Promise.all([...held]).then(over)
     },
   }
 }

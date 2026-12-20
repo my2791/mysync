@@ -522,7 +522,9 @@ async function openFiles(session) {
   model.addEventListener('status', pending)
   model.addEventListener('synced', changed)
   model.addEventListener('synced', settle)
-  model.addEventListener('synced', event => { if (!event.detail?.more) library.removeDeleted() })
+  // What deleted files had and what uploads that stopped left is removed
+  // from the server: see `tidy`.
+  library.tidy()
   model.addEventListener('fetching', render)
   model.addEventListener('signedout', async () => { await close(); leaveSignedOut(app, session) })
   window.addEventListener('beforeunload', event => { if (busy) event.preventDefault() })

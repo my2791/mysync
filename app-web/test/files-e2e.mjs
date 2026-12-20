@@ -43,7 +43,7 @@ const server = spawn(process.env.MYSYNC_BIN || join(root,'target/debug/mysync'),
 })
 const browser = await chromium.launch()
 try {
-  const page = await browser.newPage()
+  const page = await (await browser.newContext()).newPage()
   page.setDefaultTimeout(12000)
   page.on('pageerror', e => { throw e })
   // The sign-in form checks registration only once when the server field changes.
@@ -341,48 +341,160 @@ try {
   await click('Expand 2026')
   await page.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).waitFor()
 
+  // An upload that stops half way leaves nothing on the server: what it
+  // sent is removed again, at once where the page is still there, and after
+  // the next sync where the page was closed on it.
+  const base = chunks()
+  const twoChunks = Buffer.alloc(4194310,66)
+  // What a backup holds on to is not removed while this runs: see `held`.
+  const left = async extra => stored(held ? chunks() : base + extra)
+  let posted = 0, refused = true
+  // The first chunk of an upload is taken. The second is refused, as when
+  // the account is full, or gets no answer at all.
+  const second = route => {
+    if (route.request().method() !== 'POST' || ++posted < 2) return route.continue()
+    if (refused) return route.fulfill({status:507, headers:{'access-control-allow-origin':'*'}, body:''})
+  }
+  const send = async (button, name) => {
+    posted = 0
+    const picker = page.waitForEvent('filechooser')
+    await button.click()
+    await (await picker).setFiles({name, mimeType:'application/octet-stream', buffer:twoChunks})
+  }
+  const sent = async () => {
+    for (let i = 0; posted < 2 && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(posted, 2)
+  }
+  const reopen = async () => {
+    const leave = dialog => dialog.accept()
+    page.on('dialog', leave)
+    await page.reload()
+    page.off('dialog', leave)
+    await page.unroute('**/v1/objects/*', second)
+  }
+  const full = 'File storage unavailable or damaged (HTTP 507).'
+  const uploadButton = page.getByRole('button',{name:'Upload',exact:true}).first()
+  await page.route('**/v1/objects/*', second)
+  await send(uploadButton, 'full.bin')
+  await page.locator('.toast',{hasText:'Upload stopped after 0 files. full.bin · ' + full}).waitFor()
+  assert.equal(posted, 2)
+  await left(0)
+  // The same for a new version of a file, which keeps the version it has.
+  await page.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).click()
+  await click('Details')
+  await send(page.getByRole('button',{name:'Upload new version',exact:true}), 'newer.bin')
+  await page.locator('.toast',{hasText:'Upload stopped after 0 files. newer.bin · ' + full}).waitFor()
+  await left(0)
+  await download(original)
+  // The page is closed on an upload. While it runs, nothing of it is removed.
+  refused = false
+  let had = chunks()
+  await send(uploadButton, 'closed.bin')
+  await sent()
+  await stored(had + 1)
+  await page.locator('.sidebar .status').click()
+  await new Promise(resolve => setTimeout(resolve, 500))
+  assert.equal(chunks(), had + 1)
+  await reopen()
+  await page.locator('.shell > .sidebar .file-tree').waitFor()
+  await left(0)
+  assert.equal(await page.getByText(/^(full|newer|closed)\.bin$/).count(), 0)
+
+  // An app that attaches a file sends it itself, and its records are its
+  // own: it is that app that has the server remove what it sent.
+  await page.getByRole('link',{name:'Notes',exact:true}).click()
+  await page.getByRole('button',{name:'New note'}).first().click()
+  await click('Attachments')
+  const attach = picker.getByRole('button',{name:'Upload'})
+  refused = true
+  await page.route('**/v1/objects/*', second)
+  await send(attach, 'full.bin')
+  await picker.getByText(full,{exact:true}).waitFor()
+  await left(0)
+  refused = false
+  had = chunks()
+  await send(attach, 'closed.bin')
+  await sent()
+  await stored(had + 1)
+  await reopen()
+  await page.getByRole('button',{name:'New note'}).first().waitFor()
+  await left(0)
+
+  // Another tab takes the account while a chunk of an upload is on its
+  // way. It has the server remove what that upload sent, but only once the
+  // first tab has stored all it knew of it, closed what it kept, and has
+  // its answer for that chunk: one that arrives after the server was asked
+  // would stay there for good.
+  await page.goto(site+'/files/')
+  await page.locator('.shell > .sidebar .file-tree').waitFor()
+  had = chunks()
+  let late
+  const slow = route => {
+    if (route.request().method() !== 'POST' || ++posted < 2) return route.continue()
+    late = route
+  }
+  await page.route('**/v1/objects/*', slow)
+  await send(uploadButton, 'taken.bin')
+  await sent()
+  await stored(had + 1)
+  const tab = await page.context().newPage()
+  await tab.goto(site+'/files/')
+  await tab.locator('.shell > .sidebar .file-tree').waitFor()
+  await page.getByText('opened in another tab').waitFor()
+  await new Promise(resolve => setTimeout(resolve, 1500))
+  assert.equal(chunks(), had + 1)
+  await late.continue()
+  await left(0)
+  assert.equal(await tab.getByText('taken.bin',{exact:true}).count(), 0)
+
   // Another device deletes a file for good while this one, which has not
   // heard, uploads a new version of it. The new version goes with the
   // file. This device says so, to stay, and does not call the upload
   // complete: whoever uploaded it may be about to throw their copy away.
+  // (This device is the tab that has the account now.)
+  const here = name => tab.getByRole('button',{name,exact:true}).first().click()
+  const bill = tab.getByTitle('Receipts / 2026 / bill.txt',{exact:true})
+  if (await tab.getByRole('button',{name:'Expand Receipts'}).count()) await here('Expand Receipts')
+  if (await tab.getByRole('button',{name:'Expand 2026'}).count()) await here('Expand 2026')
+  await bill.waitFor()
   const other = await browser.newContext({viewport:{width:1150,height:750}})
-  const second = await other.newPage()
-  second.setDefaultTimeout(12000)
-  second.on('pageerror', e => { throw e })
-  second.on('dialog', dialog => dialog.accept())
-  await second.goto(site+'/files/')
-  await second.getByLabel('Server').fill(api)
-  await second.getByLabel('Username').fill('davide')
-  await second.getByLabel('Password',{exact:true}).fill('correct horse battery')
-  await second.getByRole('button',{name:'Sign in',exact:true}).click()
-  const there = name => second.getByRole('button',{name,exact:true}).first().click()
+  const elsewhere = await other.newPage()
+  elsewhere.setDefaultTimeout(12000)
+  elsewhere.on('pageerror', e => { throw e })
+  elsewhere.on('dialog', dialog => dialog.accept())
+  await elsewhere.goto(site+'/files/')
+  await elsewhere.getByLabel('Server').fill(api)
+  await elsewhere.getByLabel('Username').fill('davide')
+  await elsewhere.getByLabel('Password',{exact:true}).fill('correct horse battery')
+  await elsewhere.getByRole('button',{name:'Sign in',exact:true}).click()
+  const there = name => elsewhere.getByRole('button',{name,exact:true}).first().click()
   await there('Expand Receipts')
   await there('Expand 2026')
   // From here this device hears nothing by itself: only a sync that
   // carries a change of its own goes through.
   const own = route => JSON.parse(route.request().postData() || '{}').changes?.length ? route.continue() : route.abort()
-  await page.route('**/v1/sync', own)
-  await second.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).click()
+  await tab.route('**/v1/sync', own)
+  await elsewhere.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).click()
   await there('Details')
   await there('Move to bin')
-  await second.getByLabel('View',{exact:true}).selectOption('Recycle bin')
+  await elsewhere.getByLabel('View',{exact:true}).selectOption('Recycle bin')
   await there('bill.txt')
-  const deleted = second.waitForResponse(response => response.url().endsWith('/v1/sync') &&
+  const deleted = elsewhere.waitForResponse(response => response.url().endsWith('/v1/sync') &&
     /"deleted":true/.test(response.request().postData() || '') && response.ok())
   await there('Delete permanently')
   await deleted
-  await page.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).click()
-  await click('Details')
-  const replacement = page.waitForEvent('filechooser')
-  await click('Upload new version')
+  await bill.click()
+  await here('Details')
+  const replacement = tab.waitForEvent('filechooser')
+  await here('Upload new version')
   await (await replacement).setFiles({name:'bill.txt',mimeType:'text/plain',buffer:Buffer.from('never kept')})
-  const lost = page.locator('dialog[open]',{hasText:'New version not saved'})
+  const lost = tab.locator('dialog[open]',{hasText:'New version not saved'})
   await lost.getByText('“bill.txt” was deleted for good on another device').waitFor()
-  await page.getByText('The new version was not saved.',{exact:true}).waitFor()
-  assert.equal(await page.getByText('Upload complete.',{exact:true}).count(),0)
+  await tab.getByText('The new version was not saved.',{exact:true}).waitFor()
+  assert.equal(await tab.getByText('Upload complete.',{exact:true}).count(),0)
   await lost.getByRole('button',{name:'Close',exact:true}).click()
-  assert.equal(await page.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).count(),0)
-  await page.unroute('**/v1/sync', own)
+  assert.equal(await bill.count(),0)
+  await tab.unroute('**/v1/sync', own)
   await other.close()
   console.log('myfiles e2e passed')
 } finally {
