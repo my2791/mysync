@@ -517,6 +517,14 @@ impl Session {
         self.post("/v1/sync", &request).inspect_err(|_| replica.abort_sync())
     }
 
+    /// Starts a sync that fetches what is new and sends nothing
+    /// ([`Replica::begin_fetch`]); its answer goes to
+    /// [`Session::finish_sync`] like any other.
+    pub fn fetch_request(&self, replica: &mut Replica) -> Result<Request> {
+        let request = replica.begin_fetch()?;
+        self.post("/v1/sync", &request).inspect_err(|_| replica.abort_sync())
+    }
+
     /// The account page holds just the theme. Push it without pulling a
     /// page of unrelated items. The change still checks its base revision.
     pub fn theme_sync_request(&self, replica: &mut Replica) -> Result<Request> {
@@ -666,7 +674,10 @@ impl Session {
     /// Otherwise it is asked again later: an error says why, except where
     /// the server kept the data because this device is behind (409): the
     /// file is back there, or something else changed, on another device,
-    /// which the next sync brings. `false` when the server is one from
+    /// which the next sync brings. Where the server refuses that sync for
+    /// what it carries, as when the account is full of the very data that
+    /// was to go, fetch without sending ([`Session::fetch_request`]) and
+    /// ask again. `false` when the server is one from
     /// before it could remove data: asking it again for another file is of
     /// no use until it is updated.
     pub fn finish_file_removal(&self, replica: &mut Replica, id: &str, responses: &[Response]) -> Result<bool> {

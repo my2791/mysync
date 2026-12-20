@@ -7,7 +7,7 @@ import { createHmac } from 'node:crypto'
 //
 // Set SHOTS to a folder to keep screenshots.
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { extname, join, normalize } from 'node:path'
@@ -39,7 +39,7 @@ const web = createServer((request, response) => {
 
 // The server, told to accept browsers from that origin only.
 const server = spawn(binary, [], {
-  env: { ...process.env, MYSYNC_LISTEN: `127.0.0.1:${port}`, MYSYNC_DATA: join(dir, 'db.sqlite'), MYSYNC_ORIGINS: origin, MYSYNC_REGISTRATION: 'first' },
+  env: { ...process.env, MYSYNC_LISTEN: `127.0.0.1:${port}`, MYSYNC_DATA: join(dir, 'db.sqlite'), MYSYNC_OBJECTS: join(dir, 'objects'), MYSYNC_ORIGINS: origin, MYSYNC_REGISTRATION: 'first' },
   stdio: ['ignore', 'inherit', 'inherit'],
 })
 for (let i = 0; ; i++) {
@@ -411,6 +411,169 @@ try {
   await a.page.waitForTimeout(300) // the menu takes a moment to follow the typing
   await a.page.keyboard.press('Enter')
   await eventually(async () => assert.equal(await a.page.evaluate(() => window.mysync.editor.text()), `# Big\n> some **strong** and/or 1/2  [[${groceriesId}]]`), 'the slash commands wrote Markdown')
+  // Pictures: one that is pasted, or chosen after "/", becomes a file in
+  // Myfiles attached to the note. The text holds its id, and the editor
+  // shows the picture in its place, on the other device too.
+  const editorText = (page) => page.evaluate(() => window.mysync.editor.text())
+  // A picture a note cannot show was refused, and said.
+  const refused = async (page) => {
+    await page.locator('.toast:not(.hidden)', { hasText: 'Only JPEG, PNG, GIF, WebP and AVIF' }).waitFor()
+    await page.evaluate(() => document.querySelector('.toast').classList.add('hidden'))
+  }
+  await a.page.keyboard.type('\n')
+  const unpictured = await editorText(a.page)
+  await a.page.evaluate(async () => {
+    const canvas = Object.assign(document.createElement('canvas'), { width: 40, height: 20 })
+    canvas.getContext('2d').fillRect(0, 0, 40, 20)
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
+    const transfer = new DataTransfer()
+    transfer.items.add(new File([blob], 'shot [1].png', { type: 'image/png' }))
+    // What is no picture a note can show is left out.
+    transfer.items.add(new File(['<svg xmlns="http://www.w3.org/2000/svg"/>'], 'drawing.svg', { type: 'image/svg+xml' }))
+    document.querySelector('.cm-content').dispatchEvent(new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true }))
+  })
+  await refused(a.page)
+  const pictureWidths = (page) => page.locator('.cm-image img').evaluateAll((pictures) => pictures.map((picture) => picture.naturalWidth))
+  await eventually(async () => assert.deepEqual(await pictureWidths(a.page), [40]), 'the pasted picture is shown')
+  const pictured = await editorText(a.page)
+  assert.ok(pictured.startsWith(unpictured))
+  assert.match(pictured.slice(unpictured.length), /^!\[shot \(1\)\.png\]\(mysync-file:[0-9a-f-]{36}\)$/)
+  if (shots) await a.page.screenshot({ path: join(shots, '10b-picture.png') })
+  // The file chooser is asked for before the menu is typed, not just
+  // before Enter. The browser hands one over only once it was told to, and
+  // the telling is not waited for: on a busy machine Enter got there first,
+  // the chooser opened where nobody saw it, and this waited in vain.
+  const choosing = a.page.waitForEvent('filechooser')
+  await a.page.keyboard.type(' /pic')
+  await offered(a.page, 'Picture')
+  await a.page.keyboard.press('Enter')
+  await (await choosing).setFiles({ name: 'dot.png', mimeType: 'image/png', buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64') })
+  await eventually(async () => assert.deepEqual(await pictureWidths(a.page), [40, 1]), 'the chosen picture is shown')
+  await saved(a.page)
+  // Both are files of the account, attached to this note.
+  assert.deepEqual(await a.page.evaluate(() => {
+    const { notes } = window.mysync
+    const note = notes.list().find((each) => each.title === 'Slash').id
+    return JSON.parse(notes.replica.files()).filter(({ fields }) => fields.links?.includes(note)).map(({ fields }) => fields.name).sort()
+  }), ['dot.png', 'shot [1].png'])
+  await sync(b.page)
+  await b.page.locator('.notes li:has(.title:text-is("Slash")) button').click()
+  await eventually(async () => assert.deepEqual(await pictureWidths(b.page), [40, 1]), 'the other device shows the pictures')
+  // Backspace removes a picture whole, and one whose file is gone says so.
+  await a.page.keyboard.press('Backspace')
+  assert.equal(await editorText(a.page), `${pictured} `)
+  await a.page.keyboard.type('![gone](mysync-file:00000000-0000-4000-8000-000000000000)')
+  await eventually(async () => assert.equal(await a.page.locator('.cm-image.missing').innerText(), 'gone (picture not found)'), 'a picture without its file is marked')
+
+  // Files given to the editor as the browser gives what is pasted or dropped.
+  const dot = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+  const give = (page, how, files) => page.evaluate(({ how, files }) => {
+    const transfer = new DataTransfer()
+    for (const { name, type = 'image/png', png, size, text = '' } of files) {
+      const body = png ? Uint8Array.from(atob(png), (c) => c.charCodeAt(0)) : size ? new Uint8Array(size) : text
+      transfer.items.add(new File([body], name, { type }))
+    }
+    const target = document.querySelector('.cm-content')
+    const { right, bottom } = target.getBoundingClientRect()
+    target.dispatchEvent(how === 'paste'
+      ? new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true })
+      : new DragEvent('drop', { dataTransfer: transfer, bubbles: true, cancelable: true, clientX: right - 5, clientY: bottom - 5 }))
+  }, { how, files })
+  const picture = (name) => new RegExp(`!\\[${name}\\]\\(mysync-file:[0-9a-f-]{36}\\)`).source
+  // A "![" typed earlier on the line is no part of the picture that follows
+  // it: it stays text, and Backspace takes the picture alone.
+  await a.page.keyboard.type('\nStart ![pending text ')
+  const started = await editorText(a.page)
+  await give(a.page, 'paste', [{ name: 'dot.png', png: dot }])
+  await eventually(async () => assert.match((await editorText(a.page)).slice(started.length), new RegExp(`^${picture('dot\\.png')}$`)), 'the picture went in after what was typed')
+  assert.match(await a.page.locator('.cm-content').innerText(), /Start !\[pending text/)
+  await a.page.keyboard.press('Backspace')
+  assert.equal(await editorText(a.page), started)
+  // A picture a note cannot show is refused whole. Pasted over a selection
+  // it leaves the text as it is, and a dropped SVG does not go in as its source.
+  await a.page.keyboard.press('Shift+Home')
+  await give(a.page, 'paste', [{ name: 'photo.heic', type: 'image/heic', text: 'heic' }])
+  await refused(a.page)
+  assert.equal(await editorText(a.page), started)
+  await give(a.page, 'drop', [{ name: 'drawing.svg', type: 'image/svg+xml', text: '<svg xmlns="http://www.w3.org/2000/svg"/>' }])
+  await refused(a.page)
+  await a.page.waitForTimeout(300) // left to the editor, the file would be read and put in a moment later
+  assert.equal(await editorText(a.page), started)
+  await a.page.keyboard.press('Control+End')
+
+  // A picture that is on its way goes where it was asked for, whatever is
+  // typed meanwhile. Sending is held up here to see that.
+  let letGo = () => {}
+  let held = Promise.resolve()
+  const hold = () => { held = new Promise((resolve) => { letGo = resolve }) }
+  let posts = 0
+  await a.page.route('**/v1/objects/*', async (route) => {
+    if (route.request().method() === 'POST') {
+      posts++
+      await held
+    }
+    await route.continue()
+  })
+  await a.page.keyboard.type('\n# Heading')
+  const headed = await editorText(a.page)
+  hold()
+  await give(a.page, 'paste', [{ name: 'dot.png', png: dot }])
+  await a.page.locator('.cm-image.waiting', { hasText: 'Adding dot.png' }).waitFor()
+  await a.page.keyboard.type('\nCaption')
+  const captioned = (await editorText(a.page)).slice(headed.length)
+  letGo()
+  await eventually(async () => assert.match((await editorText(a.page)).slice(headed.length), new RegExp(`^${picture('dot\\.png')}`)), 'the picture is after the heading')
+  assert.equal((await editorText(a.page)).slice(headed.length).replace(new RegExp(picture('dot\\.png')), ''), captioned, 'what was typed meanwhile follows the picture')
+  // Choosing the note that is open already keeps the pictures on their way
+  // into it: both arrive, in the order they were given.
+  await a.page.keyboard.type('\n')
+  const paired = await editorText(a.page)
+  hold()
+  await give(a.page, 'paste', [{ name: 'one.png', png: dot }, { name: 'two.png', png: dot }])
+  await a.page.locator('.cm-image.waiting', { hasText: 'Adding one.png' }).waitFor()
+  await a.page.locator('.notes li:has(.title:text-is("Slash")) button').click()
+  letGo()
+  await eventually(async () => assert.match((await editorText(a.page)).slice(paired.length), new RegExp(`^${picture('one\\.png')}\\n${picture('two\\.png')}$`)), 'both pictures arrived in the note that stayed open')
+  await saved(a.page)
+  // Back to the list, as on a phone, with two pictures on their way: the
+  // note is closed. The one being sent is a file of the note all the same,
+  // the one behind it is not sent, and both are said. Neither goes into a
+  // text nobody sees, to be gone without a word when the note is opened again.
+  const whenLeft = await editorText(a.page)
+  hold()
+  posts = 0
+  await give(a.page, 'paste', [{ name: 'left.png', png: dot }, { name: 'behind.png', png: dot }])
+  await a.page.locator('.cm-image.waiting', { hasText: 'Adding left.png' }).waitFor()
+  await a.page.locator('button.back').evaluate((button) => button.click())
+  assert.equal(await a.page.locator('.shell').getAttribute('data-open'), 'list')
+  letGo()
+  const said = a.page.locator('.toast:not(.hidden)', { hasText: '“behind.png” was not sent' })
+  await said.waitFor()
+  assert.match(await said.innerText(), /“left\.png” is in Files, attached to the note, but not in its text/)
+  assert.equal(posts, 1)
+  await a.page.locator('.notes li:has(.title:text-is("Slash")) button').click()
+  assert.equal(await editorText(a.page), whenLeft)
+  assert.equal(await a.page.locator('.cm-image.waiting', { hasText: 'Adding' }).count(), 0)
+  await a.page.unroute('**/v1/objects/*')
+  await saved(a.page)
+
+  // A picture the server stops taking half way leaves nothing behind: the
+  // chunk it took is removed again, and does not count toward the account.
+  const objects = () => readdirSync(join(dir, 'objects'), { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).length
+  const kept = objects()
+  let chunks = 0
+  await a.page.route('**/v1/objects/*', async (route) => {
+    if (route.request().method() !== 'POST' || ++chunks < 2) return route.continue()
+    await route.fulfill({ status: 507, headers: { 'access-control-allow-origin': origin } })
+  })
+  const whole = await editorText(a.page)
+  await give(a.page, 'paste', [{ name: 'large.png', size: 6 * 1024 * 1024 }])
+  await a.page.locator('.toast:not(.hidden)', { hasText: 'HTTP 507' }).waitFor()
+  assert.equal(chunks, 2)
+  assert.equal(await editorText(a.page), whole)
+  await eventually(async () => assert.equal(objects(), kept), 'the server no longer keeps the chunk it took')
+  assert.deepEqual(await a.page.evaluate(() => JSON.parse(window.mysync.notes.replica.file_removals())), [])
+  await a.page.unroute('**/v1/objects/*')
   a.page.once('dialog', (dialog) => dialog.accept())
   await a.page.getByRole('button', { name: 'Delete' }).click()
   await saved(a.page)

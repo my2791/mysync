@@ -3,10 +3,11 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirro
 import { markdown } from '@codemirror/lang-markdown'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { searchKeymap, highlightSelectionMatches, search, openSearchPanel, closeSearchPanel, searchPanelOpen } from '@codemirror/search'
-import { Annotation, Compartment, EditorState, StateEffect, StateField } from '@codemirror/state'
+import { Annotation, Compartment, EditorState, Facet, StateEffect, StateField } from '@codemirror/state'
 import { Decoration, EditorView, MatchDecorator, ViewPlugin, WidgetType, drawSelection, keymap, placeholder } from '@codemirror/view'
 import { tags } from '@lezer/highlight'
 import { table_layout, table_row, table_skeleton } from '../core/mysync_core.js'
+import { pictureMarkdown, pictureTypes } from './images.js'
 
 const fromOutside = Annotation.define()
 
@@ -50,6 +51,123 @@ class LinkWidget extends WidgetType {
   }
 }
 
+// A picture is a Markdown image whose address is the id of a file in
+// Myfiles. The text keeps that; the editor shows the picture in its place.
+// Its name holds no square bracket (images.js writes none): a "![" typed
+// earlier on the line is no part of the picture that follows it.
+const IMAGE = /!\[([^\[\]\n]*)\]\(mysync-file:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/g
+
+class ImageWidget extends WidgetType {
+  constructor(id, alt, images) {
+    super()
+    this.id = id
+    this.alt = alt
+    this.images = images
+    this.about = images.about(id)
+  }
+  eq(other) {
+    return other.id === this.id && other.alt === this.alt && other.about?.version === this.about?.version
+  }
+  toDOM(view) {
+    const box = document.createElement('span')
+    box.className = 'cm-image'
+    const say = (text) => {
+      box.classList.add('missing')
+      box.textContent = text
+    }
+    if (!this.about) {
+      say(this.alt ? `${this.alt} (picture not found)` : 'picture not found')
+      box.title = 'The picture this pointed to is no longer among your files'
+      return box
+    }
+    const { name, size } = this.about
+    const picture = document.createElement('img')
+    picture.alt = this.alt || name
+    picture.title = name
+    picture.draggable = false
+    // A picture seen before keeps its room, so the text below does not jump.
+    if (size) Object.assign(picture, size)
+    picture.onload = () => {
+      this.images.measured(this.id, picture.naturalWidth, picture.naturalHeight)
+      view.requestMeasure()
+    }
+    picture.onerror = () => say(`${name} (cannot be shown)`)
+    box.textContent = `${name}…`
+    box.classList.add('waiting')
+    this.images.load(this.id).then(
+      (url) => {
+        picture.src = url
+        box.classList.remove('waiting')
+        box.replaceChildren(picture)
+      },
+      (error) => {
+        box.classList.remove('waiting')
+        say(`${name} (${error.message})`)
+        box.title = 'It is tried again the next time the note syncs or is opened'
+        view.requestMeasure()
+      },
+    )
+    return box
+  }
+  ignoreEvent() {
+    return false
+  }
+}
+
+// A picture on its way to the server: a mark where it will go, which moves
+// with the text around it and stays before what is typed at its place, so
+// that the picture lands where it was asked for. Opening another note
+// leaves the marks behind.
+const uploadStarted = StateEffect.define({ map: (value, changes) => ({ ...value, at: changes.mapPos(value.at, -1) }) })
+const uploadEnded = StateEffect.define()
+
+class UploadWidget extends WidgetType {
+  constructor(name) {
+    super()
+    this.name = name
+  }
+  eq(other) {
+    return other.name === this.name
+  }
+  toDOM() {
+    const mark = document.createElement('span')
+    mark.className = 'cm-image waiting'
+    mark.textContent = `Adding ${this.name}…`
+    return mark
+  }
+}
+
+const uploads = StateField.define({
+  create: () => Decoration.none,
+  update(marks, transaction) {
+    marks = marks.map(transaction.changes)
+    for (const effect of transaction.effects) {
+      if (effect.is(uploadStarted)) {
+        const { key, name, at } = effect.value
+        // A `side` below zero keeps it before what is typed there, and
+        // several at one place in the order they were given.
+        marks = marks.update({ add: [Decoration.widget({ widget: new UploadWidget(name), side: Math.min(-1, key - 10000), key, name }).range(at)] })
+      } else if (effect.is(uploadEnded)) {
+        marks = marks.update({ filter: (_from, _to, mark) => mark.spec.key !== effect.value })
+      }
+    }
+    return marks
+  },
+  provide: (field) => EditorView.decorations.from(field),
+})
+
+/** Where the mark of an upload is now, or null when its note is no longer the one open. */
+function uploadAt(state, key) {
+  let at = null
+  state.field(uploads, false)?.between(0, state.doc.length, (from, _to, mark) => {
+    if (mark.spec.key === key) at = from
+  })
+  return at
+}
+
+/** How "/" asks for a picture: the editor that knows where pictures are kept says how. */
+const choosePicture = Facet.define({ combine: (values) => values[0] ?? null })
+
 // What typing "/" offers. `prefix` commands mark the whole line; the others
 // insert `before` and `after` around the cursor (or around `sample`, selected
 // so that typing replaces it).
@@ -66,6 +184,7 @@ const SLASH_COMMANDS = [
   { label: 'Quote', detail: '>', prefix: '> ' },
   { label: 'Link to a note', detail: '[[', noteLink: true },
   { label: 'Web link', detail: '[text](url)', before: '[', sample: 'text', after: '](https://)' },
+  { label: 'Picture', detail: '![]()', picture: true },
   { label: 'Code', detail: '`code`', before: '`', after: '`' },
   { label: 'Code block', detail: '```', before: '```\n', after: '\n```' },
   { label: 'Divider', detail: '---', before: '---\n', after: '' },
@@ -79,6 +198,9 @@ function runSlashCommand(command) {
     if (command.noteLink) {
       view.dispatch({ changes: { from: start, to, insert: '[[' }, selection: { anchor: start + 2 } })
       setTimeout(() => startCompletion(view))
+    } else if (command.picture) {
+      view.dispatch({ changes: { from: start, to }, selection: { anchor: start } })
+      view.state.facet(choosePicture)?.(view)
     } else if (command.table) {
       // A table starts on a line of its own; the cursor goes to its first cell.
       const lead = start > view.state.doc.lineAt(start).from ? '\n' : ''
@@ -222,7 +344,7 @@ function completeSlash(context) {
   if (previous && !/\s/.test(previous)) return null
   return {
     from: before.from + 1,
-    options: SLASH_COMMANDS.map((command, i) => ({ label: command.label, detail: command.detail, boost: -i, apply: runSlashCommand(command) })),
+    options: SLASH_COMMANDS.filter((command) => !command.picture || context.state.facet(choosePicture)).map((command, i) => ({ label: command.label, detail: command.detail, boost: -i, apply: runSlashCommand(command) })),
     validFor: /^[\w ]*$/,
   }
 }
@@ -234,8 +356,11 @@ function completeSlash(context) {
  *   links.title(id)   a note's current title, or null if it is gone
  *   links.create(t)   makes a note titled t and returns its id
  *   links.open(id)    called when a link is clicked
+ * `images` keeps the pictures (images.js); `images.failed(message)` is told
+ * when one could not be added, and `images.missed(message)` when one did not
+ * get into the text because the note was closed meanwhile.
  */
-export function createEditor(parent, { onChange, links }) {
+export function createEditor(parent, { onChange, links, images }) {
   const linkDecorator = new MatchDecorator({
     regexp: LINK,
     decoration: (match) => Decoration.replace({ widget: new LinkWidget(match[1], links.title(match[1])) }),
@@ -256,6 +381,99 @@ export function createEditor(parent, { onChange, links }) {
       provide: (plugin) => EditorView.atomicRanges.of((view) => view.plugin(plugin)?.decorations || Decoration.none),
     },
   )
+
+  const imageDecorator = new MatchDecorator({
+    regexp: IMAGE,
+    decoration: (match) => Decoration.replace({ widget: new ImageWidget(match[2], match[1], images) }),
+  })
+  const noteImages = ViewPlugin.fromClass(
+    class {
+      constructor(view) {
+        this.decorations = imageDecorator.createDeco(view)
+      }
+      update(update) {
+        const refreshed = update.transactions.some((t) => t.effects.some((e) => e.is(titlesChanged)))
+        this.decorations = refreshed ? imageDecorator.createDeco(update.view) : imageDecorator.updateDeco(update, this.decorations)
+      }
+    },
+    {
+      decorations: (plugin) => plugin.decorations,
+      provide: (plugin) => EditorView.atomicRanges.of((view) => view.plugin(plugin)?.decorations || Decoration.none),
+    },
+  )
+
+  // Pictures go to the server one after the other, in the order they were
+  // given, each on a line of its own after the first.
+  let uploadCount = 0
+  let uploading = Promise.resolve()
+  // What became of the pictures that did not get into the text because
+  // their place was gone: said together, so that a later one does not take
+  // the place of an earlier one before it was read.
+  let missed = []
+  const miss = (line) => {
+    missed.push(line)
+    images.missed(missed.join(' '))
+  }
+  function addPictures(view, pictures, at) {
+    if (pictures.length) missed = []
+    pictures.forEach((picture, index) => {
+      const key = ++uploadCount
+      const called = `“${picture.name || 'picture'}”`
+      view.dispatch({ effects: uploadStarted.of({ key, name: picture.name || 'picture', at }) })
+      uploading = uploading.then(async () => {
+        // The note was left before this picture's turn came: it is not sent, and that is said.
+        if (uploadAt(view.state, key) == null) {
+          miss(`${called} was not sent: the note was closed, or its place deleted, before its turn came.`)
+          return
+        }
+        let text = ''
+        try {
+          const { id, name } = await images.add(picture)
+          text = (index ? '\n' : '') + pictureMarkdown(id, name)
+        } catch (error) {
+          images.failed(error.message)
+        }
+        const from = uploadAt(view.state, key)
+        if (from == null) {
+          // The file is there all the same: said, so that it is not a surprise in Files.
+          if (text) miss(`${called} is in Files, attached to the note, but not in its text: the note was closed, or its place deleted, meanwhile.`)
+          return
+        }
+        const { main } = view.state.selection
+        // The marks stay before what goes in at their place. Those given
+        // later for this place go after this picture, not before it.
+        const later = []
+        view.state.field(uploads).between(from, from, (_from, _to, mark) => {
+          if (mark.spec.key > key) later.push(mark.spec)
+        })
+        view.dispatch({
+          changes: text ? { from, insert: text } : undefined,
+          selection: text && main.empty && main.head === from ? { anchor: from + text.length } : undefined,
+          effects: [uploadEnded.of(key), ...later.flatMap((mark) => [uploadEnded.of(mark.key), uploadStarted.of({ key: mark.key, name: mark.name, at: from + text.length })])],
+        })
+      })
+    })
+  }
+  // The pictures in what was pasted or dropped: those a note can show, and
+  // how many it cannot (an SVG, a HEIC). Those are refused here and said:
+  // left to the editor, a paste of one would go in as no text at all, over
+  // what is selected, and a drop of an SVG as its source.
+  const picturesIn = (transfer) => {
+    const all = [...(transfer?.files || [])].filter((file) => /^image\//.test(file.type) || /\.hei[cf]$/i.test(file.name))
+    const pictures = all.filter((file) => images.accepts(file))
+    return { pictures, refused: all.length - pictures.length }
+  }
+  const refuse = () => images.failed('Only JPEG, PNG, GIF, WebP and AVIF pictures can be shown in a note.')
+  const chooser = Object.assign(document.createElement('input'), { type: 'file', accept: pictureTypes, multiple: true, hidden: true })
+  chooser.setAttribute('aria-label', 'Add a picture')
+  chooser.onchange = () => {
+    const pictures = [...chooser.files].filter((file) => images.accepts(file))
+    if (pictures.length < chooser.files.length) refuse()
+    chooser.value = ''
+    addPictures(view, pictures, view.state.selection.main.head)
+    view.focus()
+  }
+  if (images) parent.append(chooser)
 
   // After "[[", offer the other notes by title; choosing one inserts its id.
   const completeLink = (context) => {
@@ -298,6 +516,7 @@ export function createEditor(parent, { onChange, links }) {
     highlightSelectionMatches(),
     placeholder('Write something, or type / for formatting…'),
     noteLinks,
+    ...(images ? [noteImages, uploads, choosePicture.of(() => chooser.click())] : []),
     tableField,
     autocompletion({ override: [completeLink, completeSlash], icons: false }),
     EditorView.domEventHandlers({
@@ -306,6 +525,26 @@ export function createEditor(parent, { onChange, links }) {
         if (!link || event.altKey) return false
         event.preventDefault()
         links.open(link.dataset.noteLink)
+        return true
+      },
+      // A copied picture or screenshot. Text that comes with a picture of
+      // itself, as from a spreadsheet, is pasted as the text it is.
+      paste(event, view) {
+        if (!images || event.clipboardData?.getData('text/plain')) return false
+        const { pictures, refused } = picturesIn(event.clipboardData)
+        if (!pictures.length && !refused) return false
+        event.preventDefault()
+        if (refused) refuse()
+        addPictures(view, pictures, view.state.selection.main.to)
+        return true
+      },
+      drop(event, view) {
+        const { pictures, refused } = images ? picturesIn(event.dataTransfer) : { pictures: [], refused: 0 }
+        if (!pictures.length && !refused) return false
+        event.preventDefault()
+        if (refused) refuse()
+        addPictures(view, pictures, view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head)
+        view.focus()
         return true
       },
     }),
@@ -324,7 +563,7 @@ export function createEditor(parent, { onChange, links }) {
     toggleSearch() {
       if (searchPanelOpen(view.state)) { closeSearchPanel(view); view.focus() } else openSearchPanel(view)
     },
-    /** Titles of other notes may have changed: redraw the links. */
+    /** Titles of other notes, or the pictures, may have changed: redraw the links and the pictures. */
     refreshLinks() {
       view.dispatch({ effects: titlesChanged.of(null) })
     },

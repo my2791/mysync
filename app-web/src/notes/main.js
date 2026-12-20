@@ -6,6 +6,7 @@ import { core } from '../api.js'
 import { h } from '../dom.js'
 import { accountSetting, appMenu } from '../menu.js'
 import { createEditor } from './editor.js'
+import { noteImages } from './images.js'
 import { Notes, cleanTag, describeQuery } from './notes.js'
 import { createSearchBuilder } from './search.js'
 import { saveSession, setUnsent } from '../storage.js'
@@ -134,8 +135,12 @@ async function openNotes(session) {
     toast,
   )
 
+  const images = noteImages(notes, () => openId)
+  images.failed = (message) => say(`The picture could not be added. ${message}`)
+  images.missed = (message) => say(message)
   const editor = createEditor(editorHost, {
     onChange: scheduleSave,
+    images,
     links: {
       targets: () =>
         notes.list().filter((note) => note.id !== openId).map((note) => ({ id: note.id, title: note.title, detail: note.untitled ? note.preview.slice(0, 40) : undefined })),
@@ -518,13 +523,26 @@ async function openNotes(session) {
 
   function select(id) {
     save()
+    const same = Boolean(id && id === openId && notes.get(id))
+    if (!same) images.clear()
     openId = id && notes.get(id) ? id : null
     shell.dataset.open = openId ? 'note' : 'list'
     if (openId) {
       const note = notes.get(openId)
-      editor.open(note.text)
+      // The note that is open keeps its editor, and with it the pictures
+      // that are on their way into it: only what differs is brought in.
+      if (same) editor.merge(note.text)
+      else editor.open(note.text)
       titleInput.value = note.ownTitle
       tagInput.value = ''
+    } else {
+      // No note is open: back at the list, or the note was deleted, here
+      // or elsewhere. The editor lets go of its text, and with it of the
+      // places kept for pictures that are still on their way. One that
+      // arrived in a text nobody sees would not be saved (`save` has no
+      // note to write to) and be gone, unsaid, when the note is opened
+      // again; as it is, the editor says what became of it.
+      editor.open('')
     }
     renderList()
     renderBanner()
@@ -607,8 +625,10 @@ async function openNotes(session) {
                 ? [
                     h('div', { class: version.note.untitled ? 'title untitled' : 'title' }, version.note.title),
                     version.note.tags.length ? h('div.tags-line', {}, version.note.tags.map((tag) => h('span.chip', {}, tag))) : null,
-                    // Links are shown by the current title of their target, as in the editor.
-                    h('pre', {}, version.note.text.replace(/\[\[([0-9a-f-]{36})\]\]/g, (whole, target) => `[[${notes.get(target)?.title ?? 'deleted note'}]]`)),
+                    // Links are shown by the current title of their target, as in the editor; a picture by its name.
+                    h('pre', {}, version.note.text
+                      .replace(/!\[([^\[\]\n]*)\]\(mysync-file:[0-9a-f-]{36}\)/g, (whole, name) => `[picture: ${name}]`)
+                      .replace(/\[\[([0-9a-f-]{36})\]\]/g, (whole, target) => `[[${notes.get(target)?.title ?? 'deleted note'}]]`)),
                   ]
                 : [h('p.hint', {}, version.deleted ? 'The note was deleted here.' : 'This version cannot be read.')]),
             )

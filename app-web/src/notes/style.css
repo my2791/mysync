@@ -21,6 +21,9 @@
 .editor .cm-notelink { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 5px; padding: 0.05rem 0.35rem; cursor: pointer; }
 .editor .cm-notelink:hover { background: color-mix(in srgb, var(--accent) 24%, transparent); }
 .editor .cm-notelink.missing { color: var(--muted); background: transparent; text-decoration: line-through; cursor: default; }
+.editor .cm-image { display: inline-block; max-width: 100%; vertical-align: bottom; }
+.editor .cm-image img { display: block; max-width: 100%; width: auto; height: auto; max-height: 32rem; margin: 0.2rem 0; border-radius: 8px; }
+.editor .cm-image.waiting, .editor .cm-image.missing { color: var(--muted); font-size: 0.9em; border: 1px dashed var(--line); border-radius: 8px; padding: 0.15rem 0.6rem; margin-right: 0.3rem; }
 .editor .cm-tooltip.cm-tooltip-autocomplete > ul > li { display: flex; justify-content: space-between; gap: 1.5rem; }
 .editor .cm-completionDetail { color: var(--muted); font-style: normal; font-family: var(--mono); font-size: 0.85em; margin-left: 0; }
 .editor .cm-tooltip { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 28px rgb(0 0 0 / 0.22); overflow: hidden; }

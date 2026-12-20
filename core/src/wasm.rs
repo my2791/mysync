@@ -285,6 +285,10 @@ impl Session {
         sent(self.0.sync_request(&mut replica.0))
     }
 
+    pub fn fetch_request(&self, replica: &mut Replica) -> JsResult<String> {
+        sent(self.0.fetch_request(&mut replica.0))
+    }
+
     pub fn theme_sync_request(&self, replica: &mut Replica) -> JsResult<String> {
         sent(self.0.theme_sync_request(&mut replica.0))
     }

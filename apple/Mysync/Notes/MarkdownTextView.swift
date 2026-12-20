@@ -1,17 +1,22 @@
+import Combine
 import GameController
 import MysyncCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// The editor for a note's text. The text stays plain Markdown; the view
-/// shows it styled, lines up its tables and shows links to other notes by
-/// their titles, as the web app's editor does.
+/// shows it styled, lines up its tables, shows links to other notes by
+/// their titles and pictures as pictures, as the web app's editor does.
 /// SwiftUI's own TextEditor cannot do that, nor switch off smart dashes and
 /// quotes, which turn `---` into `—-` and so break tables and code.
 struct MarkdownTextView: UIViewRepresentable {
     /// What to show. It only replaces what is in the view where it differs.
     let text: () -> String?
     var links = NoteLinks()
+    /// The pictures in the text, and how the screen around the editor adds one.
+    var pictures: NotePictureStore?
+    var adding: NotePictureRequests?
     /// Whether the keyboard may check spelling, correct and capitalise.
     var assistance = true
     /// Lets the screen around the editor open the search within the note.
@@ -43,8 +48,14 @@ struct MarkdownTextView: UIViewRepresentable {
         // and Cmd+F opens it from a hardware keyboard.
         view.isFindInteractionEnabled = true
         find?.view = view
+        context.coordinator.pictures = pictures
+        context.coordinator.adding = adding
         context.coordinator.attach(to: pane)
         return pane
+    }
+
+    static func dismantleUIView(_ pane: EditorPane, coordinator: Coordinator) {
+        coordinator.leave()
     }
 
     func updateUIView(_ pane: EditorPane, context: Context) {
@@ -61,13 +72,30 @@ struct MarkdownTextView: UIViewRepresentable {
         }
         // Read at render time. A queued update may predate the last key.
         if let latest = text() { context.coordinator.show(latest) }
-        // The other notes' titles may have changed.
+        // The other notes' titles may have changed, and so may the pictures.
         context.coordinator.drawLinks()
     }
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, NSTextStorageDelegate {
         var changed: (String, String) -> String
         var links: NoteLinks
+        var pictures: NotePictureStore?
+        var adding: NotePictureRequests?
+        private var watching: AnyCancellable?
+        /// Where the pictures that are on their way go: places in the view
+        /// by ticket, moved with the text around them. A few numbers, kept
+        /// as long as the editor.
+        private var places: [Int: Int] = [:]
+        private var tickets = 0
+        /// The ticket whose picture is going in now.
+        private var landing: Int?
+        /// The pictures that arrived while a character was being composed,
+        /// in the order they came: they go in when that is done (`landArrived`).
+        private var arrived: [(picture: NotePicture, ticket: Int?)] = []
+        /// Whether `landArrived` is on its way.
+        private var landingSoon = false
+        /// Whether `linkify` is at work, which moves the places itself.
+        private var linking = false
         private weak var view: UITextView?
         private weak var pane: EditorPane?
         private let placeholder = UILabel()
@@ -123,6 +151,14 @@ struct MarkdownTextView: UIViewRepresentable {
                 self?.dismissed = self?.offer()?.at
                 self?.updateBar()
             }
+            view.pictureStep = { [weak self] step in self?.pictureStep(step) }
+            if let adding {
+                view.pastePicture = { [weak adding] picture in adding?.add(picture) }
+                adding.place = { [weak self] in self?.remember() }
+                adding.insert = { [weak self] text, ticket in self?.insert(text, at: ticket) ?? false }
+            }
+            // A picture is drawn when it has been fetched, and again when a sync brought news of it.
+            watching = pictures?.changed.sink { [weak self] _ in self?.drawLinks() }
             // Which helpers show depends on what is typed on.
             let centre = NotificationCenter.default
             centre.addObserver(self, selector: #selector(keyboardMoved), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
@@ -162,19 +198,39 @@ struct MarkdownTextView: UIViewRepresentable {
 
         func textViewDidEndEditing(_ view: UITextView) {
             updateBar()
+            arrivedSoon()
         }
 
         /// A replace from the find bar changes the text without the view
         /// saying so the way it does for typing. Whatever changed the
         /// characters, the note is saved if it now reads differently.
         func textStorage(_ storage: NSTextStorage, didProcessEditing edited: NSTextStorage.EditActions, range: NSRange, changeInLength: Int) {
-            guard edited.contains(.editedCharacters), !checking else { return }
+            guard edited.contains(.editedCharacters) else { return }
+            if !linking { movePlaces(from: range.location, was: range.length - changeInLength, by: changeInLength) }
+            guard !checking else { return }
             checking = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.checking = false
                 guard let view = self.view, view.markedTextRange == nil, self.plain() != self.buffer.shown else { return }
                 self.textViewDidChange(view)
+            }
+        }
+
+        /// Keeps the places of the pictures that are on their way where they
+        /// were asked for, through a change that put other text for `was`
+        /// characters at `from` and made the text `by` longer. What is typed
+        /// at a place comes after it, so that the picture lands before it;
+        /// the picture going in, and those asked for later at its place, go
+        /// after it.
+        private func movePlaces(from: Int, was: Int, by: Int) {
+            for (ticket, place) in places {
+                let behind = was > 0 || place > from || (landing.map { ticket >= $0 } ?? false)
+                if place >= from + was, behind {
+                    places[ticket] = place + by
+                } else if place > from {
+                    places[ticket] = from
+                }
             }
         }
 
@@ -193,8 +249,8 @@ struct MarkdownTextView: UIViewRepresentable {
                 oldEnd -= 1
                 newEnd -= 1
             }
-            // The view holds each link as one character: never cut one in two.
-            let shown = NoteLink.pattern.matches(in: current, range: NSRange(location: 0, length: old.length)).map(\.range)
+            // The view holds each link and each picture as one character: never cut one in two.
+            let shown = Self.marks(in: current).map { $0.range }
             for link in shown {
                 if start > link.location, start < NSMaxRange(link) { start = link.location }
                 if oldEnd > link.location, oldEnd < NSMaxRange(link) {
@@ -203,7 +259,7 @@ struct MarkdownTextView: UIViewRepresentable {
                 }
             }
             // From places in the text to places in the view.
-            let place = { (at: Int) in at - shown.filter { NSMaxRange($0) <= at }.count * (NoteLink.length - 1) }
+            let place = { (at: Int) in at - shown.filter { NSMaxRange($0) <= at }.reduce(0) { $0 + $1.length - 1 } }
             let (from, to) = (place(start), place(oldEnd))
             let insert = new.substring(with: NSRange(location: start, length: newEnd - start))
             var cursor = view.selectedRange.location
@@ -222,13 +278,32 @@ struct MarkdownTextView: UIViewRepresentable {
             restyle()
         }
 
-        /// The note's text: what the view holds, each link as its id again.
+        /// The links to notes and the pictures in a text, in the order they
+        /// come: where each is, and what the view shows in its place.
+        private static func marks(in text: String) -> [(range: NSRange, mark: NSTextAttachment)] {
+            let string = text as NSString
+            let whole = NSRange(location: 0, length: string.length)
+            var found: [(range: NSRange, mark: NSTextAttachment)] = []
+            for match in NoteLink.pattern.matches(in: text, range: whole) {
+                found.append((match.range, NoteLink(id: string.substring(with: match.range(at: 1)))))
+            }
+            for match in NotePicture.pattern.matches(in: text, range: whole) {
+                let picture = NotePicture(text: string.substring(with: match.range), name: string.substring(with: match.range(at: 1)), id: string.substring(with: match.range(at: 2)))
+                found.append((match.range, picture))
+            }
+            return found.sorted { $0.range.location < $1.range.location }
+        }
+
+        /// The note's text: what the view holds, each link as its id again
+        /// and each picture as its Markdown.
         private func plain(_ range: NSRange? = nil) -> String {
             guard let storage = view?.textStorage else { return "" }
             var text = ""
             storage.enumerateAttribute(.attachment, in: range ?? NSRange(location: 0, length: storage.length)) { value, part, _ in
                 if let link = value as? NoteLink {
                     text += String(repeating: link.text, count: part.length)
+                } else if let picture = value as? NotePicture {
+                    text += String(repeating: picture.text, count: part.length)
                 } else {
                     text += (storage.string as NSString).substring(with: part)
                 }
@@ -236,35 +311,43 @@ struct MarkdownTextView: UIViewRepresentable {
             return text
         }
 
-        /// Turns every link that is there as text into one shown by title.
+        /// Turns every link that is there as text into one shown by title,
+        /// and every picture into one shown as a picture.
         private func linkify() {
             guard let view else { return }
             let storage = view.textStorage
-            let found = NoteLink.pattern.matches(in: storage.string, range: NSRange(location: 0, length: storage.length))
+            let found = Self.marks(in: storage.string)
             if found.isEmpty { return }
             var cursor = view.selectedRange.location
+            // A place after a mark moves up with it; one inside it goes after it.
+            let moved = { (at: Int, range: NSRange) -> Int in
+                at >= NSMaxRange(range) ? at - (range.length - 1) : (at > range.location ? range.location + 1 : at)
+            }
+            // Several marks are one change to the text: the places are moved here, mark by mark.
+            linking = true
             storage.beginEditing()
-            for match in found.reversed() {
-                let id = (storage.string as NSString).substring(with: match.range(at: 1))
-                storage.replaceCharacters(in: match.range, with: NSAttributedString(attachment: NoteLink(id: id)))
-                if cursor >= NSMaxRange(match.range) {
-                    cursor -= NoteLink.length - 1
-                } else if cursor > match.range.location {
-                    cursor = match.range.location + 1
-                }
+            for (range, mark) in found.reversed() {
+                storage.replaceCharacters(in: range, with: NSAttributedString(attachment: mark))
+                cursor = moved(cursor, range)
+                for (ticket, place) in places { places[ticket] = moved(place, range) }
             }
             storage.endEditing()
+            linking = false
             view.selectedRange = NSRange(location: cursor, length: 0)
             view.undoManager?.removeAllActions()
         }
 
-        /// Shows each link with the current title of its note.
+        /// Shows each link with the current title of its note, and each
+        /// picture as it stands now: fetched, on its way, or gone.
         func drawLinks() {
             guard let view else { return }
             let storage = view.textStorage
-            var stale: [(NoteLink, NSRange)] = []
+            let room = view.bounds.width - view.textContainerInset.left - view.textContainerInset.right - 2 * view.textContainer.lineFragmentPadding
+            var stale: [(NSTextAttachment, NSRange)] = []
             storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, part, _ in
                 if let link = value as? NoteLink, link.draw(title: links.title(link.id), traits: view.traitCollection) { stale.append((link, part)) }
+                if let picture = value as? NotePicture, let pictures,
+                   picture.draw(pictures.shown(picture.id), width: room > 0 ? room : 320, traits: view.traitCollection) { stale.append((picture, part)) }
             }
             if stale.isEmpty { return }
             // Set again, so that the text is laid out around the new size.
@@ -315,10 +398,12 @@ struct MarkdownTextView: UIViewRepresentable {
                 if saved != text { show(saved) }
             }
             restyle()
+            arrivedSoon()
         }
 
         func textViewDidChangeSelection(_ view: UITextView) {
             updateBar()
+            arrivedSoon()
         }
 
         func textView(_ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
@@ -469,7 +554,10 @@ struct MarkdownTextView: UIViewRepresentable {
             let typed = slash()?.range ?? NSRange(location: view.selectedRange.location, length: 0)
             let start = typed.location
             let text = view.text as NSString
-            if command.noteLink {
+            if command.picture {
+                edit(typed, "", cursor: start)
+                adding?.choose()
+            } else if command.noteLink {
                 edit(typed, "[[", cursor: start + 2)
             } else if command.table {
                 // A table starts on a line of its own; the cursor goes to its first cell.
@@ -487,6 +575,135 @@ struct MarkdownTextView: UIViewRepresentable {
                 edit(typed, command.before + command.sample + command.after, cursor: anchor)
                 view.selectedRange = NSRange(location: anchor, length: (command.sample as NSString).length)
             }
+        }
+
+        /// Remembers where the cursor is, for a picture that is on its way.
+        /// Gives the ticket that `insert` takes: by the time the picture has
+        /// been sent, the cursor may be anywhere.
+        private func remember() -> Int? {
+            guard let view else { return nil }
+            tickets += 1
+            places[tickets] = NSMaxRange(view.selectedRange)
+            return tickets
+        }
+
+        /// Puts a picture that was added, given as its Markdown, where its
+        /// ticket's place is by now, or at the cursor without one. The
+        /// cursor stays where it is, and goes after the picture only when
+        /// it was at that place. False without an editor, and for what is
+        /// no picture.
+        ///
+        /// Always by `pictureStep`, never as text that is turned into the
+        /// picture afterwards, which would forget all that could be undone
+        /// (`linkify`). While a character is being composed the text is not
+        /// to be changed under it, so a picture that arrives then waits for
+        /// that to be done; its place moves with the text meanwhile, like
+        /// that of one still on its way.
+        private func insert(_ text: String, at ticket: Int?) -> Bool {
+            guard let view else { return false }
+            let marks = Self.marks(in: text)
+            guard marks.count == 1, marks[0].range.length == (text as NSString).length,
+                  let picture = marks[0].mark as? NotePicture else { return false }
+            if view.markedTextRange != nil || !arrived.isEmpty {
+                // Behind those that wait already: in the order they came.
+                arrived.append((picture: picture, ticket: ticket))
+                arrivedSoon()
+            } else {
+                land(picture, at: ticket)
+            }
+            return true
+        }
+
+        /// Puts a picture in now, as a step of its own.
+        private func land(_ picture: NotePicture, at ticket: Int?) {
+            guard let view else { return }
+            let at = min(ticket.flatMap { places[$0] } ?? NSMaxRange(view.selectedRange), view.textStorage.length)
+            pictureStep(PictureStep(picture, at: at, ticket: ticket))
+            textViewDidChange(view)
+            view.scrollRangeToVisible(view.selectedRange)
+        }
+
+        /// Sees to it that the pictures that wait for a character to be
+        /// composed go in once that is done: asked whenever the text or the
+        /// cursor changed, and when the keyboard went. In a later turn of
+        /// the main thread, so that the picture is a step to undo apart
+        /// from the typing that ended the composing.
+        private func arrivedSoon() {
+            guard !landingSoon, !arrived.isEmpty, let view, view.markedTextRange == nil else { return }
+            landingSoon = true
+            DispatchQueue.main.async { [weak self] in self?.landArrived() }
+        }
+
+        /// Puts in the first picture that waits, unless a character is
+        /// being composed again. The change it makes asks for the next
+        /// (`textViewDidChange`): one in a turn, each a step of its own.
+        private func landArrived() {
+            landingSoon = false
+            guard let view, view.markedTextRange == nil, !arrived.isEmpty else { return }
+            let next = arrived.removeFirst()
+            land(next.picture, at: next.ticket)
+        }
+
+        /// The editor is going away, with the note closed. Pictures that
+        /// still wait for a character to be composed go in now, so that
+        /// none is missing from the text without a word: what was being
+        /// composed is taken as it stands, as it is when the keyboard goes.
+        func leave() {
+            guard let view, !arrived.isEmpty else { return }
+            view.unmarkText()
+            guard view.markedTextRange == nil else { return }
+            let waiting = arrived
+            arrived = []
+            for next in waiting { land(next.picture, at: next.ticket) }
+        }
+
+        /// Adds a picture to the text, or takes it out again: a step of its
+        /// own that can be undone and done again like typing, with what was
+        /// typed before it still there to be undone after. For that the
+        /// picture goes in as the picture, not as its Markdown first:
+        /// turning text into a picture is a change the view knows no way
+        /// back from, and all that could be undone is forgotten with it
+        /// (`linkify`).
+        ///
+        /// Taking it out looks for the picture itself, wherever it is by
+        /// then, and not for a place: a place is only good for as long as
+        /// nothing before it has changed.
+        private func pictureStep(_ step: PictureStep) {
+            guard let view else { return }
+            let storage = view.textStorage
+            var cursor = view.selectedRange.location
+            let back: PictureStep
+            if let at = step.at {
+                var place = min(max(at, 0), storage.length)
+                // Never inside a character made of several, as an emoji is.
+                if place > 0, place < storage.length {
+                    place = (storage.string as NSString).rangeOfComposedCharacterSequence(at: place).location
+                }
+                // Done again after it was undone, it goes before the same
+                // pictures still on their way as the first time (`movePlaces`).
+                landing = step.ticket
+                storage.replaceCharacters(in: NSRange(location: place, length: 0), with: NSAttributedString(attachment: step.picture))
+                landing = nil
+                if cursor >= place { cursor += 1 }
+                back = PictureStep(step.picture, at: nil, ticket: step.ticket)
+            } else {
+                var found: Int?
+                storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, part, stop in
+                    if (value as? NotePicture) === step.picture {
+                        found = part.location
+                        stop.pointee = true
+                    }
+                }
+                // Not there any more: nothing to take out, and nothing to put back.
+                guard let found else { return }
+                storage.deleteCharacters(in: NSRange(location: found, length: 1))
+                if cursor > found { cursor -= 1 }
+                back = PictureStep(step.picture, at: found, ticket: step.ticket)
+            }
+            view.selectedRange = NSRange(location: min(cursor, storage.length), length: 0)
+            // Registered while a step is being undone, this is what does it
+            // again. The note is saved by what watches the text (`textStorage`).
+            view.undoManager?.registerUndo(withTarget: view, selector: #selector(EditorTextView.stepPicture(_:)), object: back)
         }
 
         /// Puts a link to the note in place of the "[[" and what was typed after it.
@@ -558,6 +775,21 @@ struct MarkdownTextView: UIViewRepresentable {
                 }
             }
         }
+    }
+}
+
+/// One step of adding a picture to a note's text, for the view's undo: the
+/// picture, and where it goes in. Without a place, it comes out. The
+/// `ticket` is the one it was added with, if any.
+final class PictureStep: NSObject {
+    let picture: NotePicture
+    let at: Int?
+    let ticket: Int?
+
+    init(_ picture: NotePicture, at: Int?, ticket: Int?) {
+        self.picture = picture
+        self.at = at
+        self.ticket = ticket
     }
 }
 
@@ -637,6 +869,10 @@ final class EditorTextView: UITextView {
     var back: () -> Void = {}
     /// Escape: sends the offers away.
     var escape: () -> Void = {}
+    /// Takes a picture that is pasted; nil where the editor keeps none.
+    var pastePicture: ((Data) -> Void)?
+    /// Undoes or redoes the adding of a picture; set by the editor.
+    var pictureStep: (PictureStep) -> Void = { _ in }
     private var width: CGFloat = 0
 
     // Holding Command lists these by name.
@@ -675,9 +911,39 @@ final class EditorTextView: UITextView {
         escape()
     }
 
+    /// What the undo manager calls to undo or redo the adding of a picture.
+    @objc func stepPicture(_ step: Any?) {
+        if let step = step as? PictureStep { pictureStep(step) }
+    }
+
     // Copied text carries its links as the note's text has them.
     override func copy(_ sender: Any?) {
         if selectedRange.length > 0 { UIPasteboard.general.string = plain(selectedRange) }
+    }
+
+    // A copied picture can be pasted, where there is no text to paste.
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)), pastePicture != nil, UIPasteboard.general.hasImages { return true }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    // Text that comes with a picture of itself, as from a spreadsheet, is
+    // pasted as the text it is.
+    override func paste(_ sender: Any?) {
+        let board = UIPasteboard.general
+        if let pastePicture, board.hasImages, !board.hasStrings, let picture = Self.picture(on: board) {
+            pastePicture(picture)
+        } else {
+            super.paste(sender)
+        }
+    }
+
+    /// The picture that was copied, as it was copied where that is known.
+    private static func picture(on board: UIPasteboard) -> Data? {
+        for kind in [UTType.png, .jpeg, .gif, .webP, .heic] {
+            if let data = board.data(forPasteboardType: kind.identifier) { return data }
+        }
+        return board.image?.pngData()
     }
 
     override func cut(_ sender: Any?) {

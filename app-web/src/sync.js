@@ -154,13 +154,23 @@ export class Synced extends EventTarget {
     this.syncSoon(0)
   }
 
-  syncSoon(delay) {
+  /** `fetchOnly`: see `syncNow`. */
+  syncSoon(delay, fetchOnly = false) {
     if (this.stopped) return
     clearTimeout(this.timer)
-    this.timer = setTimeout(() => this.syncNow(), delay)
+    this.timer = setTimeout(() => this.syncNow(fetchOnly), delay)
   }
 
-  async syncNow() {
+  /**
+   * With `fetchOnly` what the server has that is new is taken in, and
+   * nothing that waits here is sent. That is for after the server refused
+   * a sync for what it carried, as it does when the account is full: this
+   * browser then never hears what other devices did, and an app may have
+   * to before it can make room (notes/images.js). 'synced' then says in
+   * `more` only whether there is more to fetch, and the pages that are
+   * left follow by themselves.
+   */
+  async syncNow(fetchOnly = false) {
     if (this.stopped) return
     if (this.syncing) {
       this.again = true
@@ -169,9 +179,10 @@ export class Synced extends EventTarget {
     this.syncing = true
     this.emit('status')
     const fetching = this.fetching
+    let fetchMore = false
     try {
       this.flush()
-      const request = core(() => this.link.sync_request(this.replica))
+      const request = core(() => fetchOnly ? this.link.fetch_request(this.replica) : this.link.sync_request(this.replica))
       // What is about to go out is marked, and the mark is kept before the
       // request leaves: like an edit, at once in the copy that outlasts the
       // tab, and then in storage. Should the tab be closed before the
@@ -197,7 +208,9 @@ export class Synced extends EventTarget {
         this.problem = error.message
         // The server answered, and would not take the sync: an app may
         // know something to do about that, as where the account is full.
-        if (!error.unreachable) this.emit('refused', { status: error.status })
+        // Not for a sync that only fetched: an app asks for that one
+        // because of a refusal, and is not to be asked in turn.
+        if (!error.unreachable && !fetchOnly) this.emit('refused', { status: error.status })
         return
       }
       const stored = this.persist()
@@ -209,7 +222,8 @@ export class Synced extends EventTarget {
       this.connection = 'ok'
       this.problem = ''
       if (!(await stored)) return
-      if (outcome.more) this.again = true
+      if (outcome.more && fetchOnly) fetchMore = true
+      else if (outcome.more) this.again = true
       setSynced(this.app, this.session, Date.now())
     } catch (error) {
       this.connection = 'error'
@@ -220,8 +234,11 @@ export class Synced extends EventTarget {
       // The lists say it too, where they are empty.
       if (fetching !== this.fetching) this.emit('fetching')
       if (this.again) {
+        // A sync that was asked for meanwhile fetches too, and sends.
         this.again = false
         this.syncSoon(0)
+      } else if (fetchMore) {
+        this.syncSoon(0, true)
       }
     }
   }
