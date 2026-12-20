@@ -5,14 +5,6 @@ import { hierarchy } from './files/tree.js'
 const pageSize = 100
 const order = new Intl.Collator(undefined, { numeric: true })
 
-// The files as an app that attaches them has them: one for a model, so
-// that what an upload left on the server is asked about once at a time.
-const libraries = new WeakMap()
-function libraryOf(model) {
-  if (!libraries.has(model)) libraries.set(model, new Files(model))
-  return libraries.get(model)
-}
-
 /**
  * For an app that attaches files, once when it opens. An upload made from
  * its dialog that stops half way (the server is full, the page is closed)
@@ -20,10 +12,12 @@ function libraryOf(model) {
  * app keeps a copy of the account of its own. So this app has the server
  * remove them, as the files app does for its uploads: after a sync that
  * left nothing to fetch, and when the server refuses one, as it does when
- * the account is full of them.
+ * the account is full of them. Notes does not call this: its pictures
+ * ask about everything its copy holds, this dialog's uploads included
+ * (notes/images.js).
  */
 export function tidyAttachments(model) {
-  const library = libraryOf(model)
+  const library = Files.of(model)
   model.addEventListener('synced', event => { if (!event.detail?.more) library.removeDeleted() })
   model.addEventListener('refused', () => library.reclaimAfterRefusal())
 }
@@ -33,7 +27,7 @@ export function attachments(model, getId) {
   return h('button', { type: 'button', onclick: () => {
     const id = getId()
     if (!id) return
-    const library = libraryOf(model)
+    const library = Files.of(model)
     const dialog = h('dialog.settings.attachments', { 'aria-label': 'Attachments' })
     const results = h('div.results')
     const message = h('p.hint', { role: 'status' })

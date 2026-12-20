@@ -26,7 +26,9 @@ export const pictureMarkdown = (id, name) => `![${name.replace(/\[/g, '(').repla
  *   clear()         lets go of the pictures that were loaded
  */
 export function noteImages(model, noteId) {
-  const library = new Files(model)
+  // Shared with the attach dialog, whose uploads sit in the same copy of
+  // the account: what any of them left on the server is asked about here.
+  const library = Files.of(model)
   let files = null
   const loaded = new Map()
   const failures = new Map()

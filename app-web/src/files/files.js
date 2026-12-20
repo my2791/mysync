@@ -5,11 +5,21 @@ export const bufferLimit = 32 * 1024 * 1024
 const chunk = 4 * 1024 * 1024
 const offline = () => caches.open('mysync-offline-files')
 
+const shared = new WeakMap()
+
 export class Files {
   constructor(model) {
     this.model = model
     this.replica = model.replica
     this.session = model.session
+  }
+
+  // The one that the parts of an app share: the attach dialog and, in
+  // Notes, the pictures. What uploads left on the server is then asked
+  // about once at a time, whichever of them asks.
+  static of(model) {
+    if (!shared.has(model)) shared.set(model, new Files(model))
+    return shared.get(model)
   }
 
   get stopped() { return this.model.stopped }
