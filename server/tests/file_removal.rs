@@ -389,10 +389,22 @@ async fn a_file_restored_on_another_device_keeps_the_chunk_it_shares() {
     assert_eq!(on_laptop.file_removals(), [first.as_str(), last.as_str()]);
 
     // The phone, which has not heard of the deletions, takes the first
-    // file out of the bin: an edit beats a deletion.
+    // file out of the bin, and it is an app from before such an edit lost
+    // to a deletion for good: told of the deletion, it sends the edit
+    // again, on top of it. The server cannot tell, and takes it.
     on_phone.save_file(&first, file("back", false), 3).unwrap();
+    let mut request = phone.sync_request(&mut on_phone).unwrap();
+    let told: Value = serde_json::from_str(&send(&app, request.clone()).await.body).unwrap();
+    assert_eq!((told["accepted"].as_array().unwrap().len(), &told["conflicts"][0]["id"]), (0, &json!(first)));
+    let mut again: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    again["changes"][0]["base_rev"] = told["conflicts"][0]["rev"].clone();
+    request.body = Some(again.to_string());
+    let taken: Value = serde_json::from_str(&send(&app, request).await.body).unwrap();
+    assert_eq!(taken["accepted"][0]["id"], json!(first));
+    on_phone.abort_sync();
     sync(&app, &phone, &mut on_phone).await;
     assert_eq!(on_phone.get(&first).unwrap().content.fields["name"], "back");
+    assert_eq!(on_phone.unsent(), 0);
     assert!(on_phone.get(&last).is_none());
 
     // The laptop asks before it syncs again. The server keeps the chunk.
@@ -415,6 +427,58 @@ async fn a_file_restored_on_another_device_keeps_the_chunk_it_shares() {
     assert_eq!(remove_deleted(&app, &phone, &mut on_phone).await, [204]);
     assert_eq!(downloadable().await, StatusCode::NOT_FOUND);
     assert!(on_phone.file_removals().is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// A file is deleted for good on one device, the server has the deletion,
+// and its data is removed. Another device, which has not heard, takes
+// the file out of the bin. Were that edit to win, as an edit does over a
+// deletion, the file would be back on every device with its data gone.
+#[tokio::test]
+async fn a_file_deleted_for_good_stays_deleted_when_another_device_restores_it_late() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let dir = objects("late-restore");
+    let store = Arc::new(Store::in_memory(Registration::Open).unwrap());
+    let app = mysync_server::router(store.clone(), &[]);
+    send(&app, client::register_request(SERVER, "ann", "a long password").unwrap()).await.ok().unwrap();
+    let (laptop, mut on_laptop) = device(&app, "ann", "a long password").await;
+    let (phone, mut on_phone) = device(&app, "ann", "a long password").await;
+
+    let mut manifest = Manifest::new(1000, String::new()).unwrap();
+    let sealed = manifest.push(&chunk(1)).unwrap();
+    let hash = manifest.chunks[0].clone();
+    assert_eq!(call(&app, "POST", &object(&hash), &laptop.token, sealed).await.0, StatusCode::NO_CONTENT);
+    let downloadable = || async { call(&app, "GET", &object(&hash), &laptop.token, vec![]).await.0 };
+    let file = |name: &str, trashed: bool| {
+        let mut fields = json!({ "name": name, "folder": false, "parent": "", "data": manifest });
+        if trashed {
+            fields["trashed"] = json!(1);
+        }
+        fields.as_object().unwrap().clone()
+    };
+    let id = on_laptop.save_file("", file("one", true), 1).unwrap();
+    sync(&app, &laptop, &mut on_laptop).await;
+    sync(&app, &phone, &mut on_phone).await;
+    assert!(on_phone.get(&id).is_some());
+
+    on_laptop.delete_binned_file(&id, 2).unwrap();
+    sync(&app, &laptop, &mut on_laptop).await;
+    assert_eq!(remove_deleted(&app, &laptop, &mut on_laptop).await, [204]);
+    assert_eq!(downloadable().await, StatusCode::NOT_FOUND);
+
+    // The phone has not synced since. It takes the file out of the bin.
+    on_phone.save_file(&id, file("back", false), 3).unwrap();
+    sync(&app, &phone, &mut on_phone).await;
+    // The file is gone there too, and nothing waits to be sent or removed.
+    assert!(on_phone.get(&id).is_none() && on_phone.files().is_empty());
+    assert_eq!(on_phone.unsent(), 0);
+    assert_eq!(remove_deleted(&app, &phone, &mut on_phone).await, [] as [u16; 0]);
+    // No device has a file whose data is gone.
+    sync(&app, &laptop, &mut on_laptop).await;
+    assert!(on_laptop.get(&id).is_none() && on_laptop.files().is_empty());
+    let (third, mut on_third) = device(&app, "ann", "a long password").await;
+    sync(&app, &third, &mut on_third).await;
+    assert!(on_third.files().is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

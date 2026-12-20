@@ -639,8 +639,11 @@ impl Session {
     /// [`Session::finish_file_removal`].
     ///
     /// Which chunks no other file uses is this device's reading, and only
-    /// as good as what it knows: a file that shares one may be back on the
-    /// server, restored on another device, without this one having heard.
+    /// as good as what it knows: a file that shares one may be on the
+    /// server since, without this one having heard. A copy kept after a
+    /// conflict on another device is one. A file brought back there after
+    /// its deletion is another: an app of today does not do that
+    /// (`Replica::apply_remote`), one from before it did.
     /// So each request says how far the device has followed the server
     /// (`seen`), and the server removes nothing if the account has changed
     /// since. Build the requests after a sync that left nothing to fetch,

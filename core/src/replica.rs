@@ -933,6 +933,26 @@ impl Replica {
                 self.entries.insert(id.clone(), clean(theirs));
                 outcome.changed.push(id.clone());
             }
+            // Edited here, deleted there, and what was deleted keeps data
+            // as a file does. Such an item is only ever deleted for good
+            // (`delete_for_good`), and the device that did it has the
+            // server remove the data, at once or soon. Brought back by
+            // this edit, as below, it would name data that is gone: a
+            // file every device lists and none can open. So the deletion
+            // stands, where it is one of what this edit started from, and
+            // the edit goes with the file. (Where the edit reached the
+            // server first, it is the deletion that loses, further up,
+            // and the data stays.)
+            (false, Remote::Gone(version)) if crate::files::gone_with_its_data(&ours.content, version, &ours.base) => {
+                self.entries.remove(id);
+                self.seen_deleted.insert(id.clone());
+                // What this edit had of data that the server never saw.
+                let left = crate::files::data_since(&ours.content, &ours.base);
+                if !left.is_empty() {
+                    self.set_removal(id, Some(left));
+                }
+                outcome.changed.push(id.clone());
+            }
             // Edited here, deleted there: the edit wins, and goes back up.
             (false, Remote::Gone(version)) => {
                 self.entries.insert(id.clone(), stand(&ours, version, None));
