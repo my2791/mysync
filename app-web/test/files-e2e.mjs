@@ -446,6 +446,56 @@ try {
   await late.continue()
   await left(0)
   assert.equal(await tab.getByText('taken.bin',{exact:true}).count(), 0)
+
+  // Another device deletes a file for good while this one, which has not
+  // heard, uploads a new version of it. The new version goes with the
+  // file. This device says so, to stay, and does not call the upload
+  // complete: whoever uploaded it may be about to throw their copy away.
+  // (This device is the tab that has the account now.)
+  const here = name => tab.getByRole('button',{name,exact:true}).first().click()
+  const bill = tab.getByTitle('Receipts / 2026 / bill.txt',{exact:true})
+  if (await tab.getByRole('button',{name:'Expand Receipts'}).count()) await here('Expand Receipts')
+  if (await tab.getByRole('button',{name:'Expand 2026'}).count()) await here('Expand 2026')
+  await bill.waitFor()
+  const other = await browser.newContext({viewport:{width:1150,height:750}})
+  const elsewhere = await other.newPage()
+  elsewhere.setDefaultTimeout(12000)
+  elsewhere.on('pageerror', e => { throw e })
+  elsewhere.on('dialog', dialog => dialog.accept())
+  await elsewhere.goto(site+'/files/')
+  await elsewhere.getByLabel('Server').fill(api)
+  await elsewhere.getByLabel('Username').fill('davide')
+  await elsewhere.getByLabel('Password',{exact:true}).fill('correct horse battery')
+  await elsewhere.getByRole('button',{name:'Sign in',exact:true}).click()
+  const there = name => elsewhere.getByRole('button',{name,exact:true}).first().click()
+  await there('Expand Receipts')
+  await there('Expand 2026')
+  // From here this device hears nothing by itself: only a sync that
+  // carries a change of its own goes through.
+  const own = route => JSON.parse(route.request().postData() || '{}').changes?.length ? route.continue() : route.abort()
+  await tab.route('**/v1/sync', own)
+  await elsewhere.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).click()
+  await there('Details')
+  await there('Move to bin')
+  await elsewhere.getByLabel('View',{exact:true}).selectOption('Recycle bin')
+  await there('bill.txt')
+  const deleted = elsewhere.waitForResponse(response => response.url().endsWith('/v1/sync') &&
+    /"deleted":true/.test(response.request().postData() || '') && response.ok())
+  await there('Delete permanently')
+  await deleted
+  await bill.click()
+  await here('Details')
+  const replacement = tab.waitForEvent('filechooser')
+  await here('Upload new version')
+  await (await replacement).setFiles({name:'bill.txt',mimeType:'text/plain',buffer:Buffer.from('never kept')})
+  const lost = tab.locator('dialog[open]',{hasText:'New version not saved'})
+  await lost.getByText('“bill.txt” was deleted for good on another device').waitFor()
+  await tab.getByText('The new version was not saved.',{exact:true}).waitFor()
+  assert.equal(await tab.getByText('Upload complete.',{exact:true}).count(),0)
+  await lost.getByRole('button',{name:'Close',exact:true}).click()
+  assert.equal(await bill.count(),0)
+  await tab.unroute('**/v1/sync', own)
+  await other.close()
   console.log('myfiles e2e passed')
 } finally {
   await browser.close()

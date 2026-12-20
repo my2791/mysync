@@ -164,6 +164,25 @@ async function openFiles(session) {
     h('button.primary', { type: 'submit' }, 'Save')))
     name.focus()
   }
+  // New versions of files that the server has yet to take: id → name. Until
+  // it has one, the file may turn out to be deleted for good on another
+  // device, and then the new version goes with it (the core's rule: such a
+  // file would otherwise be back with its data gone). That is said, and to
+  // stay: whoever uploaded it may be about to throw their own copy away.
+  const replacing = new Map()
+  function settle({ detail }) {
+    if (!replacing.size) return
+    const items = new Map(library.list().map(item => [item.id, item]))
+    for (const [id, name] of replacing) {
+      if (items.get(id)?.dirty) continue
+      replacing.delete(id)
+      if (!items.has(id) && detail?.changed?.includes(id)) {
+        modal('New version not saved', h('p', {}, '“' + name + '” was deleted for good on another device ' +
+          'before its new version reached the server. The new version was not saved. ' +
+          'To keep it, upload it again as a new file.'))
+      }
+    }
+  }
   async function upload(entries, previous, destination = parent) {
     if (busy) throw Error('Wait for the current upload to finish.')
     busy = true
@@ -186,6 +205,7 @@ async function openFiles(session) {
         const label = (total > 1 ? (done + 1) + '/' + total + ' · ' : '') + file.name
         say('Encrypting ' + label + '…')
         last = await library.upload(file, location, previous, n => say(label + ' · ' + size(n) + ' of ' + size(file.size)))
+        if (previous) replacing.set(last, previous.name)
         done++
       }
       if (!entries.length) return say('No files selected.')
@@ -194,7 +214,11 @@ async function openFiles(session) {
       // A sync already under way began before this save and cannot carry it.
       while (model.syncing) await new Promise(resolve => model.addEventListener('status', resolve, { once: true }))
       await model.syncNow()
-      say(model.unsent ? 'Waiting for metadata sync. Keep this tab open.' : 'Upload complete.')
+      // Complete is what the server took, and of a new version only what
+      // is still there after it answered: see `settle`.
+      const saved = !previous || replacing.has(last) || library.list().some(item => item.id === last)
+      say(!saved ? 'The new version was not saved.'
+        : model.unsent ? 'Waiting for metadata sync. Keep this tab open.' : 'Upload complete.')
     } catch (error) {
       throw Error('Upload stopped after ' + done + ' files. ' + current + ' · ' + error.message)
     } finally { busy = false }
@@ -497,6 +521,7 @@ async function openFiles(session) {
   model.addEventListener('change', changed)
   model.addEventListener('status', pending)
   model.addEventListener('synced', changed)
+  model.addEventListener('synced', settle)
   // What deleted files had and what uploads that stopped left is removed
   // from the server: see `tidy`.
   library.tidy()

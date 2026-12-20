@@ -2,7 +2,7 @@
 //! chunks travel outside the replica. A new upload always gets a fresh key.
 use crate::protocol::Revision;
 use crate::replica::Presence;
-use crate::{crypto, merge::Fields, Error, Replica, Result};
+use crate::{crypto, merge::Fields, Content, Error, Replica, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -31,6 +31,23 @@ fn invalid() -> Error {
 /// by a manifest in its `data`: a file, and a photo of a book or of a recipe.
 pub(crate) fn holds_data(kind: &str) -> bool {
     kind == "file" || crate::books::holds_data(kind) || crate::recipes::holds_data(kind)
+}
+
+/// Whether a deletion, sealed by a device at `version`, is that of an item
+/// that keeps data, which this device has changed (`ours`) without having
+/// heard: see where `Replica::apply_remote` asks. `known` is the version
+/// this device knows the server to have had. A deletion that is not newer
+/// is none: the server has handed out an old one again.
+pub(crate) fn gone_with_its_data(ours: &Content, version: u64, known: u64) -> bool {
+    holds_data(&ours.kind) && ours.fields.contains_key("data") && version > known
+}
+
+/// The chunks `ours` names that the version it was changed from (`base`)
+/// did not: those of content put in its place here, which the server has
+/// under no version of the item.
+pub(crate) fn data_since(ours: &Content, base: &Option<Content>) -> Vec<String> {
+    let before: HashSet<&str> = base.iter().flat_map(|base| chunks(&base.fields)).collect();
+    chunks(&ours.fields).filter(|chunk| !before.contains(chunk)).map(str::to_owned).collect()
 }
 
 /// How the list of an upload's chunks is named, among the lists of the
@@ -466,6 +483,153 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A device has changed a file of which the server has confirmed nothing
+    // to it. The device made the file and the answer to the request that
+    // took it to the server was lost; or it stopped before it had stored
+    // that anything was sent; or the server was put back to an older state,
+    // and the device has forgotten what it knew of it. Another device has
+    // the file, and deletes it for good. However often the first has
+    // changed the file, that says nothing of what the server had: the
+    // deletion stands.
+    #[test]
+    fn a_file_deleted_for_good_is_not_brought_back_by_changes_the_server_confirmed_nothing_of() {
+        let key = [1; 32];
+        let mut manifest = Manifest::new(1000, String::new()).unwrap();
+        manifest.push(&[1; 1000]).unwrap();
+        let file = |name: &str, binned: bool| {
+            let mut fields = json!({ "name": name, "folder": false, "parent": "", "data": manifest });
+            if binned {
+                fields["trashed"] = json!(1);
+            }
+            fields.as_object().unwrap().clone()
+        };
+        for lost in ["the answer", "what was stored of sending", "what the server knew"] {
+            let (mut server, mut a, mut b) = (Server::default(), Replica::new(key), Replica::new(key));
+            server.epoch = "first".into();
+            let id = b.save_file("", file("made", false), 1).unwrap();
+            let stored = b.drain_persist().unwrap();
+            if lost == "what the server knew" {
+                sync(&mut b, &mut server);
+                server.epoch = "second".into();
+                sync(&mut b, &mut server);
+            } else {
+                let request = b.begin_sync().unwrap();
+                server.sync(&request);
+                b.abort_sync();
+            }
+            if lost == "what was stored of sending" {
+                let stored: Vec<(String, String)> =
+                    stored.into_iter().filter_map(|op| Some((op.key, op.value?))).collect();
+                b = Replica::load(key, stored.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap();
+            }
+            sync(&mut a, &mut server);
+            a.save_file(&id, file("made", true), 2).unwrap();
+            sync(&mut a, &mut server);
+            a.delete_binned_file(&id, 3).unwrap();
+            sync(&mut a, &mut server);
+            assert!(server.items[id.as_str()].deleted);
+
+            // Changed here as often as there, and once more.
+            for (later, name) in ["one", "two", "three"].into_iter().enumerate() {
+                b.save_file(&id, file(name, false), 4 + later as i64).unwrap();
+            }
+            sync(&mut b, &mut server);
+            assert!(b.get(&id).is_none() && b.files().is_empty(), "lost: {lost}");
+            assert_eq!(b.unsent(), 0);
+            assert!(server.items[id.as_str()].deleted);
+            sync(&mut a, &mut server);
+            assert!(a.files().is_empty());
+            // Nothing of it is under a version this device knows the server
+            // to have: all of its data is put down to be removed.
+            assert_eq!(b.file_removals(), [id.as_str()]);
+            assert_eq!(b.file_removal_chunks(&id, &[]), manifest.chunks);
+        }
+    }
+
+    // One device deletes a file for good, and the server has the deletion.
+    // Another, which has not heard, takes the file out of the bin, or
+    // renames it. An edit beats a deletion: that one would bring the file
+    // back on every device, when its data is removed from the server, or
+    // about to be.
+    #[test]
+    fn a_file_deleted_for_good_is_not_brought_back_by_a_device_that_had_not_heard() {
+        use crate::replica::testing::MemoryServer;
+        fn sync(replica: &mut Replica, server: &mut MemoryServer) {
+            loop {
+                let request = replica.begin_sync().unwrap();
+                if !replica.finish_sync(&server.sync(&request)).unwrap().more {
+                    return;
+                }
+            }
+        }
+        let data = |fill: u8| {
+            let mut manifest = Manifest::new(1000, String::new()).unwrap();
+            manifest.push(&[fill; 1000]).unwrap();
+            manifest
+        };
+        let file = |name: &str, binned: bool, data: &Manifest| {
+            let mut fields = json!({ "name": name, "folder": false, "parent": "", "data": data });
+            if binned {
+                fields["trashed"] = json!(1);
+            }
+            fields.as_object().unwrap().clone()
+        };
+        let name = |replica: &Replica, id: &str| replica.get(id).map(|entry| entry.content.fields["name"].clone());
+        let (mut server, mut a, mut b) = (MemoryServer::default(), Replica::new([1; 32]), Replica::new([1; 32]));
+        let first = data(1);
+        let restored = a.save_file("", file("restored", true, &first), 1).unwrap();
+        let renamed = a.save_file("", file("renamed", true, &first), 1).unwrap();
+        let replaced = a.save_file("", file("replaced", true, &first), 1).unwrap();
+        let earlier = a.save_file("", file("earlier", true, &first), 1).unwrap();
+        let dir = |binned: bool| {
+            let mut fields = json!({ "name": "dir", "folder": true, "parent": "" });
+            if binned {
+                fields["trashed"] = json!(1);
+            }
+            fields.as_object().unwrap().clone()
+        };
+        let folder = a.save_file("", dir(true), 1).unwrap();
+        sync(&mut a, &mut server);
+        sync(&mut b, &mut server);
+
+        // The deletions are on the server before the other device's edits.
+        for id in [&restored, &renamed, &replaced, &folder] {
+            a.delete_binned_file(id, 2).unwrap();
+        }
+        sync(&mut a, &mut server);
+        let second = data(2);
+        b.save_file(&restored, file("restored", false, &first), 3).unwrap();
+        b.save_file(&renamed, file("another name", true, &first), 3).unwrap();
+        b.save_file(&replaced, file("replaced", true, &second), 3).unwrap();
+        b.save_file(&folder, dir(false), 3).unwrap();
+        assert_eq!(b.unsent(), 4);
+        sync(&mut b, &mut server);
+        // The files stay deleted, here and there, and nothing waits to go.
+        for id in [&restored, &renamed, &replaced] {
+            assert_eq!(name(&b, id), None);
+            assert!(server.items[id.as_str()].deleted);
+        }
+        assert_eq!(b.unsent(), 0);
+        sync(&mut a, &mut server);
+        assert_eq!(a.files().len(), b.files().len());
+        // A folder keeps no data: it is back, as a note would be.
+        assert_eq!((name(&a, &folder), name(&b, &folder)), (Some(json!("dir")), Some(json!("dir"))));
+        // The content put in a file's place there never reached the
+        // server: its chunks are that device's to have removed.
+        assert_eq!(b.file_removals(), [replaced.as_str()]);
+        assert_eq!(b.file_removal_chunks(&replaced, &[]), second.chunks);
+
+        // An edit that reaches the server before the deletion wins as
+        // before: the file is back, with its data.
+        b.save_file(&earlier, file("earlier", false, &first), 4).unwrap();
+        sync(&mut b, &mut server);
+        a.delete_binned_file(&earlier, 5).unwrap();
+        sync(&mut a, &mut server);
+        assert_eq!((name(&a, &earlier), a.unsent()), (Some(json!("earlier")), 0));
+        assert!(!server.items[earlier.as_str()].deleted);
+        assert!(!a.file_removals().contains(&earlier));
+    }
     #[test]
     fn folder_bin_operations_preserve_independent_items_and_sync_deletions() {
         let mut r = Replica::new([1; 32]);
