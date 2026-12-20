@@ -54,6 +54,10 @@ struct MarkdownTextView: UIViewRepresentable {
         return pane
     }
 
+    static func dismantleUIView(_ pane: EditorPane, coordinator: Coordinator) {
+        coordinator.leave()
+    }
+
     func updateUIView(_ pane: EditorPane, context: Context) {
         let view = pane.text
         context.coordinator.changed = changed
@@ -85,6 +89,11 @@ struct MarkdownTextView: UIViewRepresentable {
         private var tickets = 0
         /// The ticket whose picture is going in now.
         private var landing: Int?
+        /// The pictures that arrived while a character was being composed,
+        /// in the order they came: they go in when that is done (`landArrived`).
+        private var arrived: [(picture: NotePicture, ticket: Int?)] = []
+        /// Whether `landArrived` is on its way.
+        private var landingSoon = false
         /// Whether `linkify` is at work, which moves the places itself.
         private var linking = false
         private weak var view: UITextView?
@@ -189,6 +198,7 @@ struct MarkdownTextView: UIViewRepresentable {
 
         func textViewDidEndEditing(_ view: UITextView) {
             updateBar()
+            arrivedSoon()
         }
 
         /// A replace from the find bar changes the text without the view
@@ -388,10 +398,12 @@ struct MarkdownTextView: UIViewRepresentable {
                 if saved != text { show(saved) }
             }
             restyle()
+            arrivedSoon()
         }
 
         func textViewDidChangeSelection(_ view: UITextView) {
             updateBar()
+            arrivedSoon()
         }
 
         func textView(_ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
@@ -575,28 +587,74 @@ struct MarkdownTextView: UIViewRepresentable {
             return tickets
         }
 
-        /// Puts Markdown where its ticket's place is by now, or at the cursor
-        /// without one: a picture that was added. The cursor stays where it
-        /// is, and goes after the picture only when it was at that place.
+        /// Puts a picture that was added, given as its Markdown, where its
+        /// ticket's place is by now, or at the cursor without one. The
+        /// cursor stays where it is, and goes after the picture only when
+        /// it was at that place. False without an editor, and for what is
+        /// no picture.
+        ///
+        /// Always by `pictureStep`, never as text that is turned into the
+        /// picture afterwards, which would forget all that could be undone
+        /// (`linkify`). While a character is being composed the text is not
+        /// to be changed under it, so a picture that arrives then waits for
+        /// that to be done; its place moves with the text meanwhile, like
+        /// that of one still on its way.
         private func insert(_ text: String, at ticket: Int?) -> Bool {
             guard let view else { return false }
-            let cursor = view.selectedRange.location
-            let at = min(ticket.flatMap { places[$0] } ?? NSMaxRange(view.selectedRange), view.textStorage.length)
             let marks = Self.marks(in: text)
-            landing = ticket
-            if view.markedTextRange == nil, marks.count == 1, marks[0].range.length == (text as NSString).length,
-               let picture = marks[0].mark as? NotePicture {
-                pictureStep(PictureStep(picture, at: at, ticket: ticket))
-                textViewDidChange(view)
-                view.scrollRangeToVisible(view.selectedRange)
+            guard marks.count == 1, marks[0].range.length == (text as NSString).length,
+                  let picture = marks[0].mark as? NotePicture else { return false }
+            if view.markedTextRange != nil || !arrived.isEmpty {
+                // Behind those that wait already: in the order they came.
+                arrived.append((picture: picture, ticket: ticket))
+                arrivedSoon()
             } else {
-                // While a character is being composed the view puts it in
-                // itself, as text first; the change that follows shows it
-                // as the picture.
-                edit(NSRange(location: at, length: 0), text, cursor: cursor >= at ? cursor + (text as NSString).length : cursor)
-                landing = nil
+                land(picture, at: ticket)
             }
             return true
+        }
+
+        /// Puts a picture in now, as a step of its own.
+        private func land(_ picture: NotePicture, at ticket: Int?) {
+            guard let view else { return }
+            let at = min(ticket.flatMap { places[$0] } ?? NSMaxRange(view.selectedRange), view.textStorage.length)
+            pictureStep(PictureStep(picture, at: at, ticket: ticket))
+            textViewDidChange(view)
+            view.scrollRangeToVisible(view.selectedRange)
+        }
+
+        /// Sees to it that the pictures that wait for a character to be
+        /// composed go in once that is done: asked whenever the text or the
+        /// cursor changed, and when the keyboard went. In a later turn of
+        /// the main thread, so that the picture is a step to undo apart
+        /// from the typing that ended the composing.
+        private func arrivedSoon() {
+            guard !landingSoon, !arrived.isEmpty, let view, view.markedTextRange == nil else { return }
+            landingSoon = true
+            DispatchQueue.main.async { [weak self] in self?.landArrived() }
+        }
+
+        /// Puts in the first picture that waits, unless a character is
+        /// being composed again. The change it makes asks for the next
+        /// (`textViewDidChange`): one in a turn, each a step of its own.
+        private func landArrived() {
+            landingSoon = false
+            guard let view, view.markedTextRange == nil, !arrived.isEmpty else { return }
+            let next = arrived.removeFirst()
+            land(next.picture, at: next.ticket)
+        }
+
+        /// The editor is going away, with the note closed. Pictures that
+        /// still wait for a character to be composed go in now, so that
+        /// none is missing from the text without a word: what was being
+        /// composed is taken as it stands, as it is when the keyboard goes.
+        func leave() {
+            guard let view, !arrived.isEmpty else { return }
+            view.unmarkText()
+            guard view.markedTextRange == nil else { return }
+            let waiting = arrived
+            arrived = []
+            for next in waiting { land(next.picture, at: next.ticket) }
         }
 
         /// Adds a picture to the text, or takes it out again: a step of its

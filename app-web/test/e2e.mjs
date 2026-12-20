@@ -439,9 +439,13 @@ try {
   assert.ok(pictured.startsWith(unpictured))
   assert.match(pictured.slice(unpictured.length), /^!\[shot \(1\)\.png\]\(mysync-file:[0-9a-f-]{36}\)$/)
   if (shots) await a.page.screenshot({ path: join(shots, '10b-picture.png') })
+  // The file chooser is asked for before the menu is typed, not just
+  // before Enter. The browser hands one over only once it was told to, and
+  // the telling is not waited for: on a busy machine Enter got there first,
+  // the chooser opened where nobody saw it, and this waited in vain.
+  const choosing = a.page.waitForEvent('filechooser')
   await a.page.keyboard.type(' /pic')
   await offered(a.page, 'Picture')
-  const choosing = a.page.waitForEvent('filechooser')
   await a.page.keyboard.press('Enter')
   await (await choosing).setFiles({ name: 'dot.png', mimeType: 'image/png', buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64') })
   await eventually(async () => assert.deepEqual(await pictureWidths(a.page), [40, 1]), 'the chosen picture is shown')
