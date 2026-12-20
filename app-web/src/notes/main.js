@@ -1,4 +1,4 @@
-import { attachments } from '../attachments.js'
+import { attachments, tidyAttachments } from '../attachments.js'
 import { read_backup } from '../core/mysync_core.js'
 import { createAccount, signIn } from '../account.js'
 import { formDialog as dialogIn, signInForm } from '../account-forms.js'
@@ -699,6 +699,7 @@ async function openNotes(session) {
   show(shell)
   select(null)
   applySettings()
+  tidyAttachments(notes)
   notes.start()
   // For tests and for debugging in the console.
   window.mysync = { notes, editor }

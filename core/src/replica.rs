@@ -259,8 +259,10 @@ pub struct Replica {
     removals_put_off: BTreeSet<String>,
     /// Uploads under way: what they have sent is listed in `removals` in
     /// case they never finish, and is not to be removed while they run;
-    /// see `files`. Not kept: one that the app was closed on has stopped.
-    uploads: BTreeSet<String>,
+    /// see `files`. With each, how many lists it has filled so far: a long
+    /// one is written down in several. Not kept: one that the app was
+    /// closed on has stopped.
+    uploads: BTreeMap<String, usize>,
     /// Items that were here and that the server has as deleted: it took
     /// this device's deletion, or handed out another's. Not kept. An item
     /// that is merely not here proves nothing: it may not be fetched yet.
@@ -307,7 +309,7 @@ impl Replica {
             removals: BTreeMap::new(),
             removals_touched: BTreeSet::new(),
             removals_put_off: BTreeSet::new(),
-            uploads: BTreeSet::new(),
+            uploads: BTreeMap::new(),
             seen_deleted: BTreeSet::new(),
             pending: None,
             fetching: false,
@@ -409,6 +411,26 @@ impl Replica {
             };
             ops.push(PersistOp { key, value });
         }
+        ops.extend(self.drain_removals()?);
+        if std::mem::take(&mut self.meta_touched) {
+            let plain =
+                serde_json::to_vec(&Meta { cursor: self.cursor, epoch: self.epoch.clone() }).map_err(invalid)?;
+            let value = Some(crypto::seal_text(&self.key, META_KEY.as_bytes(), &plain)?);
+            ops.push(PersistOp { key: META_KEY.into(), value });
+        }
+        Ok(ops)
+    }
+
+    /// Those of [`Replica::drain_persist`]'s records that say which chunks
+    /// the server is still to remove, since the last call of either, and
+    /// none of the others. For a program that stores no copy of the account
+    /// and works on one in memory, as the iOS Files extension does: what
+    /// its uploads have sent is all it has to remember, and it must, as an
+    /// upload it is stopped on leaves chunks that nothing else names (see
+    /// `files`). A replica made from these records alone knows, once it has
+    /// synced, which of them are left to remove.
+    pub fn drain_removals(&mut self) -> Result<Vec<PersistOp>> {
+        let mut ops = Vec::new();
         for id in std::mem::take(&mut self.removals_touched) {
             let key = format!("{REMOVAL_PREFIX}{id}");
             let value = match self.removals.get(&id) {
@@ -419,12 +441,6 @@ impl Replica {
                 None => None,
             };
             ops.push(PersistOp { key, value });
-        }
-        if std::mem::take(&mut self.meta_touched) {
-            let plain =
-                serde_json::to_vec(&Meta { cursor: self.cursor, epoch: self.epoch.clone() }).map_err(invalid)?;
-            let value = Some(crypto::seal_text(&self.key, META_KEY.as_bytes(), &plain)?);
-            ops.push(PersistOp { key: META_KEY.into(), value });
         }
         Ok(ops)
     }
@@ -502,18 +518,19 @@ impl Replica {
         self.seen_deleted.contains(id) && !self.entries.contains_key(id)
     }
 
-    /// Whether an upload is under way under this name: see `files`.
-    pub(crate) fn uploading(&self, id: &str) -> bool {
-        self.uploads.contains(id)
+    /// How many lists an upload under way under this name has filled so
+    /// far; nothing when none is under way: see `files`.
+    pub(crate) fn uploading(&self, id: &str) -> Option<usize> {
+        self.uploads.get(id).copied()
     }
 
-    /// Notes that an upload is under way, or that it has stopped.
-    pub(crate) fn set_uploading(&mut self, id: &str, on: bool) {
-        if on {
-            self.uploads.insert(id.into());
-        } else {
-            self.uploads.remove(id);
-        }
+    /// Notes that an upload is under way, with how many lists it has
+    /// filled, or with `None` that it has stopped.
+    pub(crate) fn set_uploading(&mut self, id: &str, filled: Option<usize>) {
+        match filled {
+            Some(filled) => self.uploads.insert(id.into(), filled),
+            None => self.uploads.remove(id),
+        };
     }
 
     /// The files deleted for good whose chunks the server may still have.

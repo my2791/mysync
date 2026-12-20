@@ -1,4 +1,4 @@
-import { attachments } from '../attachments.js'
+import { attachments, tidyAttachments } from '../attachments.js'
 import { signIn } from '../account.js'
 import { signInForm } from '../account-forms.js'
 import { h } from '../dom.js'
@@ -452,6 +452,7 @@ async function openTasks(session) {
 
   show(shell)
   render()
+  tidyAttachments(tasks)
   tasks.start()
   // For tests and for debugging in the console.
   window.mytasks = { tasks }

@@ -52,6 +52,9 @@ export class Files {
   // chunks, which only a device can read. Ask once it has the deletion: an
   // edit made on another device wins over a deletion, and keeps the data.
   async removeDeleted() {
+    // Asked while it is at it, it goes once more after: what came since, a
+    // sync or an upload that stopped, is not in what it set out to do.
+    if (this.removing) this.removeAgain = true
     if (this.removing || this.stopped || Date.now() < (this.removeAfter ?? 0)) return
     this.removing = true
     try {
@@ -80,7 +83,26 @@ export class Files {
     } finally {
       this.removing = false
       if (!this.stopped) this.model.persist()
+      if (this.removeAgain) {
+        this.removeAgain = false
+        this.removeDeleted()
+      }
     }
+  }
+
+  // For when the server answered a sync and would not take it, as it does
+  // when the account is full. What an upload that stopped left there may be
+  // what fills it, and nothing here syncs until that is gone: so the server
+  // is asked now, and not only after a sync that worked. What then has room
+  // is sent again at once.
+  async reclaimAfterRefusal() {
+    if (this.stopped) return
+    // The server answers again: a try that found it unreachable is no reason to wait.
+    if (Number.isFinite(this.removeAfter)) this.removeAfter = 0
+    const waiting = () => JSON.parse(this.replica.file_removals()).length
+    const before = waiting()
+    await this.removeDeleted()
+    if (!this.stopped && waiting() < before && this.replica.unsent() > 0) this.model.syncSoon(0)
   }
 
   history(id) {
@@ -109,20 +131,46 @@ export class Files {
   }
 
   async upload(file, parent, previous, progress, links = []) {
+    if (this.stopped) throw Error('Session ended')
     if (previous?.dirty) throw Error('Sync the current version before replacing it.')
     if (file.size > 256 * 1024 ** 3) throw Error('The limit is 256 GiB per file.')
     const upload = new FileUpload(BigInt(file.size), file.type)
+    // The chunks are sent before there is a file to name them. One that is
+    // sent is written down first, and stored: chunks that end up with no
+    // file (the server is full, the connection drops, the file changed
+    // meanwhile, the page is closed) are on the server all the same, and
+    // it is asked to remove them. The core keeps what is stored for a
+    // chunk small, however large the file: see `begin_upload` there.
+    let sending
+    let kept = false
     try {
+      sending = core(() => this.replica.begin_upload())
       for (let offset = 0; offset < file.size; offset += chunk) {
         const bytes = await file.slice(offset, offset + chunk).arrayBuffer()
         const sealed = upload.push(new Uint8Array(bytes))
+        if (this.stopped) throw Error('Session ended')
+        core(() => this.replica.upload_sends(sending, upload.last_hash()))
+        // Not sent unless that is stored: a chunk the server took and this
+        // browser has no record of could never be asked to be removed.
+        if (!(await this.model.persist()))
+          throw Error((this.model.storageProblem || 'Changes cannot be saved in this browser.') + ' A file is not sent while that is so.')
         await this.request(upload.last_hash(), sealed)
         progress(Math.min(offset + chunk, file.size))
       }
       const data = JSON.parse(upload.manifest())
-      return this.save(previous, previous ? { data } : { name: file.name, parent, folder: false, data, links })
+      const saved = this.save(previous, previous ? { data } : { name: file.name, parent, folder: false, data, links })
+      kept = true
+      return saved
     } finally {
       upload.free()
+      if (sending) {
+        this.replica.end_upload(sending, kept)
+        if (!this.stopped) {
+          this.model.persist()
+          // Asked at once where the server can be: what it kept of this counts toward the account's limit.
+          if (!kept) this.removeDeleted()
+        }
+      }
     }
   }
 

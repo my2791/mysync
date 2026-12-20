@@ -2507,6 +2507,16 @@ impl Replica {
         Ok(ops.into_iter().map(|op| StorageChange { key: op.key, value: op.value }).collect())
     }
 
+    /// Those of `drain_persist`'s records that say which chunks the server
+    /// is still to remove, and none of the others: for an extension that
+    /// stores no copy of the account, and has only what its uploads have
+    /// sent to remember. A replica made from them alone knows, once it has
+    /// synced, which are left to remove (`file_removals`).
+    pub fn drain_removals(&self) -> Result<Vec<StorageChange>> {
+        let ops = lock(&self.0).drain_removals()?;
+        Ok(ops.into_iter().map(|op| StorageChange { key: op.key, value: op.value }).collect())
+    }
+
     /// Every note that is not in the bin, the most recently changed first.
     pub fn notes(&self) -> Vec<Note> {
         all(lock(&self.0).notes())

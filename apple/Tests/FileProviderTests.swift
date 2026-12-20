@@ -1,5 +1,8 @@
 import Foundation
 import MysyncCore
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// Exercises the same create/sync/download path as the iOS provider, without
 /// an Apple ID. Use a disposable registration-enabled server with object storage.
@@ -120,6 +123,9 @@ struct FileProviderTests {
             precondition(delivered == 4 * 1024 * 1024)
         }
 
+        try await checkStoppedUpload(server: server, info: other.info, parent: inner.id,
+                                     bytes: fixtures["large.bin"] ?? Data())
+
         let locked = Transaction(info: other.info, replica: other.replica) { throw URLError(.userAuthenticationRequired) }
         do {
             _ = try await locked.sync()
@@ -141,6 +147,84 @@ struct FileProviderTests {
             _ = try await Transaction(info: offline, replica: other.replica) { offline }.sync()
             fatalError("Returned stale data as a successful sync")
         } catch URLError.cannotConnectToHost { }
-        print("Nested copy, byte comparison, collision, short source, interrupted transfer, lock and offline checks passed.")
+        print("Nested copy, byte comparison, collision, short source, interrupted transfer, stopped upload, lock and offline checks passed.")
+    }
+
+    /// An upload that stops half way leaves nothing on the server: what it
+    /// sent is written down before it goes, and the extension, started
+    /// again with nothing but that, has the server remove it. `bytes` is a
+    /// file of two chunks.
+    static func checkStoppedUpload(server: String, info: SessionInfo, parent: String, bytes: Data) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            try? FileManager.default.removeItem(at: source)
+        }
+        try bytes.write(to: source)
+        let journal = UploadJournal(folder: folder)
+        func stored(_ hash: String) async throws -> Bool {
+            guard let url = URL(string: server + "/v1/objects/" + hash) else { fatalError("Bad object address") }
+            var request = URLRequest(url: url)
+            request.setValue("Bearer " + info.token, forHTTPHeaderField: "Authorization")
+            let (_, response) = try await credentialData(for: request)
+            return (response as? HTTPURLResponse)?.statusCode == 200
+        }
+
+        // One that goes through leaves nothing written down.
+        let whole = Transaction(info: info, replica: try Replica(masterKey: info.masterKey, records: []), journal: journal) { info }
+        let kept = try await whole.create(name: "kept.bin", parent: parent, folder: false, url: source,
+                                          size: Int64(bytes.count), tree: whole.sync())
+        precondition(journal.all().isEmpty && whole.replica.fileRemovals().isEmpty)
+
+        // The first chunk is sent. From the second on, which is written down
+        // and then asks whether it may go, the device is locked: the third
+        // time that is asked while something is written down.
+        var asked = 0
+        let stopped = Transaction(info: info, replica: try Replica(masterKey: info.masterKey, records: []), journal: journal) {
+            if !journal.all().isEmpty { asked += 1 }
+            guard asked < 3 else { throw URLError(.userAuthenticationRequired) }
+            return info
+        }
+        do {
+            _ = try await stopped.create(name: "stopped.bin", parent: parent, folder: false, url: source,
+                                         size: Int64(bytes.count), tree: stopped.sync())
+            fatalError("Reported an upload that stopped as done")
+        } catch URLError.userAuthenticationRequired { }
+        // Locked, it cannot ask the server for anything: what it wrote down stays.
+        await stopped.tidy()
+        precondition(journal.all().count == 1)
+
+        // The extension is started again, with what is written down and
+        // what a sync brings. The list names both chunks, the server has one.
+        let again = Transaction(info: info, replica: try Replica(masterKey: info.masterKey, records: journal.all()), journal: journal) { info }
+        let tree = try await again.sync()
+        precondition(tree.records[kept.id] != nil && !tree.records.values.contains { $0.fields.name == "stopped.bin" })
+        let lists = again.replica.fileRemovals()
+        precondition(lists.count == 1)
+        let session = Session(info: info)
+        let history = try await sendHistory(session, id: lists[0])
+        let requests = try session.fileRemovalRequests(replica: again.replica, id: lists[0], history: history)
+        guard requests.count == 1, let body = requests[0].body,
+              let named = try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any],
+              let digests = named["digests"] as? [String], digests.count == 2 else {
+            fatalError("The stopped upload's chunks are not named")
+        }
+        var there = 0
+        for digest in digests {
+            if try await stored(digest) { there += 1 }
+        }
+        precondition(there == 1)
+        await again.tidy()
+        there = 0
+        for digest in digests {
+            if try await stored(digest) { there += 1 }
+        }
+        precondition(there == 0)
+        precondition(journal.all().isEmpty && again.replica.fileRemovals().isEmpty)
+        // The file that was kept still has all of its own.
+        var copy = Data()
+        try await again.download(kept) { copy.append($0) }
+        precondition(copy == bytes)
     }
 }

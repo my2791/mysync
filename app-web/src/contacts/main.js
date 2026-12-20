@@ -1,4 +1,4 @@
-import { attachments } from '../attachments.js'
+import { attachments, tidyAttachments } from '../attachments.js'
 import { signIn } from '../account.js'
 import { signInForm } from '../account-forms.js'
 import { h } from '../dom.js'
@@ -519,6 +519,7 @@ async function openContacts(session) {
 
   show(shell)
   select(null)
+  tidyAttachments(contacts)
   contacts.start()
   // For tests and for debugging in the console.
   window.mycontacts = { contacts }

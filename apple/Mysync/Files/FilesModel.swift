@@ -3,6 +3,12 @@ import Foundation
 import MysyncCore
 import UniformTypeIdentifiers
 
+/// Nothing of a file is sent while this device cannot store which chunks it sends.
+private struct NotStored: LocalizedError {
+    let reason: String
+    var errorDescription: String? { "Changes cannot be saved on this device (\(reason)), so the file was not sent." }
+}
+
 @MainActor
 final class FilesModel: SyncedModel {
     override var app: SyncedApp { .files }
@@ -92,7 +98,8 @@ final class FilesModel: SyncedModel {
     /// The server keeps a file's encrypted data until a device names the
     /// chunks, which only a device can read. It is asked once it has the
     /// deletion: an edit made on another device wins over a deletion, and
-    /// then the file keeps its data. The web apps' counterpart is
+    /// then the file keeps its data. What an upload that stopped has sent
+    /// goes the same way (`uploadFile`). The web apps' counterpart is
     /// `removeDeleted` in app-web/src/files/files.js.
     private func removeDeleted() {
         guard !removing, Date() >= removeAfter else { return }
@@ -103,6 +110,7 @@ final class FilesModel: SyncedModel {
         }
         removing = true
         let (replica, session) = (replica, session)
+        let waiting = ids.count
         Task {
             do {
                 for id in ids {
@@ -125,7 +133,21 @@ final class FilesModel: SyncedModel {
             }
             removing = false
             storeQuietly()
+            // Room was made on the server: what waited for it, as a file
+            // the account was too full to take, is sent again at once.
+            if replica.fileRemovals().count < waiting, replica.unsent() > 0 { syncSoon(after: 0) }
         }
+    }
+
+    /// The account may be full of what an upload that stopped left on the
+    /// server, and nothing here syncs until that is gone: so the server is
+    /// asked to remove it now, and not only after a sync that worked. Only
+    /// what uploads left behind is asked about while something is unsent
+    /// (the core sees to that); the files deleted for good wait as always.
+    override func syncRefused() {
+        // The server answers again: a try that found it unreachable is no reason to wait.
+        if removeAfter != .distantFuture { removeAfter = .distantPast }
+        removeDeleted()
     }
 
     override func refresh() {
@@ -233,7 +255,29 @@ final class FilesModel: SyncedModel {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         progress = 0
         let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        // The chunks are sent before there is a file to name them. One that
+        // is sent is written down first, and stored: chunks that end up
+        // with no file (the server is full, the connection drops, the name
+        // was taken meanwhile, the app is closed) are on the server all the
+        // same, and it is asked to remove them. The core keeps what is
+        // stored for a chunk small, however large the file.
+        let sending = try replica.beginUpload()
+        var kept = false
+        defer {
+            replica.endUpload(upload: sending, kept: kept)
+            storeQuietly()
+            // Asked at once where the server can be: what it kept of this counts toward the account's limit.
+            if !kept { removeDeleted() }
+        }
         let manifest = try await uploadEncryptedFile(url, mime: mime, send: { hash, sealed in
+            try self.replica.uploadSends(upload: sending, chunk: hash)
+            // Not sent unless that is stored: a chunk the server took and
+            // this device has no record of could never be asked to be removed.
+            do {
+                try self.storeOrThrow()
+            } catch {
+                throw NotStored(reason: words(error))
+            }
             _ = try await self.transfer(hash, body: sealed)
         }, progress: { self.report($0) })
         try Task.checkCancellation()
@@ -245,6 +289,7 @@ final class FilesModel: SyncedModel {
         }
         let data = try JSONSerialization.jsonObject(with: Data(manifest.utf8))
         _ = try write("", ["folder": false, "parent": parent, "name": url.lastPathComponent, "data": data])
+        kept = true
     }
 
     private func destination(_ parent: String, _ name: String) -> FolderImport.Destination {

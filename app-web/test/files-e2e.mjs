@@ -340,6 +340,85 @@ try {
   await click('Expand Receipts')
   await click('Expand 2026')
   await page.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).waitFor()
+
+  // An upload that stops half way leaves nothing on the server: what it
+  // sent is removed again, at once where the page is still there, and after
+  // the next sync where the page was closed on it.
+  const base = chunks()
+  const twoChunks = Buffer.alloc(4194310,66)
+  // What a backup holds on to is not removed while this runs: see `held`.
+  const left = async extra => stored(held ? chunks() : base + extra)
+  let posted = 0, refused = true
+  // The first chunk of an upload is taken. The second is refused, as when
+  // the account is full, or gets no answer at all.
+  const second = route => {
+    if (route.request().method() !== 'POST' || ++posted < 2) return route.continue()
+    if (refused) return route.fulfill({status:507, headers:{'access-control-allow-origin':'*'}, body:''})
+  }
+  const send = async (button, name) => {
+    posted = 0
+    const picker = page.waitForEvent('filechooser')
+    await button.click()
+    await (await picker).setFiles({name, mimeType:'application/octet-stream', buffer:twoChunks})
+  }
+  const sent = async () => {
+    for (let i = 0; posted < 2 && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(posted, 2)
+  }
+  const reopen = async () => {
+    const leave = dialog => dialog.accept()
+    page.on('dialog', leave)
+    await page.reload()
+    page.off('dialog', leave)
+    await page.unroute('**/v1/objects/*', second)
+  }
+  const full = 'File storage unavailable or damaged (HTTP 507).'
+  const uploadButton = page.getByRole('button',{name:'Upload',exact:true}).first()
+  await page.route('**/v1/objects/*', second)
+  await send(uploadButton, 'full.bin')
+  await page.locator('.toast',{hasText:'Upload stopped after 0 files. full.bin · ' + full}).waitFor()
+  assert.equal(posted, 2)
+  await left(0)
+  // The same for a new version of a file, which keeps the version it has.
+  await page.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).click()
+  await click('Details')
+  await send(page.getByRole('button',{name:'Upload new version',exact:true}), 'newer.bin')
+  await page.locator('.toast',{hasText:'Upload stopped after 0 files. newer.bin · ' + full}).waitFor()
+  await left(0)
+  await download(original)
+  // The page is closed on an upload. While it runs, nothing of it is removed.
+  refused = false
+  let had = chunks()
+  await send(uploadButton, 'closed.bin')
+  await sent()
+  await stored(had + 1)
+  await page.locator('.sidebar .status').click()
+  await new Promise(resolve => setTimeout(resolve, 500))
+  assert.equal(chunks(), had + 1)
+  await reopen()
+  await page.locator('.shell > .sidebar .file-tree').waitFor()
+  await left(0)
+  assert.equal(await page.getByText(/^(full|newer|closed)\.bin$/).count(), 0)
+
+  // An app that attaches a file sends it itself, and its records are its
+  // own: it is that app that has the server remove what it sent.
+  await page.getByRole('link',{name:'Notes',exact:true}).click()
+  await page.getByRole('button',{name:'New note'}).first().click()
+  await click('Attachments')
+  const attach = picker.getByRole('button',{name:'Upload'})
+  refused = true
+  await page.route('**/v1/objects/*', second)
+  await send(attach, 'full.bin')
+  await picker.getByText(full,{exact:true}).waitFor()
+  await left(0)
+  refused = false
+  had = chunks()
+  await send(attach, 'closed.bin')
+  await sent()
+  await stored(had + 1)
+  await reopen()
+  await page.getByRole('button',{name:'New note'}).first().waitFor()
+  await left(0)
   console.log('myfiles e2e passed')
 } finally {
   await browser.close()

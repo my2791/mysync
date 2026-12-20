@@ -31,7 +31,11 @@ struct FileTransfer {
         return data
     }
 
-    func upload(_ url: URL, name: String, expectedSize: Int64? = nil) async throws -> Any {
+    /// `sending` is told each chunk's digest before the chunk goes: the
+    /// server keeps what it is sent until a device asks otherwise, so the
+    /// caller writes the digest down, and stores it, first (`Transaction.create`).
+    func upload(_ url: URL, name: String, expectedSize: Int64? = nil,
+                sending: (String) throws -> Void = { _ in }) async throws -> Any {
         _ = try authorize()
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
@@ -57,6 +61,7 @@ struct FileTransfer {
             }
             let sealed = try upload.push(bytes: bytes)
             guard let hash = upload.lastHash() else { throw URLError(.cannotDecodeContentData) }
+            try sending(hash)
             _ = try await transfer(hash, body: sealed)
             sent += UInt64(count)
         }

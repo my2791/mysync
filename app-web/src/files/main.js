@@ -498,6 +498,8 @@ async function openFiles(session) {
   model.addEventListener('status', pending)
   model.addEventListener('synced', changed)
   model.addEventListener('synced', event => { if (!event.detail?.more) library.removeDeleted() })
+  // The account may be full of what an upload that stopped left there: see `reclaimAfterRefusal`.
+  model.addEventListener('refused', () => library.reclaimAfterRefusal())
   model.addEventListener('fetching', render)
   model.addEventListener('signedout', async () => { await close(); leaveSignedOut(app, session) })
   window.addEventListener('beforeunload', event => { if (busy) event.preventDefault() })
