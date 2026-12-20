@@ -17,9 +17,7 @@ const order = new Intl.Collator(undefined, { numeric: true })
  * (notes/images.js).
  */
 export function tidyAttachments(model) {
-  const library = Files.of(model)
-  model.addEventListener('synced', event => { if (!event.detail?.more) library.removeDeleted() })
-  model.addEventListener('refused', () => library.reclaimAfterRefusal())
+  Files.of(model).tidy()
 }
 
 // Store links on the file so an edit to a task, contact or note cannot erase them.

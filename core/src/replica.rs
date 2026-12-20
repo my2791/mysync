@@ -368,6 +368,14 @@ impl Replica {
         Ok(())
     }
 
+    /// The list a stored record holds of chunks the server is to remove,
+    /// with the name it goes by; `None` for a record of another kind.
+    pub(crate) fn read_removal(&self, name: &str, value: &str) -> Result<Option<(String, Vec<String>)>> {
+        let Some(id) = name.strip_prefix(REMOVAL_PREFIX) else { return Ok(None) };
+        let plain = crypto::open_text(&self.key, name.as_bytes(), value)?;
+        Ok(Some((id.to_string(), serde_json::from_slice(&plain).map_err(invalid)?)))
+    }
+
     /// Takes in what another program of the same app stored beside this
     /// replica's own records while it was running: on an iPhone, the passkey
     /// the vault's AutoFill extension made while the app was open behind it.

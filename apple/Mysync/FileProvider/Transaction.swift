@@ -71,6 +71,9 @@ struct Transaction {
         _ = try authorize()
         let patch = try JSONSerialization.data(withJSONObject: fields)
         let id = try replica.saveFile(id: "", patch: String(decoding: patch, as: UTF8.self), now: now())
+        // Before the server is asked to take the file: its answer may be
+        // lost, and what is listed of the upload is then that file's data.
+        if let upload { try journal?.note(upload: upload, file: id) }
         let confirmed = try await sync()
         guard let item = confirmed.records[id], !item.dirty,
               item.fields.name == name, item.fields.parent == parent,
@@ -79,16 +82,46 @@ struct Transaction {
         return item
     }
 
-    /// Has the server remove what uploads that stopped have sent, some
-    /// lists at a time. Only right after `sync()`, which leaves this
-    /// replica as the server has the account: then a chunk that no file
-    /// here names is one that no file names. Where the account has changed
-    /// since, the server keeps everything and a list waits for the next time.
+    /// The lists of what uploads that stopped have sent, which the server
+    /// can be asked about now.
+    private func waiting() -> [String] {
+        replica.fileRemovals().filter { !UploadJournal.isRunning(list: $0) }
+    }
+
+    /// Whether the server has the file, or ever had it: a version of it,
+    /// or its deletion.
+    private func taken(_ file: String, by session: Session) async throws -> Bool {
+        let history = try await sendHistory(session, id: file)
+        guard let page = try JSONSerialization.jsonObject(with: Data(history.body.utf8)) as? [String: Any],
+              let revisions = page["revisions"] as? [Any] else { throw URLError(.cannotParseResponse) }
+        return !revisions.isEmpty
+    }
+
+    /// Has the server remove what uploads that stopped have sent, list
+    /// after list, up to the first that it keeps. Only right after
+    /// `sync()`, which leaves this replica as the server has the account:
+    /// then a chunk that no file here names is one that no file names now.
+    /// Where the account has changed since, the server keeps everything
+    /// (409) and the list waits for the next sync.
+    ///
+    /// An upload that was made into a file is another matter. The server
+    /// may have taken that file and the answer got lost, and the file may
+    /// have another version since: its first is then in the server's
+    /// history and in no replica, and its chunks are the ones listed. So
+    /// where the server knows the file at all, the list is forgotten and
+    /// nothing is removed: those chunks go with the file, when it is
+    /// deleted for good.
     func reclaim() async throws {
         let session = Session(info: info)
         defer { try? journal?.save(replica) }
-        for id in replica.fileRemovals().filter({ !UploadJournal.isRunning(list: $0) }).prefix(16) {
+        var asked = Set<String>()
+        while let id = waiting().first(where: { !asked.contains($0) }) {
+            asked.insert(id)
             _ = try authorize()
+            if let file = journal?.file(of: id), try await taken(file, by: session) {
+                replica.endUpload(upload: UploadJournal.upload(of: id), kept: true)
+                continue
+            }
             let history = try await sendHistory(session, id: id)
             var answers: [MysyncCore.Response] = []
             for request in try session.fileRemovalRequests(replica: replica, id: id, history: history) {
@@ -99,17 +132,48 @@ struct Transaction {
             }
             // A server from before it could remove data: nothing to ask it for now.
             if try !session.finishFileRemoval(replica: replica, id: id, responses: answers) { break }
+            // Kept, because the account has changed: the next sync shows how.
+            if replica.fileRemovals().contains(id) { break }
         }
     }
 
-    /// For when a request is over, however it ended: what an upload of it
-    /// or of an earlier one left on the server is removed, where the
-    /// server can be reached. Not while something here is unsent: this
-    /// replica is then dropped, and what it would send with it.
-    func tidy() async {
-        guard replica.unsent() == 0, !replica.fileRemovals().isEmpty else { return }
-        guard (try? await sync()) != nil else { return }
-        try? await reclaim()
+    /// For when a request is over: what an upload of it or of an earlier
+    /// one left on the server is removed, where the server can be reached,
+    /// and for as long as each round takes some of it away. What is then
+    /// still listed is asked about with the next request.
+    ///
+    /// Says whether this replica can serve another request. A sync that
+    /// was begun and got no answer leaves it unfit for the next one: such
+    /// a replica is not to be kept. Nothing is done while something here
+    /// is unsent, as after a file the server would not take: what it lists
+    /// is not what the server has (`afresh`).
+    @discardableResult
+    func tidy() async -> Bool {
+        guard replica.unsent() == 0 else { return true }
+        var left = waiting().count
+        while left > 0 {
+            guard (try? await sync()) != nil else { return false }
+            try? await reclaim()
+            let still = waiting().count
+            if still >= left { break }
+            left = still
+        }
+        return true
+    }
+
+    /// The same session over a replica made anew from what is written
+    /// down: for after a request that failed. Its own replica may hold a
+    /// file that never reached the server, and is dropped. This one has,
+    /// once it has synced, the account as the server has it, and what the
+    /// failed upload left there can be told from it at once, without
+    /// waiting for another request. `nil` where nothing is written down.
+    func afresh() -> Transaction? {
+        guard let journal else { return nil }
+        let records = journal.all()
+        guard !records.isEmpty, let replica = try? Replica(masterKey: info.masterKey, records: records) else {
+            return nil
+        }
+        return Transaction(info: info, replica: replica, journal: journal, authorize: authorize)
     }
 }
 

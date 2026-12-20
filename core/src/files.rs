@@ -6,7 +6,7 @@ use crate::{crypto, merge::Fields, Error, Replica, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub const CHUNK: usize = 4 * 1024 * 1024;
 pub const MAX: u64 = 256 * 1024 * 1024 * 1024;
@@ -336,6 +336,39 @@ impl Replica {
                 self.set_removal(&list, None);
             }
         }
+    }
+
+    /// Makes the lists of uploads here what is stored: `records` is
+    /// everything stored, read anew. For a program that shares its storage
+    /// with another that was at work on the account when this one read it,
+    /// as two tabs of a browser are. The other may have ended an upload
+    /// since, in a file that this replica has never seen: what this one
+    /// still lists of it is then that file's data, and must not be asked
+    /// to be removed. Or it sent more of one and stopped: then this one
+    /// lists too little. So call this once the other has stopped and all
+    /// it stored is stored, and ask the server to remove what an upload's
+    /// list names only after. The lists of uploads under way here are left
+    /// as they are. A record that cannot be read fails the whole, and
+    /// nothing is changed.
+    pub fn adopt_uploads<'a>(&mut self, records: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<()> {
+        let mut stored = BTreeMap::new();
+        for (name, value) in records {
+            if let Some((list, chunks)) = self.read_removal(name, value)?.filter(|(list, _)| is_upload(list)) {
+                stored.insert(list, chunks);
+            }
+        }
+        let here: Vec<String> = self.removals().keys().filter(|list| is_upload(list)).cloned().collect();
+        for list in here.iter().filter(|list| !stored.contains_key(*list)) {
+            if self.uploading(upload_of(list)).is_none() {
+                self.set_removal(list, None);
+            }
+        }
+        for (list, chunks) in stored {
+            if self.uploading(upload_of(&list)).is_none() {
+                self.set_removal(&list, Some(chunks));
+            }
+        }
+        Ok(())
     }
 
     /// The files deleted for good whose data the server can remove now: it
@@ -828,6 +861,64 @@ mod tests {
         again.file_removed(&done);
         let forgotten = again.drain_removals().unwrap();
         assert!(forgotten.len() == 2 && forgotten.iter().all(|op| op.value.is_none()));
+    }
+
+    // Two tabs of a browser on one account. The second read the records
+    // while the first was sending two files, and then took over. Its copy
+    // lists both uploads as ones that stopped. The first tab has made a
+    // file of one meanwhile, which the second has never seen and the
+    // server has not got yet, and has sent more of the other. What is
+    // stored says so, read again once the first tab has stopped.
+    #[test]
+    fn a_copy_read_too_early_takes_the_lists_of_uploads_from_what_is_stored() {
+        let key = [1; 32];
+        let mut disk: BTreeMap<String, String> = BTreeMap::new();
+        let store = |disk: &mut BTreeMap<String, String>, r: &mut Replica| {
+            for op in r.drain_persist().unwrap() {
+                match op.value {
+                    Some(value) => disk.insert(op.key, value),
+                    None => disk.remove(&op.key),
+                };
+            }
+        };
+        let mut first = Replica::new(key);
+        let (made, made_chunk) = data(b"made");
+        let kept = first.begin_upload().unwrap();
+        first.upload_sends(&kept, &made_chunk).unwrap();
+        let grown = first.begin_upload().unwrap();
+        let (early, late) = (digest(b"early"), digest(b"late"));
+        first.upload_sends(&grown, &early).unwrap();
+        store(&mut disk, &mut first);
+
+        let mut second = Replica::load(key, disk.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap();
+        first.save_file("", file(&made, false), 1).unwrap();
+        first.end_upload(&kept, true);
+        first.upload_sends(&grown, &late).unwrap();
+        first.end_upload(&grown, false);
+        store(&mut disk, &mut first);
+
+        // As it read them, the second would have the file's chunk removed.
+        let mut both = [kept.clone(), grown.clone()];
+        both.sort();
+        assert_eq!(second.file_removals(), both);
+        assert_eq!(second.file_removal_chunks(&kept, &[]), [made_chunk]);
+        // An upload of its own is under way, and stays as it is.
+        let mine = second.begin_upload().unwrap();
+        let own = digest(b"own");
+        second.upload_sends(&mine, &own).unwrap();
+
+        // A record that cannot be read changes nothing.
+        let unread = [(format!("removal:{grown}"), "not a record".to_string())];
+        assert!(second.adopt_uploads(unread.iter().map(|(k, v)| (k.as_str(), v.as_str()))).is_err());
+        assert_eq!(second.file_removals(), both);
+
+        second.adopt_uploads(disk.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap();
+        assert_eq!(second.file_removals(), std::slice::from_ref(&grown));
+        let mut left = [early, late];
+        left.sort();
+        assert_eq!(second.file_removal_chunks(&grown, &[]), left);
+        second.end_upload(&mine, false);
+        assert_eq!(second.file_removal_chunks(&mine, &[]), [own]);
     }
 
     #[test]

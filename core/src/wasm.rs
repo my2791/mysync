@@ -1097,6 +1097,16 @@ impl Replica {
         self.0.end_upload(upload, kept)
     }
 
+    /// Makes the lists of uploads here what is stored, for a tab that read
+    /// the records while another was still at work on them. `records_json`
+    /// is everything stored now, `[[key, value], ...]`, read once the other
+    /// tab has stopped and stored all it had. Before that, nothing an
+    /// upload's list names is asked to be removed.
+    pub fn adopt_uploads(&mut self, records_json: &str) -> JsResult<()> {
+        let records: Vec<(String, String)> = serde_json::from_str(records_json)?;
+        Ok(self.0.adopt_uploads(records.iter().map(|(k, v)| (k.as_str(), v.as_str())))?)
+    }
+
     /// Reads Open Library's answers to `book_lookup_requests`, a list in the
     /// order of the questions: `[{ title, authors, publisher, year, pages,
     /// isbn, language, genres, coverUrl, known }]`, `known` being the id of a book

@@ -43,7 +43,7 @@ const server = spawn(process.env.MYSYNC_BIN || join(root,'target/debug/mysync'),
 })
 const browser = await chromium.launch()
 try {
-  const page = await browser.newPage()
+  const page = await (await browser.newContext()).newPage()
   page.setDefaultTimeout(12000)
   page.on('pageerror', e => { throw e })
   // The sign-in form checks registration only once when the server field changes.
@@ -419,6 +419,33 @@ try {
   await reopen()
   await page.getByRole('button',{name:'New note'}).first().waitFor()
   await left(0)
+
+  // Another tab takes the account while a chunk of an upload is on its
+  // way. It has the server remove what that upload sent, but only once the
+  // first tab has stored all it knew of it, closed what it kept, and has
+  // its answer for that chunk: one that arrives after the server was asked
+  // would stay there for good.
+  await page.goto(site+'/files/')
+  await page.locator('.shell > .sidebar .file-tree').waitFor()
+  had = chunks()
+  let late
+  const slow = route => {
+    if (route.request().method() !== 'POST' || ++posted < 2) return route.continue()
+    late = route
+  }
+  await page.route('**/v1/objects/*', slow)
+  await send(uploadButton, 'taken.bin')
+  await sent()
+  await stored(had + 1)
+  const tab = await page.context().newPage()
+  await tab.goto(site+'/files/')
+  await tab.locator('.shell > .sidebar .file-tree').waitFor()
+  await page.getByText('opened in another tab').waitFor()
+  await new Promise(resolve => setTimeout(resolve, 1500))
+  assert.equal(chunks(), had + 1)
+  await late.continue()
+  await left(0)
+  assert.equal(await tab.getByText('taken.bin',{exact:true}).count(), 0)
   console.log('myfiles e2e passed')
 } finally {
   await browser.close()

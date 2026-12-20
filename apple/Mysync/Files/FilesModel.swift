@@ -101,7 +101,17 @@ final class FilesModel: SyncedModel {
     /// then the file keeps its data. What an upload that stopped has sent
     /// goes the same way (`uploadFile`). The web apps' counterpart is
     /// `removeDeleted` in app-web/src/files/files.js.
-    private func removeDeleted() {
+    ///
+    /// The server removes nothing for a device that has not seen all of
+    /// the account (409), which another device may have changed meanwhile.
+    /// After a sync that worked this device has; after one the server
+    /// refused because it is `full` it may not, and the sync that would
+    /// show it what changed is the very one refused, for what it carries.
+    /// So where the server was asked and what was left is still there,
+    /// what is new is fetched and nothing sent. The removal follows that
+    /// sync as it follows any (`synced`), and then what waits here is
+    /// sent. Notes does the same for its pictures (`removeLeftPictures`).
+    private func removeDeleted(full: Bool = false) {
         guard !removing, Date() >= removeAfter else { return }
         let ids = replica.fileRemovals()
         guard !ids.isEmpty else {
@@ -133,9 +143,15 @@ final class FilesModel: SyncedModel {
             }
             removing = false
             storeQuietly()
-            // Room was made on the server: what waited for it, as a file
-            // the account was too full to take, is sent again at once.
-            if replica.fileRemovals().count < waiting, replica.unsent() > 0 { syncSoon(after: 0) }
+            if replica.fileRemovals().count < waiting {
+                // Room was made on the server: what waited for it, as a file
+                // the account was too full to take, is sent again at once.
+                if replica.unsent() > 0 { syncSoon(after: 0) }
+            } else if full, Date() >= removeAfter {
+                // A sync that only fetches is not answered with `syncRefused`:
+                // nothing here asks for one a second time.
+                syncSoon(after: 0, fetching: true)
+            }
         }
     }
 
@@ -147,7 +163,7 @@ final class FilesModel: SyncedModel {
     override func syncRefused() {
         // The server answers again: a try that found it unreachable is no reason to wait.
         if removeAfter != .distantFuture { removeAfter = .distantPast }
-        removeDeleted()
+        removeDeleted(full: refusedWith == 507)
     }
 
     override func refresh() {

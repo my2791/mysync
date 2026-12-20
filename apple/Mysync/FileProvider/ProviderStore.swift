@@ -86,16 +86,19 @@ final class ProviderStore {
                     value = try await work(transaction, tree)
                     _ = try transaction.authorize()
                 } catch {
-                    // An upload that failed left chunks on the server.
-                    await transaction.tidy()
+                    // An upload that failed left chunks on the server, and
+                    // this replica may hold a file that never got there: it
+                    // is dropped. What is left is told from a new one.
+                    await transaction.afresh()?.tidy()
                     throw error
                 }
-                remember(transaction)
                 progress.completedUnitCount = 1
                 completion(.success(value))
                 // After the answer, which does not wait for it: what an
-                // upload that the extension was stopped on left there.
-                await transaction.tidy()
+                // upload that the extension was stopped on left there. A
+                // replica that a sync without an answer left half way is
+                // not kept for the next request.
+                if await transaction.tidy() { remember(transaction) }
             } catch {
                 completion(.failure(providerError(error)))
             }

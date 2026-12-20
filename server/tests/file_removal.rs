@@ -567,6 +567,96 @@ async fn a_device_that_is_behind_fetches_before_it_makes_room_for_what_waits() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+// A device gives up an upload while a chunk of it is still on its way to
+// where the chunks are kept: the app was started again, and what it wrote
+// down of that upload it now asks to have removed. The chunk is not the
+// account's yet, and will be a moment later. A removal that answered now
+// that all is gone would leave it there for good, with nothing on any
+// device to name it: so the device is told to ask again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_is_asked_again_while_the_chunk_is_still_arriving() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let dir = objects("arriving");
+    let (tools, remote) = (dir.join("tools"), dir.join("remote"));
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::create_dir_all(&remote).unwrap();
+    // A stand-in for rclone that keeps chunks in a folder. Its `rcat`
+    // takes the chunk, says that it has, and waits to be let go (half a
+    // minute at most) before the chunk is where it belongs.
+    let rclone = r#"#!/bin/sh
+path=${2#slow:}
+case $1 in
+cat) exec cat "$path" ;;
+rcat)
+    mkdir -p "${path%/*}" && cat > "$path.part" || exit 1
+    : > "${path%/*}.begun"
+    tries=0
+    while [ ! -e "${path%/*}.go" ] && [ $tries -lt 600 ]; do sleep 0.05; tries=$((tries + 1)); done
+    exec mv "$path.part" "$path" ;;
+delete)
+    while read -r name || [ -n "$name" ]; do rm -f "$path/$name"; done ;;
+*) exit 1 ;;
+esac
+"#;
+    std::fs::write(tools.join("rclone"), rclone).unwrap();
+    std::fs::set_permissions(tools.join("rclone"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut with_tools = vec![tools.clone()];
+    with_tools.extend(std::env::split_paths(&path));
+    std::env::set_var("PATH", std::env::join_paths(with_tools).unwrap());
+    std::env::remove_var("MYSYNC_OBJECTS");
+    std::env::set_var("MYSYNC_OBJECTS_REMOTE", format!("slow:{}", remote.display()));
+
+    let store = Arc::new(Store::in_memory(Registration::Open).unwrap().with_storage_limits(LIMITS).unwrap());
+    let (ann, token) = account(&store, "ann");
+    let app = mysync_server::router(store.clone(), &[]);
+    let hash = digest(&chunk(1));
+    let before = store.stored_bytes(ann).unwrap();
+
+    // The chunk reaches the storage, and is kept there a while.
+    let arriving = tokio::spawn({
+        let (app, path, token) = (app.clone(), object(&hash), token.clone());
+        async move { call(&app, "POST", &path, &token, chunk(1)).await.0 }
+    });
+    let account_folder = remote.join(ann.to_string());
+    let begun = std::path::PathBuf::from(format!("{}.begun", account_folder.display()));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !begun.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the upload reaches the storage");
+    assert!(!arriving.is_finished());
+
+    // Asked to remove it now, the server has the device ask again, and
+    // has taken nothing off any list.
+    let (path_of_removal, body) = removal("upload-1", &[&hash], &seen(&app, &token).await);
+    assert_eq!(call(&app, "POST", &path_of_removal, &token, body).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(store.waiting_removals(), Ok(0));
+
+    // Let go, the upload ends: the chunk is the account's.
+    std::fs::write(format!("{}.go", account_folder.display()), b"").unwrap();
+    assert_eq!(arriving.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, "GET", &object(&hash), &token, vec![]).await.0, StatusCode::OK);
+    assert_eq!(store.stored_bytes(ann), Some(before + 1000 + ROW));
+
+    // Asked again, it goes, and its room is back.
+    let (path_of_removal, body) = removal("upload-1", &[&hash], &seen(&app, &token).await);
+    assert_eq!(call(&app, "POST", &path_of_removal, &token, body).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, "GET", &object(&hash), &token, vec![]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(store.waiting_removals(), Ok(0));
+    assert_eq!(store.stored_bytes(ann), Some(before));
+    assert!(!account_folder.join(&hash).exists());
+
+    std::env::set_var("PATH", path);
+    std::env::remove_var("MYSYNC_OBJECTS_REMOTE");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // The storage takes its time over one account's removal: an rclone that
 // does not come back. Nobody else waits for it. Only an upload of the very
 // chunk that is being removed is told to come again.
