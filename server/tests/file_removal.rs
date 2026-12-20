@@ -145,14 +145,25 @@ async fn the_chunks_of_a_file_deleted_for_good_are_removed_and_their_room_comes_
     // Asked again, as after an answer that got lost: nothing more to do.
     assert_eq!(call(&app, "POST", &path, &token, body).await.0, StatusCode::NO_CONTENT);
     assert_eq!(store.stored_bytes(ann), Some(deleted - 1000 - ROW));
-    // The same chunk can be stored again, and is counted again.
-    assert_eq!(call(&app, "POST", &object(&first), &token, chunk(1)).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(store.stored_bytes(ann), Some(deleted));
+    // The same chunk is not taken again: an upload of it is one the
+    // device gave up, arriving late. It is not stored, and not counted.
+    assert_eq!(call(&app, "POST", &object(&first), &token, chunk(1)).await.0, StatusCode::GONE);
+    assert_eq!(call(&app, "GET", &object(&first), &token, vec![]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(std::fs::read_dir(objects.join(ann.to_string())).unwrap().count(), 1);
+    assert_eq!(store.stored_bytes(ann), Some(deleted - 1000 - ROW));
+    // Another account's chunk of the same digest is its own.
+    assert_eq!(call(&app, "POST", &object(&first), &bobs, chunk(1)).await.0, StatusCode::NO_CONTENT);
 
     // A file that never reached the server left its chunks all the same.
     let (path, body) = remove("never-synced", &[&second]);
     assert_eq!(call(&app, "POST", &path, &token, body).await.0, StatusCode::NO_CONTENT);
     assert_eq!(call(&app, "GET", &object(&second), &token, vec![]).await.0, StatusCode::NOT_FOUND);
+    // The file itself is not given up for that, only its chunks: a device
+    // that holds it may send it yet. (One that does not says so: below.)
+    let made = json!({ "id": "never-synced", "base_rev": 0, "deleted": false, "blob": crypto::encode(&[7; 50]) });
+    let made = json!({ "since": 0, "changes": [made] }).to_string().into_bytes();
+    let (status, answer) = call(&app, "POST", "/v1/sync", &token, made).await;
+    assert_eq!((status, answer["accepted"].as_array().map(Vec::len)), (StatusCode::OK, Some(1)));
 
     // Only digests name a chunk, and only a signed-in device asks.
     let odd = "../../../../../../../../../../../../../../../../../../../../etc/passwd".to_string();
@@ -164,9 +175,19 @@ async fn the_chunks_of_a_file_deleted_for_good_are_removed_and_their_room_comes_
     let many: Vec<String> = (0..1001).map(|_| first.clone()).collect();
     let (path, body) = remove("file", &many.iter().collect::<Vec<_>>());
     assert_eq!(call(&app, "POST", &path, &token, body).await.0, StatusCode::BAD_REQUEST);
-    let (path, body) = remove("file", &[&first]);
+    let third = digest(&chunk(3));
+    assert_eq!(call(&app, "POST", &object(&third), &token, chunk(3)).await.0, StatusCode::NO_CONTENT);
+    // And an item to give up is named as a sync names one.
+    for bad in [String::new(), "x".repeat(65), "né".to_string()] {
+        let now = seen(&app, &token).await;
+        let body = json!({ "digests": [&third], "seen": now["cursor"], "epoch": now["epoch"], "gives_up": bad });
+        let asked =
+            call(&app, "POST", "/v1/items/upload-9/objects/remove", &token, body.to_string().into_bytes()).await;
+        assert_eq!(asked.0, StatusCode::BAD_REQUEST);
+    }
+    let (path, body) = remove("file", &[&third]);
     assert_eq!(call(&app, "POST", &path, "no-such-session", body).await.0, StatusCode::UNAUTHORIZED);
-    assert_eq!(call(&app, "GET", &object(&first), &token, vec![]).await.0, StatusCode::OK);
+    assert_eq!(call(&app, "GET", &object(&third), &token, vec![]).await.0, StatusCode::OK);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -265,11 +286,12 @@ async fn a_chunk_a_backup_lists_is_not_removed_while_the_backup_may_be_copying_i
     assert_eq!(store.stored_bytes(ann), Some(before - 1000 - ROW));
     assert_eq!(store.waiting_removals(), Ok(1));
 
-    // A chunk that waits and is stored again is wanted again, and counted once.
-    assert_eq!(call(&app, "POST", &object(&listed), &token, chunk(2)).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(store.waiting_removals(), Ok(0));
+    // An upload of a chunk that waits is one the device gave up: it is
+    // not taken, and the chunk goes on waiting, counted once.
+    assert_eq!(call(&app, "POST", &object(&listed), &token, chunk(2)).await.0, StatusCode::GONE);
+    assert_eq!(store.waiting_removals(), Ok(1));
     assert_eq!(store.stored_bytes(ann), Some(before - 1000 - ROW));
-    assert_eq!(call(&app, "GET", &object(&listed), &token, vec![]).await.0, StatusCode::OK);
+    assert_eq!(call(&app, "GET", &object(&listed), &token, vec![]).await.0, StatusCode::NOT_FOUND);
     assert_eq!(call(&app, "POST", &path, &token, body).await.0, StatusCode::NO_CONTENT);
     assert_eq!(store.waiting_removals(), Ok(1));
     assert!(kept(&listed).exists());
@@ -567,6 +589,348 @@ async fn a_device_that_is_behind_fetches_before_it_makes_room_for_what_waits() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+// A chunk is on its way to the server, held up: a proxy has all of the
+// request but its last byte. The device that sent it gives the upload up
+// and has the server remove what it wrote down. The server has nothing of
+// that chunk, says so, and the device forgets it. Then the request
+// arrives. Taken, the chunk would count toward the account's limit for
+// good, with nothing on any device to name it.
+#[tokio::test]
+async fn a_chunk_that_arrives_after_it_was_given_up_is_not_taken() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let dir = objects("late-chunk");
+    let store = Arc::new(Store::in_memory(Registration::Open).unwrap().with_storage_limits(LIMITS).unwrap());
+    let app = mysync_server::router(store.clone(), &[]);
+    send(&app, client::register_request(SERVER, "ann", "a long password").unwrap()).await.ok().unwrap();
+    let (laptop, mut on_laptop) = device(&app, "ann", "a long password").await;
+    let ann = store.authenticate(&laptop.token).unwrap();
+    sync(&app, &laptop, &mut on_laptop).await;
+
+    // Two chunks are written down. The first arrives; the second is held up.
+    let upload = on_laptop.begin_upload().unwrap();
+    let (mut sealed, mut digests) = (Vec::new(), Vec::new());
+    for fill in [1, 2] {
+        let mut manifest = Manifest::new(1000, String::new()).unwrap();
+        sealed.push(manifest.push(&chunk(fill)).unwrap());
+        on_laptop.upload_sends(&upload, &manifest.chunks[0]).unwrap();
+        digests.push(manifest.chunks.remove(0));
+    }
+    let (arrived, late) = (digests[0].clone(), digests[1].clone());
+    let empty = store.stored_bytes(ann).unwrap();
+    assert_eq!(call(&app, "POST", &object(&arrived), &laptop.token, sealed[0].clone()).await.0, StatusCode::NO_CONTENT);
+    on_laptop.end_upload(&upload, false);
+
+    // The app is started again, syncs, and has what it wrote down removed.
+    sync(&app, &laptop, &mut on_laptop).await;
+    assert_eq!(remove_deleted(&app, &laptop, &mut on_laptop).await, [204]);
+    assert!(on_laptop.file_removals().is_empty());
+    assert_eq!(store.stored_bytes(ann), Some(empty));
+
+    // Now the request arrives, and once more for good measure.
+    for _ in 0..2 {
+        assert_eq!(call(&app, "POST", &object(&late), &laptop.token, sealed[1].clone()).await.0, StatusCode::GONE);
+        assert_eq!(call(&app, "GET", &object(&late), &laptop.token, vec![]).await.0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(call(&app, "POST", &object(&arrived), &laptop.token, sealed[0].clone()).await.0, StatusCode::GONE);
+    assert_eq!(store.stored_bytes(ann), Some(empty));
+    assert_eq!(store.waiting_removals(), Ok(0));
+    let kept = dir.join("objects").join(ann.to_string());
+    assert_eq!(std::fs::read_dir(&kept).map_or(0, |entries| entries.count()), 0);
+    // The device has nothing left to ask, and nothing is left to ask for.
+    sync(&app, &laptop, &mut on_laptop).await;
+    assert!(on_laptop.file_removals().is_empty());
+
+    // A removal the server refused gave nothing up: the upload goes on.
+    let upload = on_laptop.begin_upload().unwrap();
+    let mut other = Manifest::new(1000, String::new()).unwrap();
+    let bytes = other.push(&chunk(3)).unwrap();
+    on_laptop.upload_sends(&upload, &other.chunks[0]).unwrap();
+    let behind = json!({ "cursor": 99, "epoch": seen(&app, &laptop.token).await["epoch"] });
+    let (path, body) = removal(&upload, &[&other.chunks[0]], &behind);
+    assert_eq!(call(&app, "POST", &path, &laptop.token, body).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&app, "POST", &object(&other.chunks[0]), &laptop.token, bytes).await.0, StatusCode::NO_CONTENT);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// That a chunk was given up is remembered for a time, not for good.
+#[tokio::test]
+async fn what_was_given_up_is_remembered_for_a_time() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let dir = objects("given-up");
+    let store = Store::in_memory(Registration::Open).unwrap().with_given_up(std::time::Duration::ZERO, 3);
+    let store = Arc::new(store.with_storage_limits(LIMITS).unwrap());
+    let (_, token) = account(&store, "ann");
+    let app = mysync_server::router(store.clone(), &[]);
+    let hash = digest(&chunk(1));
+    let (path, body) = removal("upload-1", &[&hash], &seen(&app, &token).await);
+    assert_eq!(call(&app, "POST", &path, &token, body).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, "POST", &object(&hash), &token, chunk(1)).await.0, StatusCode::NO_CONTENT);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// And only so much of what the server never had: a request can name any
+// number of chunks that were never stored, each costs the server a row,
+// and the rows count toward no limit. Past that, nothing is forgotten
+// early to make room, or a chunk that was given up could be taken after
+// all. The removal waits instead, with nothing done, and the device asks
+// again. Chunks that were stored are not held back by it: a device that
+// deletes a great many files gets their room back as ever.
+#[tokio::test]
+async fn a_removal_waits_where_no_more_can_be_remembered_as_given_up() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let dir = objects("given-up-most");
+    let hold = std::time::Duration::from_secs(3600);
+    let store = Arc::new(Store::in_memory(Registration::Open).unwrap().with_given_up(hold, 2));
+    let (_, token) = account(&store, "ann");
+    let (_, bobs) = account(&store, "bob");
+    let app = mysync_server::router(store.clone(), &[]);
+    let digests: Vec<String> = (1..=7).map(|fill| digest(&chunk(fill))).collect();
+    let ask = |upload: &'static str, digests: Vec<&String>, token: &str| {
+        let (app, token, digests) = (app.clone(), token.to_string(), digests.into_iter().cloned().collect::<Vec<_>>());
+        async move {
+            let (path, body) = removal(upload, &digests.iter().collect::<Vec<_>>(), &seen(&app, &token).await);
+            call(&app, "POST", &path, &token, body).await.0
+        }
+    };
+    // Two chunks that never came: all there is room for.
+    assert_eq!(ask("upload-1", vec![&digests[0], &digests[1]], &token).await, StatusCode::NO_CONTENT);
+    // Asked again, as after an answer that got lost, it is nothing new.
+    assert_eq!(ask("upload-1", vec![&digests[0], &digests[1]], &token).await, StatusCode::NO_CONTENT);
+    // One more waits, and what was asked with it stays: stored, counted, to be read.
+    assert_eq!(call(&app, "POST", &object(&digests[3]), &token, chunk(4)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(ask("upload-2", vec![&digests[2], &digests[3]], &token).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call(&app, "GET", &object(&digests[3]), &token, vec![]).await.0, StatusCode::OK);
+    assert_eq!(store.waiting_removals(), Ok(0));
+    // It was not given up either: an upload of it is taken.
+    assert_eq!(call(&app, "POST", &object(&digests[2]), &token, chunk(3)).await.0, StatusCode::NO_CONTENT);
+    // What was given up before still is.
+    assert_eq!(call(&app, "POST", &object(&digests[0]), &token, chunk(1)).await.0, StatusCode::GONE);
+    // Chunks that are stored go as ever, however many, and are given up
+    // like the others. Asked again, they are still not counted.
+    for (fill, hash) in digests.iter().enumerate().skip(4) {
+        assert_eq!(call(&app, "POST", &object(hash), &token, chunk(fill as u8 + 1)).await.0, StatusCode::NO_CONTENT);
+    }
+    for _ in 0..2 {
+        let stored = vec![&digests[2], &digests[3], &digests[4], &digests[5], &digests[6]];
+        assert_eq!(ask("upload-2", stored, &token).await, StatusCode::NO_CONTENT);
+    }
+    for (fill, hash) in digests.iter().enumerate().skip(2) {
+        assert_eq!(call(&app, "GET", &object(hash), &token, vec![]).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "POST", &object(hash), &token, chunk(fill as u8 + 1)).await.0, StatusCode::GONE);
+    }
+    // Each account has its own.
+    assert_eq!(ask("upload-1", vec![&digests[0], &digests[1]], &bobs).await, StatusCode::NO_CONTENT);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// The Files extension on iOS keeps no copy of the account. It sends a
+// file's chunks, then the file, and the answer does not come: the request
+// is held up on its way. The extension drops what it worked on. All it
+// has is what it wrote down: the chunks, and which file they were for.
+// The server does not have the file, now, and may at any moment. Were the
+// chunks just removed, the request would make a file whose data is gone.
+// So the server is told which file they were for, and gives the file up
+// with them. The account is full to the last byte here: none of this
+// needs room.
+#[tokio::test]
+async fn a_file_that_arrives_after_its_chunks_were_given_up_is_not_made() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let dir = objects("late-file");
+    let limits = StorageLimits { account: Some(40_000), server: None };
+    let store = Arc::new(Store::in_memory(Registration::Open).unwrap().with_storage_limits(limits).unwrap());
+    let app = mysync_server::router(store.clone(), &[]);
+    send(&app, client::register_request(SERVER, "ann", "a long password").unwrap()).await.ok().unwrap();
+    let (phone, mut working) = device(&app, "ann", "a long password").await;
+    let (laptop, mut on_laptop) = device(&app, "ann", "a long password").await;
+    let ann = store.authenticate(&phone.token).unwrap();
+    sync(&app, &phone, &mut working).await;
+    let has = |replica: &Replica, id: &str| replica.files().iter().any(|file| file["id"] == id);
+    let stored = |hash: &str| {
+        let (app, path, token) = (app.clone(), object(hash), phone.token.clone());
+        async move { call(&app, "GET", &path, &token, vec![]).await.0 }
+    };
+    // What the extension does for a new file, up to the request that is
+    // held up; and what it has left then, in a replica made anew.
+    async fn begun(
+        app: &axum::Router,
+        phone: &Session,
+        mut working: Replica,
+        name: &str,
+    ) -> (String, String, String, Asked, Replica) {
+        let upload = working.begin_upload().unwrap();
+        let mut manifest = Manifest::new(1000, String::new()).unwrap();
+        let sealed = manifest.push(&chunk(7)).unwrap();
+        let hash = manifest.chunks[0].clone();
+        working.upload_sends(&upload, &hash).unwrap();
+        assert_eq!(call(app, "POST", &object(&hash), &phone.token, sealed).await.0, StatusCode::NO_CONTENT);
+        let fields = json!({ "name": name, "parent": "", "folder": false, "data": manifest });
+        let file = working.save_file("", fields.as_object().unwrap().clone(), 1).unwrap();
+        let held_up = phone.sync_request(&mut working).unwrap();
+        working.end_upload(&upload, false);
+        let written: Vec<_> = working.drain_removals().unwrap().into_iter().map(|op| (op.key, op.value)).collect();
+        let records = written.iter().filter_map(|(key, value)| Some((key.as_str(), value.as_deref()?)));
+        let key = crypto::decode_key(&phone.master_key).unwrap();
+        (upload, hash, file, held_up, Replica::load(key, records).unwrap())
+    }
+    // Asks for what the upload sent to be removed, and the file given up.
+    async fn give_up(app: &axum::Router, phone: &Session, fresh: &mut Replica, upload: &str, file: &str) -> Vec<u16> {
+        let history = send(app, phone.history_request(upload)).await;
+        let mut answers = Vec::new();
+        for request in phone.upload_removal_requests(fresh, upload, file, &history).unwrap() {
+            answers.push(send(app, request).await);
+        }
+        assert!(phone.finish_file_removal(fresh, upload, &answers).unwrap());
+        answers.iter().map(|answer| answer.status).collect()
+    }
+
+    // The request is held up, and arrives when all is over.
+    let (upload, hash, file, held_up, mut fresh) = begun(&app, &phone, working, "late.bin").await;
+    // The account is filled to the last byte.
+    let room = 40_000 - store.stored_bytes(ann).unwrap() - ROW;
+    let filler = vec![5; room as usize];
+    assert_eq!(
+        call(&app, "POST", &object(&digest(&filler)), &phone.token, filler.clone()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(store.stored_bytes(ann), Some(40_000));
+    sync(&app, &phone, &mut fresh).await;
+    assert!(!has(&fresh, &file));
+    assert_eq!(fresh.file_removals(), [upload.as_str()]);
+    assert_eq!(give_up(&app, &phone, &mut fresh, &upload, &file).await, [204]);
+    assert!(fresh.file_removals().is_empty());
+    assert_eq!(stored(&hash).await, StatusCode::NOT_FOUND);
+    assert!(store.stored_bytes(ann).unwrap() < 40_000 - 1000);
+    // The request arrives, and there is room for it now. It makes no
+    // file, here or on another device, however often it comes.
+    for _ in 0..2 {
+        let answer = send(&app, held_up.clone()).await;
+        assert_eq!(answer.status, 200);
+        let answer: Value = serde_json::from_str(&answer.body).unwrap();
+        assert_eq!(answer["accepted"].as_array().map(Vec::len), Some(0));
+        assert_eq!(answer["conflicts"].as_array().map(Vec::len), Some(1));
+    }
+    sync(&app, &laptop, &mut on_laptop).await;
+    sync(&app, &phone, &mut fresh).await;
+    assert!(on_laptop.files().is_empty() && fresh.files().is_empty());
+    // Other files are made as ever, one of the same name too, once there
+    // is room: here, with what filled the account gone.
+    let (path, body) = removal("filler", &[&digest(&filler)], &seen(&app, &phone.token).await);
+    assert_eq!(call(&app, "POST", &path, &phone.token, body).await.0, StatusCode::NO_CONTENT);
+    let (_, _, again, held_up, _) = begun(&app, &phone, fresh, "late.bin").await;
+    assert_eq!(send(&app, held_up).await.status, 200);
+    sync(&app, &laptop, &mut on_laptop).await;
+    assert!(has(&on_laptop, &again));
+
+    // The request arrives before the removal is asked: the file is the
+    // account's, and the server keeps its chunk.
+    let (_, mut working) = device(&app, "ann", "a long password").await;
+    sync(&app, &phone, &mut working).await;
+    let (upload, hash, file, held_up, mut fresh) = begun(&app, &phone, working, "in-time.bin").await;
+    sync(&app, &phone, &mut fresh).await;
+    assert!(!has(&fresh, &file));
+    assert_eq!(send(&app, held_up).await.status, 200);
+    assert_eq!(give_up(&app, &phone, &mut fresh, &upload, &file).await, [409]);
+    assert_eq!(fresh.file_removals(), [upload.as_str()]);
+    assert_eq!(stored(&hash).await, StatusCode::OK);
+    // The next sync brings the file, and its chunk is no longer the upload's to remove.
+    sync(&app, &phone, &mut fresh).await;
+    assert!(has(&fresh, &file));
+    sync(&app, &laptop, &mut on_laptop).await;
+    assert!(has(&on_laptop, &file));
+    assert_eq!(stored(&hash).await, StatusCode::OK);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// A device gives up an upload while a chunk of it is still on its way to
+// where the chunks are kept: the app was started again, and what it wrote
+// down of that upload it now asks to have removed. The chunk is not the
+// account's yet, and will be a moment later. A removal that answered now
+// that all is gone would leave it there for good, with nothing on any
+// device to name it: so the device is told to ask again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_is_asked_again_while_the_chunk_is_still_arriving() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let dir = objects("arriving");
+    let (tools, remote) = (dir.join("tools"), dir.join("remote"));
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::create_dir_all(&remote).unwrap();
+    // A stand-in for rclone that keeps chunks in a folder. Its `rcat`
+    // takes the chunk, says that it has, and waits to be let go (half a
+    // minute at most) before the chunk is where it belongs.
+    let rclone = r#"#!/bin/sh
+path=${2#slow:}
+case $1 in
+cat) exec cat "$path" ;;
+rcat)
+    mkdir -p "${path%/*}" && cat > "$path.part" || exit 1
+    : > "${path%/*}.begun"
+    tries=0
+    while [ ! -e "${path%/*}.go" ] && [ $tries -lt 600 ]; do sleep 0.05; tries=$((tries + 1)); done
+    exec mv "$path.part" "$path" ;;
+delete)
+    while read -r name || [ -n "$name" ]; do rm -f "$path/$name"; done ;;
+*) exit 1 ;;
+esac
+"#;
+    std::fs::write(tools.join("rclone"), rclone).unwrap();
+    std::fs::set_permissions(tools.join("rclone"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut with_tools = vec![tools.clone()];
+    with_tools.extend(std::env::split_paths(&path));
+    std::env::set_var("PATH", std::env::join_paths(with_tools).unwrap());
+    std::env::remove_var("MYSYNC_OBJECTS");
+    std::env::set_var("MYSYNC_OBJECTS_REMOTE", format!("slow:{}", remote.display()));
+
+    let store = Arc::new(Store::in_memory(Registration::Open).unwrap().with_storage_limits(LIMITS).unwrap());
+    let (ann, token) = account(&store, "ann");
+    let app = mysync_server::router(store.clone(), &[]);
+    let hash = digest(&chunk(1));
+    let before = store.stored_bytes(ann).unwrap();
+
+    // The chunk reaches the storage, and is kept there a while.
+    let arriving = tokio::spawn({
+        let (app, path, token) = (app.clone(), object(&hash), token.clone());
+        async move { call(&app, "POST", &path, &token, chunk(1)).await.0 }
+    });
+    let account_folder = remote.join(ann.to_string());
+    let begun = std::path::PathBuf::from(format!("{}.begun", account_folder.display()));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !begun.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the upload reaches the storage");
+    assert!(!arriving.is_finished());
+
+    // Asked to remove it now, the server has the device ask again, and
+    // has taken nothing off any list.
+    let (path_of_removal, body) = removal("upload-1", &[&hash], &seen(&app, &token).await);
+    assert_eq!(call(&app, "POST", &path_of_removal, &token, body).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(store.waiting_removals(), Ok(0));
+
+    // Let go, the upload ends: the chunk is the account's.
+    std::fs::write(format!("{}.go", account_folder.display()), b"").unwrap();
+    assert_eq!(arriving.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, "GET", &object(&hash), &token, vec![]).await.0, StatusCode::OK);
+    assert_eq!(store.stored_bytes(ann), Some(before + 1000 + ROW));
+
+    // Asked again, it goes, and its room is back.
+    let (path_of_removal, body) = removal("upload-1", &[&hash], &seen(&app, &token).await);
+    assert_eq!(call(&app, "POST", &path_of_removal, &token, body).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, "GET", &object(&hash), &token, vec![]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(store.waiting_removals(), Ok(0));
+    assert_eq!(store.stored_bytes(ann), Some(before));
+    assert!(!account_folder.join(&hash).exists());
+
+    std::env::set_var("PATH", path);
+    std::env::remove_var("MYSYNC_OBJECTS_REMOTE");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // The storage takes its time over one account's removal: an rclone that
 // does not come back. Nobody else waits for it. Only an upload of the very
 // chunk that is being removed is told to come again.
@@ -660,15 +1024,16 @@ esac
     assert_eq!(store.waiting_removals(), Ok(1));
     assert_eq!(store.stored_bytes(ann), Some(before + 1000 + ROW));
 
-    // Let go, the removal ends: the room is back, and the chunk can be
-    // stored again.
+    // Let go, the removal ends: the room is back. The upload that was
+    // told to come again is of a chunk the device gave up, and is not
+    // taken when it does.
     std::fs::write(format!("{}.go", account_folder.display()), b"").unwrap();
     assert_eq!(removing.await.unwrap(), StatusCode::NO_CONTENT);
     assert_eq!(store.waiting_removals(), Ok(0));
     assert_eq!(store.stored_bytes(ann), Some(before));
-    assert_eq!(call(&app, "POST", &object(&going), &token, chunk(1)).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(call(&app, "GET", &object(&going), &token, vec![]).await.0, StatusCode::OK);
-    assert_eq!(store.stored_bytes(ann), Some(before + 1000 + ROW));
+    assert_eq!(call(&app, "POST", &object(&going), &token, chunk(1)).await.0, StatusCode::GONE);
+    assert_eq!(call(&app, "GET", &object(&going), &token, vec![]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(store.stored_bytes(ann), Some(before));
 
     std::env::set_var("PATH", path);
     std::env::remove_var("MYSYNC_OBJECTS_REMOTE");

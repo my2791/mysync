@@ -689,10 +689,15 @@ async function openNotes(session) {
   document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && save())
   window.addEventListener('pagehide', save)
 
-  claimTab(session, () => {
+  claimTab(session, async () => {
     save()
     notes.stop()
     showTakenOver('mysync')
+    // The tab that took over waits for this: what an upload left on the
+    // server is removed only once all this tab knew of it is stored
+    // (`alone` in storage.js).
+    await notes.writes
+    records.close()
   })
 
   notes.convertTitleLinks()

@@ -142,6 +142,13 @@ private func openForUpload(_ url: URL) throws -> FileHandle {
     }
 }
 
+/// Seals a file chunk by chunk and hands each to `send`, with its digest;
+/// gives the file's manifest when all are sent. The chunks are on the
+/// server before any file names them, and it keeps what it has until a
+/// device asks otherwise: so `send` writes each digest down and stores it
+/// before the chunk goes (`Replica.beginUpload`, `uploadSends`), and the
+/// caller ends the upload however this returns (`endUpload`), for what a
+/// stopped one has sent to be removed again.
 public func uploadEncryptedFile(_ url: URL, mime: String,
                                 send: (String, Data) async throws -> Void,
                                 progress: (Double) async -> Void = { _ in }) async throws -> String {

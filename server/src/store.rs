@@ -58,6 +58,12 @@ pub enum Registration {
     Closed,
 }
 
+/// The name under which an item is put down as given up, among the
+/// chunks, which go by their digests: no digest has a colon.
+fn item_given_up(id: &str) -> String {
+    format!("item:{id}")
+}
+
 /// What became of a request to remove chunks; see `Store::queue_removals`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Queued {
@@ -66,6 +72,9 @@ pub(crate) enum Queued {
     Live,
     /// The account has changed since the device last synced.
     Behind,
+    /// The account has given up as much of what the server never had as
+    /// is remembered (`GIVEN_UP_MOST`).
+    Later,
 }
 
 pub struct Store {
@@ -81,7 +90,51 @@ pub struct Store {
     /// How long after a backup's copy of the database was made its chunks
     /// may still be on their way to the backup, in milliseconds.
     snapshot_hold: i64,
+    /// How long what a device gave up is not taken again, in milliseconds,
+    /// and how much of it is remembered; see `GIVEN_UP_HOLD`.
+    given_up_hold: i64,
+    given_up_most: usize,
 }
+
+/// What a device has asked to have removed is not taken again for this
+/// long: the chunks it named, and the item it says they were for, where
+/// the server has never had that item.
+///
+/// The request that brings a chunk, or the one that makes the item, may
+/// still be on its way: sent before the device gave it up, and held up
+/// since, as by a proxy that passes a request on only once it has all of
+/// it. The server cannot see such a request, and the device has no way to
+/// call it back. Arriving after the removal, the chunk would be stored
+/// with nothing on any device to name it, and count toward the account's
+/// limit for good; the item would be one whose data is gone. So the
+/// removal itself, in its one transaction, puts down what it gave up, and
+/// from then on neither is taken, whenever it arrives.
+///
+/// Nothing else ever sends either. A chunk is sealed with a key made for
+/// its upload alone, so no other upload, not one of the same file either,
+/// comes to the same digest. And a device names an item only where it
+/// made the item itself, under an id drawn for it, and has nothing of it
+/// left: no device holds that item, and none comes to that id again. (An
+/// item is not given up just for having its chunks removed. A device
+/// that still holds it, deleted, sends the deletion; and the copy kept of
+/// a version after a conflict has an id that follows from its content,
+/// which another device may come to as well.) A week is far longer than
+/// anything keeps a request under way.
+pub const GIVEN_UP_HOLD: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The most one account is remembered to have given up of what the
+/// server never had: chunks that were not stored when their removal was
+/// asked, and items. As many as the chunks of four of the largest files
+/// there can be; a device names few, those of an upload that were on
+/// their way or refused when it stopped. Each costs a row and counts
+/// toward no limit, and a request can name any number of them, so there
+/// is an end to them. Past it nothing is forgotten early, or what was
+/// given up could be taken after all: a removal waits until what is
+/// remembered is old enough to go (`Queued::Later`).
+///
+/// A chunk that was stored is always remembered: there are only as many
+/// of those as the account has stored and had removed, within the time.
+pub const GIVEN_UP_MOST: usize = 4 * 65_536;
 
 /// A backup is given this long to copy the chunks its database lists
 /// before one of them is removed: see `Store::due_removals`.
@@ -200,6 +253,18 @@ CREATE TABLE IF NOT EXISTS object_removals (
     queued_at INTEGER NOT NULL,
     PRIMARY KEY (user_id, digest)
 ) WITHOUT ROWID;
+-- What devices have asked to have removed; see GIVEN_UP_HOLD. `name` is a
+-- chunk's digest, or `item:` and the id of an item. `stored` is 1 for a
+-- chunk the account had; see GIVEN_UP_MOST.
+CREATE TABLE IF NOT EXISTS given_up (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    name TEXT NOT NULL,
+    given_up_at INTEGER NOT NULL,
+    stored INTEGER NOT NULL,
+    PRIMARY KEY (user_id, name)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS given_up_by_time ON given_up (given_up_at);
+CREATE INDEX IF NOT EXISTS given_up_never_stored ON given_up (user_id) WHERE stored = 0;
 CREATE TABLE IF NOT EXISTS items (
     user_id INTEGER NOT NULL REFERENCES users(id),
     id TEXT NOT NULL,
@@ -268,10 +333,15 @@ impl Store {
     /// no change slips in between. Likewise for an item that is live
     /// (`Live`): only one that is deleted here, or that never came, has no
     /// device holding it.
+    ///
+    /// `gives_up` is an item the chunks were for, which the device sent to
+    /// the server without hearing back, and of which it kept nothing. The
+    /// server gives it up with them: see `GIVEN_UP_HOLD`.
     pub(crate) fn queue_removals(
         &self,
         user: i64,
         item: &str,
+        gives_up: Option<&str>,
         digests: &[String],
         seen: u64,
         epoch: &str,
@@ -279,8 +349,8 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let live: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM items WHERE user_id=?1 AND id=?2 AND deleted=0)",
-            params![user, item],
+            "SELECT EXISTS(SELECT 1 FROM items WHERE user_id=?1 AND id IN (?2, ?3) AND deleted=0)",
+            params![user, item, gives_up.unwrap_or(item)],
             |r| r.get(0),
         )?;
         if live {
@@ -293,6 +363,8 @@ impl Store {
         // Read once the database is this request's alone: a backup that
         // wrote its time before sees the chunk as queued after it.
         let queued_at = now();
+        // Which of them the account had: stored, or waiting to be removed.
+        let mut stored = Vec::with_capacity(digests.len());
         for digest in digests {
             tx.execute(
                 "INSERT OR IGNORE INTO object_removals (user_id, digest, bytes, queued_at)
@@ -300,9 +372,60 @@ impl Store {
                 params![user, digest, queued_at],
             )?;
             tx.execute("DELETE FROM file_objects WHERE user_id=?1 AND digest=?2", params![user, digest])?;
+            let had: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM object_removals WHERE user_id=?1 AND digest=?2)",
+                params![user, digest],
+                |r| r.get(0),
+            )?;
+            stored.push(had);
+        }
+        // Given up from here on, whether it was here or not: the chunks,
+        // and the item the device names, where the server has never had
+        // it. One it has had has a revision, and nothing makes it anew.
+        // See `GIVEN_UP_HOLD`.
+        let item = match gives_up {
+            Some(id) => {
+                let had: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM items WHERE user_id=?1 AND id=?2)",
+                    params![user, id],
+                    |r| r.get(0),
+                )?;
+                (!had).then(|| item_given_up(id))
+            }
+            None => None,
+        };
+        tx.execute(
+            "DELETE FROM given_up WHERE given_up_at <= ?1",
+            params![queued_at.saturating_sub(self.given_up_hold)],
+        )?;
+        let item = item.iter().map(|name| (name, false));
+        for (name, stored) in digests.iter().zip(stored).chain(item) {
+            // Asked once more, a chunk that was stored the first time still was.
+            tx.execute(
+                "INSERT INTO given_up (user_id, name, given_up_at, stored) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (user_id, name) DO UPDATE SET given_up_at = ?3, stored = MAX(stored, ?4)",
+                params![user, name, queued_at, stored],
+            )?;
+        }
+        let never_stored: usize =
+            tx.query_row("SELECT COUNT(*) FROM given_up WHERE user_id=?1 AND stored = 0", params![user], |r| r.get(0))?;
+        if never_stored > self.given_up_most {
+            // Nothing of the above is done: the transaction ends here.
+            return Ok(Queued::Later);
         }
         tx.commit()?;
         Ok(Queued::Done)
+    }
+
+    /// Whether a device has asked for this chunk of `user` to be removed,
+    /// not long ago: then an upload of it is one that was given up, and is
+    /// not taken (`GIVEN_UP_HOLD`).
+    pub(crate) fn given_up(&self, user: i64, hash: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM given_up WHERE user_id=?1 AND name=?2 AND given_up_at > ?3)",
+            params![user, hash, now().saturating_sub(self.given_up_hold)],
+            |r| r.get(0),
+        )?)
     }
 
     /// Up to when a chunk must have been put down to be removed now. One
@@ -500,7 +623,18 @@ impl Store {
             limits: StorageLimits::default(),
             usage: Mutex::default(),
             snapshot_hold: SNAPSHOT_HOLD.as_millis() as i64,
+            given_up_hold: GIVEN_UP_HOLD.as_millis() as i64,
+            given_up_most: GIVEN_UP_MOST,
         })
+    }
+
+    /// Another time during which what was given up is not taken again, and
+    /// another number of things remembered, than `GIVEN_UP_HOLD` and
+    /// `GIVEN_UP_MOST`: for the tests.
+    pub fn with_given_up(mut self, hold: std::time::Duration, most: usize) -> Self {
+        self.given_up_hold = i64::try_from(hold.as_millis()).unwrap_or(i64::MAX);
+        self.given_up_most = most;
+        self
     }
 
     /// Another time for a backup to copy its chunks than the usual one; the
@@ -964,8 +1098,18 @@ impl Store {
                 )
                 .optional()?;
             let current_rev = current.as_ref().map_or(0, |c| c.0);
+            // An item that a device gave up before the server ever had it:
+            // this is the request that was to make it, arriving late, when
+            // its data is gone. It is not made. See `GIVEN_UP_HOLD`.
+            let given_up = current.is_none()
+                && !change.deleted
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM given_up WHERE user_id=?1 AND name=?2 AND given_up_at > ?3)",
+                    params![user_id, item_given_up(&change.id), now().saturating_sub(self.given_up_hold)],
+                    |r| r.get(0),
+                )?;
 
-            if current_rev == change.base_rev {
+            if current_rev == change.base_rev && !given_up {
                 if let Some(usage) = &usage {
                     // The version is kept for good, and is the current one
                     // in place of the one before.
@@ -1005,7 +1149,8 @@ impl Store {
                     response_bytes = response_bytes.saturating_add(item_bytes);
                     response.conflicts.push(conflict);
                 }
-                // The client believes we have this item and we do not.
+                // The client believes we have this item and we do not. Or
+                // it is one that was given up: we do not have it either.
                 None => {
                     let conflict = ServerItem { id: change.id.clone(), rev: 0, deleted: true, blob: String::new() };
                     let item_bytes = conflict.id.len();

@@ -2507,6 +2507,16 @@ impl Replica {
         Ok(ops.into_iter().map(|op| StorageChange { key: op.key, value: op.value }).collect())
     }
 
+    /// Those of `drain_persist`'s records that say which chunks the server
+    /// is still to remove, and none of the others: for an extension that
+    /// stores no copy of the account, and has only what its uploads have
+    /// sent to remember. A replica made from them alone knows, once it has
+    /// synced, which are left to remove (`file_removals`).
+    pub fn drain_removals(&self) -> Result<Vec<StorageChange>> {
+        let ops = lock(&self.0).drain_removals()?;
+        Ok(ops.into_iter().map(|op| StorageChange { key: op.key, value: op.value }).collect())
+    }
+
     /// Every note that is not in the bin, the most recently changed first.
     pub fn notes(&self) -> Vec<Note> {
         all(lock(&self.0).notes())
@@ -3750,6 +3760,22 @@ impl Session {
     /// fails, and give the answers to `finish_file_removal`.
     pub fn file_removal_requests(&self, replica: &Replica, id: String, history: Response) -> Result<Vec<Request>> {
         let requests = self.0.file_removal_requests(&mut lock(&replica.0), &id, &history.into())?;
+        Ok(requests.into_iter().map(Request::from).collect())
+    }
+
+    /// The same for what an upload sent (`id`) that was made into the file
+    /// `file` in a sync whose answer never came, where this replica, made
+    /// anew and synced, does not have that file. The server gives up the
+    /// file with the chunks, and does not make it when that sync arrives
+    /// late. The answers go to `finish_file_removal`, with `id`.
+    pub fn upload_removal_requests(
+        &self,
+        replica: &Replica,
+        id: String,
+        file: String,
+        history: Response,
+    ) -> Result<Vec<Request>> {
+        let requests = self.0.upload_removal_requests(&mut lock(&replica.0), &id, &file, &history.into())?;
         Ok(requests.into_iter().map(Request::from).collect())
     }
 
