@@ -21,6 +21,8 @@ final class NotesModel: SyncedModel {
     @Published private(set) var settings = MysyncCore.Settings(typingAssistance: true, halfStars: false)
     /// The ids of the notes a sync brought a newer version of.
     let changedBySync = PassthroughSubject<[String], Never>()
+    /// The pictures the notes show (NotePictures.swift).
+    private(set) lazy var pictures = NotePictureStore(replica: replica, info: info)
 
     func note(_ id: String) -> Note? {
         replica.note(id: id)
@@ -134,6 +136,7 @@ final class NotesModel: SyncedModel {
     }
 
     override func synced(_ outcome: SyncOutcome) {
+        pictures.synced()
         if !outcome.changed.isEmpty { changedBySync.send(outcome.changed) }
         if !outcome.noteNotice.isEmpty { notice = outcome.noteNotice }
     }

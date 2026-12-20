@@ -1,4 +1,5 @@
 import MysyncCore
+import PhotosUI
 import SwiftUI
 
 /// One note: its title, its tags and its text, the Markdown shown as it is.
@@ -21,6 +22,10 @@ struct NoteEditorView: View {
     @State private var newTag = ""
     @FocusState private var tagFocused: Bool
     @State private var find = NoteFind()
+    /// What passes between the editor and this screen about pictures.
+    @State private var adding = NotePictureRequests()
+    @State private var choosingPictures = false
+    @State private var chosen: [PhotosPickerItem] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -39,7 +44,8 @@ struct NoteEditorView: View {
             if !linkedFrom.isEmpty { backlinks }
             Divider()
             MarkdownTextView(text: { notes.notes.first { $0.id == id }?.text },
-                             links: links, assistance: notes.settings.typingAssistance, find: find) { shown, new in
+                             links: links, pictures: notes.pictures, adding: adding,
+                             assistance: notes.settings.typingAssistance, find: find) { shown, new in
                 notes.typed(id, shown: shown, typed: new)
             }
         }
@@ -67,7 +73,19 @@ struct NoteEditorView: View {
         .sheet(isPresented: $showingHistory) {
             HistoryView(notes: notes, id: id, restored: load)
         }
-        .onAppear(perform: load)
+        .photosPicker(isPresented: $choosingPictures, selection: $chosen, maxSelectionCount: 8, matching: .images)
+        .onChange(of: chosen) { items in
+            if items.isEmpty { return }
+            chosen = []
+            Task {
+                for item in items { await addPicture(try? await item.loadTransferable(type: Data.self)) }
+            }
+        }
+        .onAppear {
+            load()
+            adding.choose = { choosingPictures = true }
+            adding.add = { picture in Task { await addPicture(picture) } }
+        }
         .onReceive(notes.changedBySync) { ids in
             if ids.contains(id) { load() }
         }
@@ -75,6 +93,22 @@ struct NoteEditorView: View {
             // Deleted, here or on another device.
             if notes.note(id)?.trashedAt != nil || notes.note(id) == nil { close() }
             linkedFrom = notes.linkingTo(id)
+        }
+    }
+
+    /// Keeps a picture with this note and shows it where the cursor is.
+    private func addPicture(_ picture: Data?) async {
+        guard let picture else {
+            notes.say("That picture could not be read.")
+            return
+        }
+        notes.say("Adding the picture…")
+        do {
+            let markdown = try await notes.addPicture(picture, to: id)
+            adding.insert(markdown)
+            notes.say("Picture added.")
+        } catch {
+            notes.say(pictureProblem(error))
         }
     }
 

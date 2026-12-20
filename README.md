@@ -356,7 +356,7 @@ first time shows its repositories as they come. A copy is
 
 **Myfiles.** Open `files/` for folders, name search, favorites,
 versions, the recycle bin and optional offline copies. Web notes, tasks and
-contacts can attach the same file by ID. Files need a storage backend.
+contacts can attach the same file by ID. A note can also show a picture (JPEG, PNG, GIF, WebP or AVIF, 32 MiB at most) in its text. On the web, paste or drop one, or type `/` and choose **Picture**; on iOS, paste one or choose **Picture** in the row of helpers, which opens the photo library (a HEIC photo is kept as a JPEG, so that a browser shows it too). The picture is a file here, attached to the note, and the note's text holds `![name](mysync-file:ID)`, which both editors show as the picture. Taking it out of the note leaves the file; showing it needs the server. Files need a storage backend.
 See [setup, backup and recovery](server/deploy/files.md) before uploading.
 
 A copy that is behind can be brought up to date with another, on request:

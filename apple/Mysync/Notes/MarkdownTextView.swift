@@ -1,17 +1,22 @@
+import Combine
 import GameController
 import MysyncCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// The editor for a note's text. The text stays plain Markdown; the view
-/// shows it styled, lines up its tables and shows links to other notes by
-/// their titles, as the web app's editor does.
+/// shows it styled, lines up its tables, shows links to other notes by
+/// their titles and pictures as pictures, as the web app's editor does.
 /// SwiftUI's own TextEditor cannot do that, nor switch off smart dashes and
 /// quotes, which turn `---` into `—-` and so break tables and code.
 struct MarkdownTextView: UIViewRepresentable {
     /// What to show. It only replaces what is in the view where it differs.
     let text: () -> String?
     var links = NoteLinks()
+    /// The pictures in the text, and how the screen around the editor adds one.
+    var pictures: NotePictureStore?
+    var adding: NotePictureRequests?
     /// Whether the keyboard may check spelling, correct and capitalise.
     var assistance = true
     /// Lets the screen around the editor open the search within the note.
@@ -43,6 +48,8 @@ struct MarkdownTextView: UIViewRepresentable {
         // and Cmd+F opens it from a hardware keyboard.
         view.isFindInteractionEnabled = true
         find?.view = view
+        context.coordinator.pictures = pictures
+        context.coordinator.adding = adding
         context.coordinator.attach(to: pane)
         return pane
     }
@@ -61,13 +68,16 @@ struct MarkdownTextView: UIViewRepresentable {
         }
         // Read at render time. A queued update may predate the last key.
         if let latest = text() { context.coordinator.show(latest) }
-        // The other notes' titles may have changed.
+        // The other notes' titles may have changed, and so may the pictures.
         context.coordinator.drawLinks()
     }
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, NSTextStorageDelegate {
         var changed: (String, String) -> String
         var links: NoteLinks
+        var pictures: NotePictureStore?
+        var adding: NotePictureRequests?
+        private var watching: AnyCancellable?
         private weak var view: UITextView?
         private weak var pane: EditorPane?
         private let placeholder = UILabel()
@@ -123,6 +133,12 @@ struct MarkdownTextView: UIViewRepresentable {
                 self?.dismissed = self?.offer()?.at
                 self?.updateBar()
             }
+            if let adding {
+                view.pastePicture = { [weak adding] picture in adding?.add(picture) }
+                adding.insert = { [weak self] text in self?.insert(text) }
+            }
+            // A picture is drawn when it has been fetched, and again when a sync brought news of it.
+            watching = pictures?.changed.sink { [weak self] _ in self?.drawLinks() }
             // Which helpers show depends on what is typed on.
             let centre = NotificationCenter.default
             centre.addObserver(self, selector: #selector(keyboardMoved), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
@@ -193,8 +209,8 @@ struct MarkdownTextView: UIViewRepresentable {
                 oldEnd -= 1
                 newEnd -= 1
             }
-            // The view holds each link as one character: never cut one in two.
-            let shown = NoteLink.pattern.matches(in: current, range: NSRange(location: 0, length: old.length)).map(\.range)
+            // The view holds each link and each picture as one character: never cut one in two.
+            let shown = Self.marks(in: current).map { $0.range }
             for link in shown {
                 if start > link.location, start < NSMaxRange(link) { start = link.location }
                 if oldEnd > link.location, oldEnd < NSMaxRange(link) {
@@ -203,7 +219,7 @@ struct MarkdownTextView: UIViewRepresentable {
                 }
             }
             // From places in the text to places in the view.
-            let place = { (at: Int) in at - shown.filter { NSMaxRange($0) <= at }.count * (NoteLink.length - 1) }
+            let place = { (at: Int) in at - shown.filter { NSMaxRange($0) <= at }.reduce(0) { $0 + $1.length - 1 } }
             let (from, to) = (place(start), place(oldEnd))
             let insert = new.substring(with: NSRange(location: start, length: newEnd - start))
             var cursor = view.selectedRange.location
@@ -222,13 +238,32 @@ struct MarkdownTextView: UIViewRepresentable {
             restyle()
         }
 
-        /// The note's text: what the view holds, each link as its id again.
+        /// The links to notes and the pictures in a text, in the order they
+        /// come: where each is, and what the view shows in its place.
+        private static func marks(in text: String) -> [(range: NSRange, mark: NSTextAttachment)] {
+            let string = text as NSString
+            let whole = NSRange(location: 0, length: string.length)
+            var found: [(range: NSRange, mark: NSTextAttachment)] = []
+            for match in NoteLink.pattern.matches(in: text, range: whole) {
+                found.append((match.range, NoteLink(id: string.substring(with: match.range(at: 1)))))
+            }
+            for match in NotePicture.pattern.matches(in: text, range: whole) {
+                let picture = NotePicture(text: string.substring(with: match.range), name: string.substring(with: match.range(at: 1)), id: string.substring(with: match.range(at: 2)))
+                found.append((match.range, picture))
+            }
+            return found.sorted { $0.range.location < $1.range.location }
+        }
+
+        /// The note's text: what the view holds, each link as its id again
+        /// and each picture as its Markdown.
         private func plain(_ range: NSRange? = nil) -> String {
             guard let storage = view?.textStorage else { return "" }
             var text = ""
             storage.enumerateAttribute(.attachment, in: range ?? NSRange(location: 0, length: storage.length)) { value, part, _ in
                 if let link = value as? NoteLink {
                     text += String(repeating: link.text, count: part.length)
+                } else if let picture = value as? NotePicture {
+                    text += String(repeating: picture.text, count: part.length)
                 } else {
                     text += (storage.string as NSString).substring(with: part)
                 }
@@ -236,21 +271,21 @@ struct MarkdownTextView: UIViewRepresentable {
             return text
         }
 
-        /// Turns every link that is there as text into one shown by title.
+        /// Turns every link that is there as text into one shown by title,
+        /// and every picture into one shown as a picture.
         private func linkify() {
             guard let view else { return }
             let storage = view.textStorage
-            let found = NoteLink.pattern.matches(in: storage.string, range: NSRange(location: 0, length: storage.length))
+            let found = Self.marks(in: storage.string)
             if found.isEmpty { return }
             var cursor = view.selectedRange.location
             storage.beginEditing()
-            for match in found.reversed() {
-                let id = (storage.string as NSString).substring(with: match.range(at: 1))
-                storage.replaceCharacters(in: match.range, with: NSAttributedString(attachment: NoteLink(id: id)))
-                if cursor >= NSMaxRange(match.range) {
-                    cursor -= NoteLink.length - 1
-                } else if cursor > match.range.location {
-                    cursor = match.range.location + 1
+            for (range, mark) in found.reversed() {
+                storage.replaceCharacters(in: range, with: NSAttributedString(attachment: mark))
+                if cursor >= NSMaxRange(range) {
+                    cursor -= range.length - 1
+                } else if cursor > range.location {
+                    cursor = range.location + 1
                 }
             }
             storage.endEditing()
@@ -258,13 +293,17 @@ struct MarkdownTextView: UIViewRepresentable {
             view.undoManager?.removeAllActions()
         }
 
-        /// Shows each link with the current title of its note.
+        /// Shows each link with the current title of its note, and each
+        /// picture as it stands now: fetched, on its way, or gone.
         func drawLinks() {
             guard let view else { return }
             let storage = view.textStorage
-            var stale: [(NoteLink, NSRange)] = []
+            let room = view.bounds.width - view.textContainerInset.left - view.textContainerInset.right - 2 * view.textContainer.lineFragmentPadding
+            var stale: [(NSTextAttachment, NSRange)] = []
             storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, part, _ in
                 if let link = value as? NoteLink, link.draw(title: links.title(link.id), traits: view.traitCollection) { stale.append((link, part)) }
+                if let picture = value as? NotePicture, let pictures,
+                   picture.draw(pictures.shown(picture.id), width: room > 0 ? room : 320, traits: view.traitCollection) { stale.append((picture, part)) }
             }
             if stale.isEmpty { return }
             // Set again, so that the text is laid out around the new size.
@@ -469,7 +508,10 @@ struct MarkdownTextView: UIViewRepresentable {
             let typed = slash()?.range ?? NSRange(location: view.selectedRange.location, length: 0)
             let start = typed.location
             let text = view.text as NSString
-            if command.noteLink {
+            if command.picture {
+                edit(typed, "", cursor: start)
+                adding?.choose()
+            } else if command.noteLink {
                 edit(typed, "[[", cursor: start + 2)
             } else if command.table {
                 // A table starts on a line of its own; the cursor goes to its first cell.
@@ -487,6 +529,14 @@ struct MarkdownTextView: UIViewRepresentable {
                 edit(typed, command.before + command.sample + command.after, cursor: anchor)
                 view.selectedRange = NSRange(location: anchor, length: (command.sample as NSString).length)
             }
+        }
+
+        /// Puts Markdown where the cursor is: a picture that was added. As
+        /// text first; the change that follows shows it as the picture.
+        private func insert(_ text: String) {
+            guard let view else { return }
+            let at = NSMaxRange(view.selectedRange)
+            edit(NSRange(location: at, length: 0), text, cursor: at + (text as NSString).length)
         }
 
         /// Puts a link to the note in place of the "[[" and what was typed after it.
@@ -637,6 +687,8 @@ final class EditorTextView: UITextView {
     var back: () -> Void = {}
     /// Escape: sends the offers away.
     var escape: () -> Void = {}
+    /// Takes a picture that is pasted; nil where the editor keeps none.
+    var pastePicture: ((Data) -> Void)?
     private var width: CGFloat = 0
 
     // Holding Command lists these by name.
@@ -678,6 +730,31 @@ final class EditorTextView: UITextView {
     // Copied text carries its links as the note's text has them.
     override func copy(_ sender: Any?) {
         if selectedRange.length > 0 { UIPasteboard.general.string = plain(selectedRange) }
+    }
+
+    // A copied picture can be pasted, where there is no text to paste.
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)), pastePicture != nil, UIPasteboard.general.hasImages { return true }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    // Text that comes with a picture of itself, as from a spreadsheet, is
+    // pasted as the text it is.
+    override func paste(_ sender: Any?) {
+        let board = UIPasteboard.general
+        if let pastePicture, board.hasImages, !board.hasStrings, let picture = Self.picture(on: board) {
+            pastePicture(picture)
+        } else {
+            super.paste(sender)
+        }
+    }
+
+    /// The picture that was copied, as it was copied where that is known.
+    private static func picture(on board: UIPasteboard) -> Data? {
+        for kind in [UTType.png, .jpeg, .gif, .webP, .heic] {
+            if let data = board.data(forPasteboardType: kind.identifier) { return data }
+        }
+        return board.image?.pngData()
     }
 
     override func cut(_ sender: Any?) {

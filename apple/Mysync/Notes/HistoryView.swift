@@ -102,10 +102,12 @@ private struct VersionView: View {
         }
     }
 
-    /// Links are shown by the current title of their note, as in the editor.
+    /// Links are shown by the current title of their note, as in the
+    /// editor; a picture by its name.
     private func shown(_ text: String) -> String {
-        var shown = text
-        for match in NoteLink.pattern.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length)).reversed() {
+        let named = NotePicture.pattern.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "[picture: $1]")
+        var shown = named
+        for match in NoteLink.pattern.matches(in: named, range: NSRange(location: 0, length: (named as NSString).length)).reversed() {
             guard let whole = Range(match.range, in: shown), let id = Range(match.range(at: 1), in: shown) else { continue }
             shown.replaceSubrange(whole, with: "[[\(notes.note(String(shown[id]))?.title ?? "deleted note")]]")
         }

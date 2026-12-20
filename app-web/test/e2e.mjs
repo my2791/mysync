@@ -39,7 +39,7 @@ const web = createServer((request, response) => {
 
 // The server, told to accept browsers from that origin only.
 const server = spawn(binary, [], {
-  env: { ...process.env, MYSYNC_LISTEN: `127.0.0.1:${port}`, MYSYNC_DATA: join(dir, 'db.sqlite'), MYSYNC_ORIGINS: origin, MYSYNC_REGISTRATION: 'first' },
+  env: { ...process.env, MYSYNC_LISTEN: `127.0.0.1:${port}`, MYSYNC_DATA: join(dir, 'db.sqlite'), MYSYNC_OBJECTS: join(dir, 'objects'), MYSYNC_ORIGINS: origin, MYSYNC_REGISTRATION: 'first' },
   stdio: ['ignore', 'inherit', 'inherit'],
 })
 for (let i = 0; ; i++) {
@@ -411,6 +411,49 @@ try {
   await a.page.waitForTimeout(300) // the menu takes a moment to follow the typing
   await a.page.keyboard.press('Enter')
   await eventually(async () => assert.equal(await a.page.evaluate(() => window.mysync.editor.text()), `# Big\n> some **strong** and/or 1/2  [[${groceriesId}]]`), 'the slash commands wrote Markdown')
+  // Pictures: one that is pasted, or chosen after "/", becomes a file in
+  // Myfiles attached to the note. The text holds its id, and the editor
+  // shows the picture in its place, on the other device too.
+  const editorText = (page) => page.evaluate(() => window.mysync.editor.text())
+  await a.page.keyboard.type('\n')
+  const unpictured = await editorText(a.page)
+  await a.page.evaluate(async () => {
+    const canvas = Object.assign(document.createElement('canvas'), { width: 40, height: 20 })
+    canvas.getContext('2d').fillRect(0, 0, 40, 20)
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
+    const transfer = new DataTransfer()
+    transfer.items.add(new File([blob], 'shot [1].png', { type: 'image/png' }))
+    // What is no picture a note can show is left out.
+    transfer.items.add(new File(['<svg xmlns="http://www.w3.org/2000/svg"/>'], 'drawing.svg', { type: 'image/svg+xml' }))
+    document.querySelector('.cm-content').dispatchEvent(new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true }))
+  })
+  const pictureWidths = (page) => page.locator('.cm-image img').evaluateAll((pictures) => pictures.map((picture) => picture.naturalWidth))
+  await eventually(async () => assert.deepEqual(await pictureWidths(a.page), [40]), 'the pasted picture is shown')
+  const pictured = await editorText(a.page)
+  assert.ok(pictured.startsWith(unpictured))
+  assert.match(pictured.slice(unpictured.length), /^!\[shot \(1\)\.png\]\(mysync-file:[0-9a-f-]{36}\)$/)
+  if (shots) await a.page.screenshot({ path: join(shots, '10b-picture.png') })
+  await a.page.keyboard.type(' /pic')
+  await offered(a.page, 'Picture')
+  const choosing = a.page.waitForEvent('filechooser')
+  await a.page.keyboard.press('Enter')
+  await (await choosing).setFiles({ name: 'dot.png', mimeType: 'image/png', buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64') })
+  await eventually(async () => assert.deepEqual(await pictureWidths(a.page), [40, 1]), 'the chosen picture is shown')
+  await saved(a.page)
+  // Both are files of the account, attached to this note.
+  assert.deepEqual(await a.page.evaluate(() => {
+    const { notes } = window.mysync
+    const note = notes.list().find((each) => each.title === 'Slash').id
+    return JSON.parse(notes.replica.files()).filter(({ fields }) => fields.links?.includes(note)).map(({ fields }) => fields.name).sort()
+  }), ['dot.png', 'shot [1].png'])
+  await sync(b.page)
+  await b.page.locator('.notes li:has(.title:text-is("Slash")) button').click()
+  await eventually(async () => assert.deepEqual(await pictureWidths(b.page), [40, 1]), 'the other device shows the pictures')
+  // Backspace removes a picture whole, and one whose file is gone says so.
+  await a.page.keyboard.press('Backspace')
+  assert.equal(await editorText(a.page), `${pictured} `)
+  await a.page.keyboard.type('![gone](mysync-file:00000000-0000-4000-8000-000000000000)')
+  await eventually(async () => assert.equal(await a.page.locator('.cm-image.missing').innerText(), 'gone (picture not found)'), 'a picture without its file is marked')
   a.page.once('dialog', (dialog) => dialog.accept())
   await a.page.getByRole('button', { name: 'Delete' }).click()
   await saved(a.page)

@@ -74,6 +74,8 @@ struct SlashCommand {
     var sample = ""
     var after = ""
     var noteLink = false
+    /// Asks for a picture to be chosen, and puts it where the cursor is.
+    var picture = false
     var table = false
     /// The key that does the same from a hardware keyboard, with Command.
     var key: String?
@@ -93,6 +95,7 @@ struct SlashCommand {
         .init(label: "Quote", prefix: "> ", key: "b", with: .shift),
         .init(label: "Link to a note", noteLink: true, key: "k", with: .shift),
         .init(label: "Web link", before: "[", sample: "text", after: "](https://)", key: "k"),
+        .init(label: "Picture", picture: true),
         .init(label: "Code", before: "`", after: "`", key: "c", with: .shift),
         .init(label: "Code block", before: "```\n", after: "\n```", key: "c", with: .alternate),
         .init(label: "Divider", before: "---\n"),
