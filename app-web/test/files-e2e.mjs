@@ -340,6 +340,50 @@ try {
   await click('Expand Receipts')
   await click('Expand 2026')
   await page.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).waitFor()
+
+  // Another device deletes a file for good while this one, which has not
+  // heard, uploads a new version of it. The new version goes with the
+  // file. This device says so, to stay, and does not call the upload
+  // complete: whoever uploaded it may be about to throw their copy away.
+  const other = await browser.newContext({viewport:{width:1150,height:750}})
+  const second = await other.newPage()
+  second.setDefaultTimeout(12000)
+  second.on('pageerror', e => { throw e })
+  second.on('dialog', dialog => dialog.accept())
+  await second.goto(site+'/files/')
+  await second.getByLabel('Server').fill(api)
+  await second.getByLabel('Username').fill('davide')
+  await second.getByLabel('Password',{exact:true}).fill('correct horse battery')
+  await second.getByRole('button',{name:'Sign in',exact:true}).click()
+  const there = name => second.getByRole('button',{name,exact:true}).first().click()
+  await there('Expand Receipts')
+  await there('Expand 2026')
+  // From here this device hears nothing by itself: only a sync that
+  // carries a change of its own goes through.
+  const own = route => JSON.parse(route.request().postData() || '{}').changes?.length ? route.continue() : route.abort()
+  await page.route('**/v1/sync', own)
+  await second.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).click()
+  await there('Details')
+  await there('Move to bin')
+  await second.getByLabel('View',{exact:true}).selectOption('Recycle bin')
+  await there('bill.txt')
+  const deleted = second.waitForResponse(response => response.url().endsWith('/v1/sync') &&
+    /"deleted":true/.test(response.request().postData() || '') && response.ok())
+  await there('Delete permanently')
+  await deleted
+  await page.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).click()
+  await click('Details')
+  const replacement = page.waitForEvent('filechooser')
+  await click('Upload new version')
+  await (await replacement).setFiles({name:'bill.txt',mimeType:'text/plain',buffer:Buffer.from('never kept')})
+  const lost = page.locator('dialog[open]',{hasText:'New version not saved'})
+  await lost.getByText('“bill.txt” was deleted for good on another device').waitFor()
+  await page.getByText('The new version was not saved.',{exact:true}).waitFor()
+  assert.equal(await page.getByText('Upload complete.',{exact:true}).count(),0)
+  await lost.getByRole('button',{name:'Close',exact:true}).click()
+  assert.equal(await page.getByTitle('Receipts / 2026 / bill.txt',{exact:true}).count(),0)
+  await page.unroute('**/v1/sync', own)
+  await other.close()
   console.log('myfiles e2e passed')
 } finally {
   await browser.close()

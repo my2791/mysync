@@ -41,16 +41,22 @@ data:
 
 - edits to different fields or different lines are merged;
 - edits that collide are both kept, one of them as a "conflict copy";
-- an edit beats a deletion made elsewhere.
+- an edit beats a deletion made elsewhere, except that of a file deleted
+  for good (see History).
 
 **History.** The server keeps every version it ever accepted, deletions
 included. The apps can show them and restore one. The one exception is a
 file deleted for good from the Myfiles bin: once the server has that
 deletion, the app has it remove the file's encrypted data, every version of
-it, and the room it took is free again. That cannot be undone. If another
-device edits or restores the file before it hears of the deletion, the edit
-wins as always and the file is back; where its data was already removed, it
-is back without content. The photos of a book in Mybooks and of a recipe in
+it, and the room it took is free again. That cannot be undone. Where
+another device edits or restores the file without having heard, what the
+server gets first decides. An edit it has before the deletion wins as
+always: the file stays, with its data. Once it has the deletion, that
+stands, even before the data is removed: the other device drops its restore,
+its edit or its new version of the file when it syncs, and the Myfiles web
+app says so of a new version. (An app from before this rule sends its edit
+again all the same, and the file is then back, without content where its
+data was already removed.) The photos of a book in Mybooks and of a recipe in
 Myrecipes are kept the same way and go the same way: when one is deleted, or
 when the bin its book or its recipe is in is emptied.
 

@@ -34,12 +34,11 @@ pub(crate) fn holds_data(kind: &str) -> bool {
 }
 
 /// Whether a deletion, sealed by a device at `version`, is that of an item
-/// that keeps data, which this device has changed (`ours`, from `base`)
-/// without having heard: see where `Replica::apply_remote` asks. A
-/// deletion from before what the change started from is none: the server
-/// has handed out an old one again.
-pub(crate) fn gone_with_its_data(ours: &Content, version: u64, base: &Option<Content>) -> bool {
-    let known = base.as_ref().map_or(ours.version, |base| base.version);
+/// that keeps data, which this device has changed (`ours`) without having
+/// heard: see where `Replica::apply_remote` asks. `known` is the version
+/// this device knows the server to have had. A deletion that is not newer
+/// is none: the server has handed out an old one again.
+pub(crate) fn gone_with_its_data(ours: &Content, version: u64, known: u64) -> bool {
     holds_data(&ours.kind) && ours.fields.contains_key("data") && version > known
 }
 
@@ -412,6 +411,69 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A device has changed a file of which the server has confirmed nothing
+    // to it. The device made the file and the answer to the request that
+    // took it to the server was lost; or it stopped before it had stored
+    // that anything was sent; or the server was put back to an older state,
+    // and the device has forgotten what it knew of it. Another device has
+    // the file, and deletes it for good. However often the first has
+    // changed the file, that says nothing of what the server had: the
+    // deletion stands.
+    #[test]
+    fn a_file_deleted_for_good_is_not_brought_back_by_changes_the_server_confirmed_nothing_of() {
+        let key = [1; 32];
+        let mut manifest = Manifest::new(1000, String::new()).unwrap();
+        manifest.push(&[1; 1000]).unwrap();
+        let file = |name: &str, binned: bool| {
+            let mut fields = json!({ "name": name, "folder": false, "parent": "", "data": manifest });
+            if binned {
+                fields["trashed"] = json!(1);
+            }
+            fields.as_object().unwrap().clone()
+        };
+        for lost in ["the answer", "what was stored of sending", "what the server knew"] {
+            let (mut server, mut a, mut b) = (Server::default(), Replica::new(key), Replica::new(key));
+            server.epoch = "first".into();
+            let id = b.save_file("", file("made", false), 1).unwrap();
+            let stored = b.drain_persist().unwrap();
+            if lost == "what the server knew" {
+                sync(&mut b, &mut server);
+                server.epoch = "second".into();
+                sync(&mut b, &mut server);
+            } else {
+                let request = b.begin_sync().unwrap();
+                server.sync(&request);
+                b.abort_sync();
+            }
+            if lost == "what was stored of sending" {
+                let stored: Vec<(String, String)> =
+                    stored.into_iter().filter_map(|op| Some((op.key, op.value?))).collect();
+                b = Replica::load(key, stored.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap();
+            }
+            sync(&mut a, &mut server);
+            a.save_file(&id, file("made", true), 2).unwrap();
+            sync(&mut a, &mut server);
+            a.delete_binned_file(&id, 3).unwrap();
+            sync(&mut a, &mut server);
+            assert!(server.items[id.as_str()].deleted);
+
+            // Changed here as often as there, and once more.
+            for (later, name) in ["one", "two", "three"].into_iter().enumerate() {
+                b.save_file(&id, file(name, false), 4 + later as i64).unwrap();
+            }
+            sync(&mut b, &mut server);
+            assert!(b.get(&id).is_none() && b.files().is_empty(), "lost: {lost}");
+            assert_eq!(b.unsent(), 0);
+            assert!(server.items[id.as_str()].deleted);
+            sync(&mut a, &mut server);
+            assert!(a.files().is_empty());
+            // Nothing of it is under a version this device knows the server
+            // to have: all of its data is put down to be removed.
+            assert_eq!(b.file_removals(), [id.as_str()]);
+            assert_eq!(b.file_removal_chunks(&id, &[]), manifest.chunks);
+        }
+    }
 
     // One device deletes a file for good, and the server has the deletion.
     // Another, which has not heard, takes the file out of the bin, or

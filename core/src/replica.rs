@@ -910,7 +910,19 @@ impl Replica {
             return Ok(());
         }
 
-        // Changed here and on another device.
+        // Changed here and on another device. What this device knows the
+        // server to have had of the item is what the change started from.
+        // Of an item the server never confirmed to it, that is nothing,
+        // however often it was changed here since: it was made here, and
+        // the answer to the request that took it there was lost, or the
+        // server was put back to an older state and forgotten
+        // (`offer_everything_again`). A version that stood against a
+        // deletion is numbered above it (`stand`).
+        let known = match &ours.base {
+            Some(base) => base.version,
+            None if ours.server_rev == 0 => 0,
+            None => ours.content.version,
+        };
         match (ours.deleted, theirs) {
             // Deleted on both sides.
             (true, Remote::Gone(_) | Remote::Unproven) => {
@@ -939,11 +951,11 @@ impl Replica {
             // server remove the data, at once or soon. Brought back by
             // this edit, as below, it would name data that is gone: a
             // file every device lists and none can open. So the deletion
-            // stands, where it is one of what this edit started from, and
-            // the edit goes with the file. (Where the edit reached the
-            // server first, it is the deletion that loses, further up,
-            // and the data stays.)
-            (false, Remote::Gone(version)) if crate::files::gone_with_its_data(&ours.content, version, &ours.base) => {
+            // stands, where it is newer than what this device knows the
+            // server to have had, and the edit goes with the file. (Where
+            // the edit reached the server first, it is the deletion that
+            // loses, further up, and the data stays.)
+            (false, Remote::Gone(version)) if crate::files::gone_with_its_data(&ours.content, version, known) => {
                 self.entries.remove(id);
                 self.seen_deleted.insert(id.clone());
                 // What this edit had of data that the server never saw.

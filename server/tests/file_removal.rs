@@ -476,6 +476,44 @@ async fn a_file_deleted_for_good_stays_deleted_when_another_device_restores_it_l
     // No device has a file whose data is gone.
     sync(&app, &laptop, &mut on_laptop).await;
     assert!(on_laptop.get(&id).is_none() && on_laptop.files().is_empty());
+
+    // The same for a file the phone made, where the answer to the sync
+    // that took it to the server never came. The server confirmed nothing
+    // of it to the phone, whatever the phone has done to it since.
+    let mut manifest = Manifest::new(1000, String::new()).unwrap();
+    let sealed = manifest.push(&chunk(2)).unwrap();
+    let hash = manifest.chunks[0].clone();
+    assert_eq!(call(&app, "POST", &object(&hash), &phone.token, sealed).await.0, StatusCode::NO_CONTENT);
+    let file = |name: &str, trashed: bool| {
+        let mut fields = json!({ "name": name, "folder": false, "parent": "", "data": manifest });
+        if trashed {
+            fields["trashed"] = json!(1);
+        }
+        fields.as_object().unwrap().clone()
+    };
+    let id = on_phone.save_file("", file("made", false), 4).unwrap();
+    let request = phone.sync_request(&mut on_phone).unwrap();
+    let taken: Value = serde_json::from_str(&send(&app, request).await.body).unwrap();
+    assert_eq!(taken["accepted"][0]["id"], json!(id));
+    on_phone.abort_sync();
+    sync(&app, &laptop, &mut on_laptop).await;
+    on_laptop.save_file(&id, file("made", true), 5).unwrap();
+    sync(&app, &laptop, &mut on_laptop).await;
+    on_laptop.delete_binned_file(&id, 6).unwrap();
+    sync(&app, &laptop, &mut on_laptop).await;
+    assert_eq!(remove_deleted(&app, &laptop, &mut on_laptop).await, [204]);
+    assert_eq!(call(&app, "GET", &object(&hash), &laptop.token, vec![]).await.0, StatusCode::NOT_FOUND);
+    on_phone.save_file(&id, file("one", false), 7).unwrap();
+    on_phone.save_file(&id, file("two", false), 8).unwrap();
+    sync(&app, &phone, &mut on_phone).await;
+    assert!(on_phone.get(&id).is_none() && on_phone.files().is_empty());
+    assert_eq!(on_phone.unsent(), 0);
+    // What the phone had of it is the phone's to have removed: the server
+    // has none of it left, and the phone's list is done with.
+    assert_eq!(remove_deleted(&app, &phone, &mut on_phone).await, [204]);
+    assert_eq!(remove_deleted(&app, &phone, &mut on_phone).await, [] as [u16; 0]);
+    sync(&app, &laptop, &mut on_laptop).await;
+    assert!(on_laptop.files().is_empty());
     let (third, mut on_third) = device(&app, "ann", "a long password").await;
     sync(&app, &third, &mut on_third).await;
     assert!(on_third.files().is_empty());
