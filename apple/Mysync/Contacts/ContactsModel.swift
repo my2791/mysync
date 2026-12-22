@@ -111,7 +111,10 @@ func howManyContacts(_ count: some BinaryInteger) -> String {
 func birthdayText(_ day: String) -> String {
     let parts = day.hasPrefix("--") ? ["", String(day.dropFirst(2).prefix(2)), String(day.suffix(2))] : day.split(separator: "-").map(String.init)
     guard parts.count == 3, let month = Int(parts[1]), let date = Int(parts[2]), (1...12).contains(month) else { return day }
-    let name = Calendar(identifier: .gregorian).monthSymbols[month - 1]
+    // A calendar made from its identifier has no locale, and names its months "M12".
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.locale = .current
+    let name = calendar.monthSymbols[month - 1]
     return parts[0].isEmpty ? "\(date) \(name)" : "\(date) \(name) \(Int(parts[0]) ?? 0)"
 }
 
