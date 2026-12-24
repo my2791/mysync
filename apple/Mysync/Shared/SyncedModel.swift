@@ -15,6 +15,7 @@ class SyncedModel: ObservableObject {
 
     private static let editSyncDelay = 1.5
     private static let idleSyncInterval = 20.0
+    private static let wakeRetryDelay = 1.0
 
     let info: SessionInfo
     let replica: Replica
@@ -42,6 +43,7 @@ class SyncedModel: ObservableObject {
     private var adopting = false
     private var pending: Task<Void, Never>?
     private var ticker: Task<Void, Never>?
+    private var retryOnWake = false
 
     /// `folder` is for an app whose records are read by an extension too; see RecordStore.
     init(info: SessionInfo, folder: URL? = nil) throws {
@@ -160,6 +162,8 @@ class SyncedModel: ObservableObject {
     /// Syncs now and every 20 seconds, for as long as the app is in front.
     func start() {
         ticker?.cancel()
+        retryOnWake = true
+        if connection == .offline { connection = .ok }
         ticker = Task { [weak self] in
             while !Task.isCancelled {
                 self?.syncSoon(after: 0)
@@ -169,6 +173,7 @@ class SyncedModel: ObservableObject {
     }
 
     func stop() {
+        retryOnWake = false
         ticker?.cancel()
         pending?.cancel()
     }
@@ -229,6 +234,7 @@ class SyncedModel: ObservableObject {
         }
         syncing = true
         var fetchMore = false
+        var retry = false
         let (replica, session, store) = (replica, session, store)
         do {
             // Sealing and opening records is work: not for the main thread.
@@ -275,7 +281,15 @@ class SyncedModel: ObservableObject {
                 sessionEnded()
                 return
             }
-            connection = unreachable ? .offline : .problem(message)
+            // A cancelled background refresh says nothing about reachability.
+            if !unreachable {
+                connection = .problem(message)
+            } else if !Task.isCancelled {
+                // iOS may still be bringing the network back up. Give the
+                // first foreground sync one more try before reporting it.
+                retry = retryOnWake
+                if !retry { connection = .offline }
+            }
             // The server answered, and would not take the sync: an app may
             // know something to do about that, as where the account is full.
             // Not for a sync that only fetched: a layer asks for that one
@@ -287,6 +301,7 @@ class SyncedModel: ObservableObject {
         } catch {
             connection = .problem(error.localizedDescription)
         }
+        if !Task.isCancelled { retryOnWake = false }
         syncing = false
         if adopting { adopt() }
         if again, chained {
@@ -295,6 +310,8 @@ class SyncedModel: ObservableObject {
             syncSoon(after: 0)
         } else if fetchMore {
             syncSoon(after: 0, fetching: true)
+        } else if retry {
+            syncSoon(after: Self.wakeRetryDelay, fetching: fetching)
         }
     }
 
@@ -317,6 +334,7 @@ class SyncedModel: ObservableObject {
 
     /// The sync in a few words, as the core puts it; nothing when all is saved.
     var status: String? {
+        if connection == .offline, unsent == 0 { return "Server unreachable" }
         var problem = ""
         if case let .problem(text) = connection { problem = text }
         let status = syncStatus(unsent: unsent, syncing: syncing, fetching: fetching, offline: connection == .offline, problem: problem)
