@@ -149,9 +149,9 @@ phone, all optional; password, website, the key for one-time codes, notes) in th
 the notes: same server, same password, same encryption. The notes apps do not
 show logins and the vault does not show notes. **Reports** look through the
 logins on the device and say what they find. *Duplicates*: logins saved more than once (same site and username, or email or phone when there is no username) and
-passwords that more than one login uses. *Weak passwords*: logins whose password is easy to guess, each with
+passwords that more than one login uses. *Weak passwords*: logins with passwords shorter than 12 characters or scoring below 3, each with
 its score from 0 to 4 and what makes it weak, the weakest first; the score is [zxcvbn](https://crates.io/crates/zxcvbn)'s, which
-knows common passwords, words, names, dates and keyboard patterns and is told the login's own username and site, and a score below 3 is listed.
+knows common passwords, words, names, dates and keyboard patterns and is told the login's own username and site.
 No list of leaked passwords is asked, since that would mean contacting another service. Reports are worked out in the core
 (`core/src/reports.rs`), so the web and iOS vaults show the same ones, and
 nothing about them is sent to the server.
