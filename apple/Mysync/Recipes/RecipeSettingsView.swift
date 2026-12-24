@@ -31,15 +31,25 @@ struct RecipeSettingsView: View {
                 }
                 Section {
                     Picker("Model", selection: Binding(get: { recipes.settings.model }, set: { recipes.setModel($0) })) {
-                        ForEach(recipeModels(), id: \.id) { model in
-                            Text(model.id.hasPrefix("gpt-") ? "ChatGPT · \(model.name)" : model.name).tag(model.id)
+                        // The model that was chosen is shown for as long as it is:
+                        // also one that is gone, or that this device has not heard of.
+                        if !recipes.models.contains(where: { $0.id == recipes.settings.model }) {
+                            Text(label(recipes.settings.model, recipes.modelName(recipes.settings.model)) + (recipes.settings.modelAvailable ? "" : " (no longer available)"))
+                                .tag(recipes.settings.model)
                         }
+                        ForEach(recipes.models, id: \.id) { model in
+                            Text(label(model.id, model.name)).tag(model.id)
+                        }
+                    }
+                    if !recipes.settings.modelAvailable {
+                        Text("\(recipes.modelName(recipes.settings.model)) is no longer available. Choose another model to read recipes with.")
+                            .font(.footnote).foregroundStyle(.red)
                     }
                 } header: {
                     Text("Read by")
                 } footer: {
                     Text(recipes.usesOpenAI
-                        ? "Choose mini for lower cost or GPT-5.4 for more complex recipes."
+                        ? "Smaller models such as mini cost less. Larger ones suit more complex recipes."
                         : "Opus works best for handwriting and identifying dishes. Sonnet costs less, and Haiku suits printed recipes and text.")
                 }
                 keySection
@@ -123,6 +133,12 @@ struct RecipeSettingsView: View {
                 language = changed
             }
         }
+        .onAppear { recipes.refreshModels() }
+    }
+
+    /// How a model stands in the list: Claude's names say whose they are.
+    private func label(_ id: String, _ name: String) -> String {
+        id.hasPrefix("gpt-") ? "ChatGPT · \(name)" : name
     }
 
     /// The selected provider's key: whether one is kept, how it ends, and
@@ -155,7 +171,7 @@ struct RecipeSettingsView: View {
             Text(recipes.usesOpenAI
                 ? "Use a key from platform.openai.com. OpenAI bills API usage separately from your ChatGPT subscription."
                 : "Use a key from the Claude Console (platform.claude.com). Anthropic bills API usage separately from your Claude subscription.")
-            Text("Each provider’s key is encrypted and synced across your devices. Only the selected provider receives its key when you read a recipe.")
+            Text("Each provider’s key is encrypted and synced across your devices. It is sent to that provider alone: to read a recipe, and to see which models there are.")
         }
     }
 

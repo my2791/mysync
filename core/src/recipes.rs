@@ -10,9 +10,10 @@
 //! address of a page is handed to a model that reads it, and what the
 //! model says is put into the form for the cook to correct ([`scan`]).
 //! The core writes the question and reads the answer; the app carries
-//! both, straight to the model's provider and nowhere else. Nothing is
+//! both, straight to the model's provider and nowhere else. No recipe is
 //! sent unless the user asks, and the key it is sent with is the user's
-//! own, kept with the account's settings for recipes.
+//! own, kept with the account's settings for recipes. Which models there
+//! are to choose from is asked of the providers too ([`models`]).
 //!
 //! An ingredient is kept in its parts, how much of what, so that a recipe
 //! for four can be shown for six ([`amounts`]). The steps are kept as
@@ -34,10 +35,12 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 pub mod amounts;
+pub mod models;
 mod photos;
 pub mod scan;
 mod search;
 
+pub use models::{Header, ListRequest, Provider};
 pub use photos::{Photo, Role};
 pub use scan::{ModelRequest, Picture, Scan, ScanStep, Scanned};
 pub use search::{Field, Listing, Query, SavedView, Sort, TypedView};
@@ -503,25 +506,12 @@ pub struct Counts {
     pub binned: usize,
 }
 
-/// The first model is the default. The model determines both the endpoint and the key.
-pub const MODELS: [(&str, &str); 5] = [
-    ("claude-opus-5-5", "Claude Opus 5.5"),
-    ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
-    ("claude-haiku-5-5", "Claude Haiku 5.5"),
-    ("gpt-5.4-mini", "GPT-5.4 mini"),
-    ("gpt-5.4", "GPT-5.4"),
-];
-
-fn uses_openai(model: &str) -> bool {
-    model.starts_with("gpt-")
-}
-
-fn key_field(model: &str) -> &'static str {
-    // Keep the original Claude field so existing accounts need no migration.
-    if uses_openai(model) {
-        OPENAI_KEY
-    } else {
-        "key"
+/// The field a provider's key is kept in.
+fn key_field(provider: Provider) -> &'static str {
+    match provider {
+        // Keep the original Claude field so existing accounts need no migration.
+        Provider::Anthropic => "key",
+        Provider::OpenAi => OPENAI_KEY,
     }
 }
 const LANGUAGE: &str = "English";
@@ -533,8 +523,11 @@ pub struct Settings {
     /// The language every recipe that is read is written down in, in the
     /// user's own words: "English", "Deutsch".
     pub language: String,
-    /// The model that reads: one of [`MODELS`].
+    /// The model that reads. It determines both the endpoint and the key.
     pub model: String,
+    /// Whether it can still be used, as far as this device knows. Where
+    /// it cannot, nothing is read until another is chosen.
+    pub model_available: bool,
     /// Whether a key is kept. The key itself is not handed out: it is for
     /// [`Replica::scan_request`] alone.
     pub has_key: bool,
@@ -794,19 +787,26 @@ impl Replica {
         said.into_iter().find(|said| !said.is_empty()).unwrap_or_default().to_string()
     }
 
+    /// The model that was chosen, whether or not this device knows it:
+    /// another device may have a newer list. Without a choice, the default.
     fn recipe_model(&self) -> String {
         let model = self.recipe_setting("model");
-        MODELS.iter().find(|(id, _)| *id == model).unwrap_or(&MODELS[0]).0.into()
+        if model.is_empty() {
+            models::DEFAULT.into()
+        } else {
+            model
+        }
     }
 
     /// Settings default to English, Claude Opus and no API keys.
     pub fn recipe_settings(&self) -> Settings {
         let language = self.recipe_setting("language");
         let model = self.recipe_model();
-        let key = self.recipe_setting(key_field(&model));
+        let key = self.recipe_setting(key_field(Provider::of(&model)));
         let ending: Vec<char> = key.chars().rev().take(4).collect();
         Settings {
             language: if language.is_empty() { LANGUAGE.into() } else { language },
+            model_available: self.recipe_model_available(&model),
             model,
             has_key: !key.is_empty(),
             // Of a key too short to be one, nothing is shown.
@@ -852,9 +852,9 @@ impl Replica {
         self.set_recipe_setting("language", &language, now)
     }
 
-    /// Says which model reads: one of [`MODELS`].
+    /// Says which model reads: one of [`Replica::recipe_models`].
     pub fn set_recipe_model(&mut self, model: &str, now: i64) -> Result<()> {
-        if !MODELS.iter().any(|(id, _)| *id == model) {
+        if !self.recipe_models().iter().any(|known| known.id == model) {
             return Err(Error::Refused("that is none of the models a recipe can be read by".into()));
         }
         self.set_recipe_setting("model", model, now)
@@ -869,7 +869,7 @@ impl Replica {
         if key.len() > 400 || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Error::Refused("that is no API key: one is a single line without spaces".into()));
         }
-        let field = key_field(&self.recipe_model());
+        let field = key_field(Provider::of(&self.recipe_model()));
         if field == OPENAI_KEY && key.starts_with("sk-ant-") {
             return Err(Error::Refused("this looks like a Claude key. Choose Claude or enter an OpenAI key".into()));
         }
@@ -886,8 +886,13 @@ impl Replica {
     /// `browser` says that a web page sends it.
     pub fn scan_request(&self, scan: &Scan, browser: bool) -> Result<ModelRequest> {
         let settings = self.recipe_settings();
-        let key = self.recipe_setting(key_field(&settings.model));
-        scan::request(&key, &settings.model, &settings.language, scan, browser)
+        if !settings.model_available {
+            let name = self.recipe_model_name(&settings.model);
+            return Err(Error::Refused(format!("{name} is no longer available. Choose another model in the settings")));
+        }
+        let key = self.recipe_setting(key_field(Provider::of(&settings.model)));
+        let stand_in = self.recipe_models().iter().any(|known| known.id == settings.model && known.stand_in);
+        scan::request(&key, &settings.model, stand_in, &settings.language, scan, browser)
     }
 
     // ---- a copy of everything, and what a sync did ----
@@ -1501,9 +1506,10 @@ mod tests {
         // An empty key forgets the one there was.
         replica.set_recipe_key("", 5).unwrap();
         assert!(!replica.recipe_settings().has_key);
-        // A model this version does not know is the first there is.
+        // A model chosen on a device that knows more is kept and used.
         replica.set_recipe_setting("model", "claude-next", 6).unwrap();
-        assert_eq!(replica.recipe_settings().model, "claude-opus-5-5");
+        let settings = replica.recipe_settings();
+        assert_eq!((settings.model.as_str(), settings.model_available), ("claude-next", true));
     }
 
     #[test]

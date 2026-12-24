@@ -24,7 +24,7 @@ private struct Chosen: Identifiable {
 /// with what it read, to be checked; or it is typed in.
 struct RecipeAddView: View {
     @ObservedObject var recipes: RecipesModel
-    /// Leaves this form for the settings: for the API key.
+    /// Leaves this form for the settings: for the API key, or for another model.
     let settings: () -> Void
     /// Called with the new recipe's id once it is stored.
     let added: (String) -> Void
@@ -67,6 +67,12 @@ struct RecipeAddView: View {
                         Label(recipes.usesOpenAI ? "Reading a recipe needs your own OpenAI API key." : "Reading a recipe needs your own Claude API key.", systemImage: "key")
                             .font(.subheadline)
                         Button("Add it in the settings", action: settings)
+                    }
+                } else if !recipes.settings.modelAvailable {
+                    Section {
+                        Label("\(recipes.modelName(recipes.settings.model)) is no longer available.", systemImage: "exclamationmark.triangle")
+                            .font(.subheadline)
+                        Button("Choose another model in the settings", action: settings)
                     }
                 }
                 Section {
@@ -186,6 +192,7 @@ struct RecipeAddView: View {
             }
         }
         .onChange(of: kind) { _ in problem = "" }
+        .onAppear { recipes.refreshModels() }
         .onDisappear { asking?.cancel() }
     }
 
@@ -252,7 +259,7 @@ struct RecipeAddView: View {
     }
 
     private var waitingText: String {
-        let model = modelName(recipes.settings.model)
+        let model = recipes.modelName(recipes.settings.model)
         return kind == .link
             ? "\(model) is fetching the page and reading it. This can take a minute or two…"
             : "\(model) is reading. This can take a minute…"

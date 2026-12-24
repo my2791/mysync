@@ -64,6 +64,34 @@ final class MysyncCoreTests: XCTestCase {
         XCTAssertThrowsError(try registerRequest(server: "http://sync.local", username: "ada", password: "correct horse battery"))
     }
 
+    /// Which models there are is asked of the provider, and an answer that is no list changes nothing.
+    func testTheModelsAreRefreshed() throws {
+        let replica = try Replica(masterKey: Data(repeating: 7, count: 32).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: ""), records: [])
+        XCTAssertTrue(replica.recipeModelRequests().isEmpty)
+        try replica.setRecipeKey(key: "sk-ant-test-1234", now: 1)
+        try replica.setRecipeModel(model: "claude-opus-5-5", now: 1)
+        let request = try XCTUnwrap(replica.recipeModelRequests().first)
+        XCTAssertTrue(request.url.hasPrefix("https://api.anthropic.com/v1/models"))
+        XCTAssertEqual(request.headers.first { $0.name == "x-api-key" }?.value, "sk-ant-test-1234")
+
+        let before = replica.recipeModels()
+        XCTAssertFalse(replica.takeRecipeModels(request: request, response: Response(status: 0, body: ""), now: 2))
+        XCTAssertEqual(replica.recipeModels(), before)
+
+        let yes = ["supported": true]
+        let can: [String: Any] = ["image_input": yes, "structured_outputs": yes, "effort": ["medium": yes], "thinking": ["types": ["adaptive": yes]]]
+        let next: [String: Any] = ["id": "claude-next", "display_name": "Claude Next", "capabilities": can]
+        let list: [String: Any] = ["data": [next], "has_more": false]
+        let answer = Response(status: 200, body: String(decoding: try JSONSerialization.data(withJSONObject: list), as: UTF8.self))
+        XCTAssertTrue(replica.takeRecipeModels(request: request, response: answer, now: 3))
+        XCTAssertEqual(replica.recipeModels().first?.name, "Claude Next")
+        XCTAssertFalse(replica.recipeSettings().modelAvailable)
+        XCTAssertEqual(replica.recipeModelName(id: "claude-opus-5-5"), "Claude Opus 5.5")
+        try replica.setRecipeModel(model: "claude-next", now: 4)
+        XCTAssertTrue(replica.recipeSettings().modelAvailable)
+    }
+
     /// A recipe is read by Claude: the core writes what is asked and reads
     /// what comes back, and an app only carries it. Here the answer is made up.
     func testARecipeIsReadAndKept() throws {
@@ -76,7 +104,8 @@ final class MysyncCoreTests: XCTestCase {
         let settings = replica.recipeSettings()
         XCTAssertTrue(settings.hasKey)
         XCTAssertEqual(settings.keyEnding, "1234")
-        XCTAssertTrue(recipeModels().contains { $0.id == settings.model })
+        XCTAssertTrue(settings.modelAvailable)
+        XCTAssertTrue(replica.recipeModels().contains { $0.id == settings.model })
 
         let request = try replica.scanRecipeRequest(
             source: .paper, text: "My aunt’s handwriting", pictures: [RecipePicture(mime: "image/jpeg", bytes: Data([0xFF, 0xD8, 0xFF, 0xE0]))]
