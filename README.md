@@ -329,8 +329,9 @@ can do what reading takes. Anthropic says so of each model; OpenAI does not,
 so its general models from GPT-5 on are taken by their names. The last list
 stays on the device, encrypted, and is used when a provider cannot be reached.
 Without one, the models that came with the app are offered. If the chosen
-model is no longer in its provider's list, the app asks for another before
-it reads anything, and never changes it by itself.
+model is no longer in its provider's list, or the list says that it cannot
+read recipes, the app asks for another before it reads anything, and never
+changes it by itself.
 
 Ingredients are kept as lines of an amount, a unit, a name and a note, with
 headings over groups of them, so a recipe can be shown for more or fewer

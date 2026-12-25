@@ -852,9 +852,11 @@ impl Replica {
         self.set_recipe_setting("language", &language, now)
     }
 
-    /// Says which model reads: one of [`Replica::recipe_models`].
+    /// Says which model reads: one of [`Replica::recipe_models`], or what a
+    /// provider begins with ([`Replica::default_recipe_model`]).
     pub fn set_recipe_model(&mut self, model: &str, now: i64) -> Result<()> {
-        if !self.recipe_models().iter().any(|known| known.id == model) {
+        let begins = self.default_recipe_model(Provider::of(model));
+        if model != begins && !self.recipe_models().iter().any(|known| known.id == model) {
             return Err(Error::Refused("that is none of the models a recipe can be read by".into()));
         }
         self.set_recipe_setting("model", model, now)

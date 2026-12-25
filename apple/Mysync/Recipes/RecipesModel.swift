@@ -136,6 +136,15 @@ final class RecipesModel: SyncedModel {
         id.isEmpty ? "The model" : replica.recipeModelName(id: id)
     }
 
+    /// The providers that have no model to offer and are not the chosen
+    /// one's, each by the model that stands for it: chosen, it leads to
+    /// that provider's key.
+    var withoutModels: [String] {
+        [false, true].map { replica.defaultRecipeModel(openai: $0) }.filter { id in
+            id != settings.model && !models.contains { $0.id == id }
+        }
+    }
+
     /// Asks each provider there is a key for which models it has now, with
     /// that key and nothing else. The list is kept on this device; where a
     /// provider gives none, the one from before stays, and nothing is said.
@@ -155,7 +164,7 @@ final class RecipesModel: SyncedModel {
     /// Which of `models` reads the recipes.
     func setModel(_ model: String) {
         // The one that is chosen but gone is in the picker too: tapped again, it changes nothing.
-        guard models.contains(where: { $0.id == model }) else { return }
+        guard model != settings.model else { return }
         change { try replica.setRecipeModel(model: model, now: now()) }
     }
 

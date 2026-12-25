@@ -1163,16 +1163,18 @@ async function openRecipes(session) {
           ? 'Smaller models such as mini cost less. Larger ones suit more complex recipes.'
           : 'Opus works best for handwriting and identifying dishes. Sonnet costs less, and Haiku suits printed recipes and text.'
       }
-      const choices = recipes.models().filter(({ id }) => providerOf(id) === current).map(({ id, name }) => ({ id, name, gone: false }))
+      const offered = recipes.models().filter(({ id }) => providerOf(id) === current).map(({ id, name }) => ({ id, name, gone: false }))
       // The model that was chosen is shown for as long as it is: also one that is gone, or that this device has not heard of.
-      if (!choices.some(({ id }) => id === settings.model)) {
-        choices.unshift({ id: settings.model, name: recipes.modelName(settings.model), gone: !settings.modelAvailable })
-      }
+      const choices = offered.some(({ id }) => id === settings.model)
+        ? offered
+        : [{ id: settings.model, name: recipes.modelName(settings.model), gone: !settings.modelAvailable }, ...offered]
       if (JSON.stringify(choices) !== displayedModels) {
         displayedModels = JSON.stringify(choices)
         model.replaceChildren(...choices.map(({ id, name, gone }) => h('option', { value: id, disabled: gone }, gone ? `${name} (no longer available)` : name)))
       }
-      modelGone.textContent = settings.modelAvailable ? '' : `${recipes.modelName(settings.model)} is no longer available. Choose another model to read recipes with.`
+      modelGone.textContent = settings.modelAvailable ? '' : offered.length
+        ? `${recipes.modelName(settings.model)} is no longer available. Choose another model to read recipes with.`
+        : 'This key has no model that can read recipes. Use another key or another provider.'
       keyState.textContent = settings.hasKey ? `A key is kept${settings.keyEnding ? `: it ends in ${settings.keyEnding}` : ''}.` : 'No key yet.'
       forgetKey.classList.toggle('hidden', !settings.hasKey)
       if (document.activeElement !== language) language.value = settings.language

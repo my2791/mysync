@@ -82,8 +82,9 @@ struct Kept {
     models: Vec<Model>,
     /// Which key it was given for: see [`mark`].
     asked_with: String,
-    /// The chosen model, where the list was without it.
-    missing: Option<Model>,
+    /// The models that cannot be used with that key: those the provider
+    /// says so of, and those known here that its list was without.
+    gone: Vec<Model>,
 }
 
 /// What to ask a provider for its models: a GET of `url` with these
@@ -92,6 +93,9 @@ struct Kept {
 pub struct ListRequest {
     pub url: String,
     pub headers: Vec<Header>,
+    /// Which question it is, counted since the app was opened: an answer
+    /// to an earlier one does not replace that to a later one. Not sent.
+    pub number: u64,
 }
 
 /// What reads until a model is chosen.
@@ -126,26 +130,36 @@ pub(super) fn anthropic_headers(key: &str, browser: bool) -> Vec<Header> {
     headers
 }
 
-fn list_request(provider: Provider, key: &str, browser: bool) -> ListRequest {
+fn list_request(provider: Provider, key: &str, browser: bool, number: u64) -> ListRequest {
     match provider {
         Provider::Anthropic => {
             let mut headers = anthropic_headers(key, browser);
             headers.push(Header::new("anthropic-beta", FALLBACK));
-            ListRequest { url: ANTHROPIC_MODELS.into(), headers }
+            ListRequest { url: ANTHROPIC_MODELS.into(), headers, number }
         }
         Provider::OpenAi => ListRequest {
             url: OPENAI_MODELS.into(),
             headers: vec![Header::new("authorization", &format!("Bearer {key}"))],
+            number,
         },
     }
 }
 
-/// A Claude model, if it takes everything [`super::scan::request`] sends.
+/// What a Claude model has to be capable of to take everything
+/// [`super::scan::request`] sends. The version of web fetch a link is read
+/// with came with the models that think adaptively, and the list has no
+/// word of its own for it.
+const NEEDED: [&str; 4] = ["image_input", "structured_outputs", "effort/medium", "thinking/types/adaptive"];
+
+/// Whether Anthropic says of a model that it is capable of something, or
+/// that it is not; nothing where it does not say.
+fn capable(entry: &Value, what: &str) -> Option<bool> {
+    entry.pointer(&format!("/capabilities/{what}/supported"))?.as_bool()
+}
+
+/// A Claude model, if it can read recipes.
 fn anthropic_model(entry: &Value) -> Option<Model> {
-    let can = |what: &str| entry.pointer(&format!("/capabilities/{what}/supported")) == Some(&Value::Bool(true));
-    // The version of web fetch a link is read with came with the models
-    // that think adaptively, and the list has no word of its own for it.
-    let reads = ["image_input", "structured_outputs", "effort/medium", "thinking/types/adaptive"].into_iter().all(can);
+    let reads = NEEDED.iter().all(|what| capable(entry, what) == Some(true));
     let id = entry["id"].as_str().filter(|id| Provider::of(id) == Provider::Anthropic && !id.is_empty())?;
     if !reads {
         return None;
@@ -196,16 +210,19 @@ fn openai_model(entry: &Value) -> Option<Model> {
 struct Listed {
     /// The models that can read recipes, in its order.
     models: Vec<Model>,
-    /// The ids of all that are there, also of those that are not offered:
-    /// what is not known to fit is not gone.
-    there: Vec<String>,
+    /// The ids of the others that are there: what is not known to fit is
+    /// not gone.
+    others: Vec<String>,
+    /// The ids of those the provider says are retired or cannot do it.
+    refused: Vec<String>,
 }
 
-/// Reads a provider's answer; nothing when it is no whole list, or one of
-/// which nothing could be used: that says more of the answer than of the
-/// models.
+/// Reads a provider's answer; nothing when it is no whole list, or one
+/// that has nothing to offer without a word of why: that says more of the
+/// answer than of the models.
 fn read_list(provider: Provider, response: &Response, now: i64) -> Option<Listed> {
-    if !(200..300).contains(&response.status) {
+    // Any other success, such as 206, is not the whole list.
+    if response.status != 200 {
         return None;
     }
     let answer: Value = serde_json::from_str(&response.body).ok()?;
@@ -216,18 +233,29 @@ fn read_list(provider: Provider, response: &Response, now: i64) -> Option<Listed
     // As the list writes a date: "2026-12-24".
     let today = crate::export::iso(now);
     let today = today.get(..10)?;
-    let gone = |entry: &Value| match provider {
-        Provider::Anthropic => entry["lifecycle"] == "retired",
+    let refuses = |entry: &Value| match provider {
+        Provider::Anthropic => {
+            entry["lifecycle"] == "retired" || NEEDED.iter().any(|what| capable(entry, what) == Some(false))
+        }
         Provider::OpenAi => entry["shutdown_date"].as_str().is_some_and(|date| date < today),
     };
-    let entries: Vec<&Value> = answer["data"].as_array()?.iter().filter(|entry| !gone(entry)).collect();
     let read = match provider {
         Provider::Anthropic => anthropic_model,
         Provider::OpenAi => openai_model,
     };
-    let models: Vec<Model> = entries.iter().filter_map(|entry| read(entry)).collect();
-    let there = entries.iter().filter_map(|entry| Some(entry["id"].as_str()?.to_string())).collect();
-    (!models.is_empty()).then_some(Listed { models, there })
+    let mut listed = Listed { models: vec![], others: vec![], refused: vec![] };
+    for entry in answer["data"].as_array()? {
+        // An entry that names no model may stand for any of them.
+        let id = entry["id"].as_str().filter(|id| !id.is_empty())?.to_string();
+        if refuses(entry) {
+            listed.refused.push(id);
+        } else if let Some(model) = read(entry) {
+            listed.models.push(model);
+        } else {
+            listed.others.push(id);
+        }
+    }
+    (!listed.models.is_empty() || !listed.refused.is_empty()).then_some(listed)
 }
 
 impl Replica {
@@ -245,7 +273,9 @@ impl Replica {
         Provider::ALL.into_iter().flat_map(|provider| self.models_of(provider)).collect()
     }
 
-    /// The model to begin with when a provider is chosen.
+    /// The model to begin with when a provider is chosen. Where it has none
+    /// to offer that is one it no longer has, to stand for the provider: its
+    /// key can still be seen and replaced.
     pub fn default_recipe_model(&self, provider: Provider) -> String {
         let (known, there) = (built_in(provider), self.models_of(provider));
         let usual = known.iter().find(|model| there.iter().any(|one| one.id == model.id));
@@ -257,7 +287,9 @@ impl Replica {
     /// id itself where nothing more is known.
     pub fn recipe_model_name(&self, id: &str) -> String {
         let mut known = self.recipe_models();
-        known.extend(Provider::ALL.into_iter().filter_map(|provider| self.kept_models(provider)?.missing));
+        known.extend(
+            Provider::ALL.into_iter().filter_map(|provider| self.kept_models(provider)).flat_map(|kept| kept.gone),
+        );
         known.extend(Provider::ALL.into_iter().flat_map(built_in));
         let is =
             |model: &&Model| id == model.id || id.strip_prefix(&model.id).is_some_and(|end| end.starts_with("-20"));
@@ -265,41 +297,60 @@ impl Replica {
     }
 
     /// Whether a model can be used, as far as this device knows. It cannot
-    /// when it was the chosen one and the provider's list, asked for with
-    /// the key in use, was without it. A model that was chosen since, on
-    /// another device, may be newer than the list that is kept here.
+    /// when the provider's list, asked for with the key in use, says so or
+    /// was without it. A model this device never heard of can: it was chosen
+    /// on another, and may be newer than the list that is kept here.
     pub(super) fn recipe_model_available(&self, model: &str) -> bool {
         let provider = Provider::of(model);
         let key = self.recipe_setting(key_field(provider));
         let kept = self.kept_models(provider);
-        !kept.is_some_and(|kept| kept.missing.is_some_and(|gone| gone.id == model) && kept.asked_with == mark(&key))
+        !kept.is_some_and(|kept| kept.gone.iter().any(|gone| gone.id == model) && kept.asked_with == mark(&key))
     }
 
     /// What to send to hear which models there are now: a request to each
     /// provider there is a key for, with that provider's key alone.
     /// `browser` says that a web page sends it.
-    pub fn recipe_model_requests(&self, browser: bool) -> Vec<ListRequest> {
+    pub fn recipe_model_requests(&mut self, browser: bool) -> Vec<ListRequest> {
+        self.models_asked += 1;
+        let number = self.models_asked;
         let keys = Provider::ALL.into_iter().map(|provider| (provider, self.recipe_setting(key_field(provider))));
-        keys.filter(|(_, key)| !key.is_empty()).map(|(provider, key)| list_request(provider, &key, browser)).collect()
+        keys.filter(|(_, key)| !key.is_empty())
+            .map(|(provider, key)| list_request(provider, &key, browser, number))
+            .collect()
     }
 
     /// Keeps the list in a provider's answer to one of
     /// [`Replica::recipe_model_requests`]. Says whether that changed
     /// anything: an answer that is no list changes nothing, and neither
-    /// does one for a key that is no longer the one in use.
+    /// does one for a key that is no longer the one in use, or one that a
+    /// later answer has overtaken.
     pub fn take_recipe_models(&mut self, request: &ListRequest, response: &Response, now: i64) -> bool {
         let asked = |provider: &Provider| {
             let key = self.recipe_setting(key_field(*provider));
-            let same = |browser| list_request(*provider, &key, browser) == *request;
+            let same = |browser| list_request(*provider, &key, browser, request.number) == *request;
             (!key.is_empty() && (same(true) || same(false))).then(|| (*provider, mark(&key)))
         };
         let Some((provider, asked_with)) = Provider::ALL.iter().find_map(asked) else { return false };
-        let Some(Listed { models, there }) = read_list(provider, response, now) else { return false };
-        let chosen = self.recipe_model();
-        let there = Provider::of(&chosen) != provider || there.contains(&chosen);
+        if self.models_answered.get(provider.list_name()).is_some_and(|last| *last > request.number) {
+            return false;
+        }
+        let Some(Listed { models, others, refused }) = read_list(provider, response, now) else { return false };
+        self.models_answered.insert(provider.list_name(), request.number);
+        // What is known here and not in a whole list is gone, chosen or not:
+        // a sync may bring it back from a device that has not heard.
+        let mut known = refused;
+        known.push(self.recipe_model());
+        known.extend(built_in(provider).into_iter().map(|model| model.id));
+        let before = self.kept_models(provider).into_iter().flat_map(|kept| [kept.models, kept.gone]).flatten();
+        known.extend(before.map(|model| model.id));
+        known.retain(|id| Provider::of(id) == provider && !others.contains(id));
+        known.retain(|id| !models.iter().any(|model| model.id == *id));
+        known.sort();
+        known.dedup();
         // By the name it had: no list says it any more.
-        let missing = (!there).then(|| Model { name: self.recipe_model_name(&chosen), id: chosen, stand_in: false });
-        self.set_local(provider.list_name(), json!(Kept { models, asked_with, missing }))
+        let gone = known.into_iter().map(|id| Model { name: self.recipe_model_name(&id), id, stand_in: false });
+        let gone = gone.collect();
+        self.set_local(provider.list_name(), json!(Kept { models, asked_with, gone }))
     }
 }
 
@@ -358,7 +409,7 @@ mod tests {
         list(ids.iter().map(|id| json!({ "id": id, "object": "model", "shutdown_date": null })).collect())
     }
 
-    fn request(replica: &Replica, provider: Provider) -> ListRequest {
+    fn request(replica: &mut Replica, provider: Provider) -> ListRequest {
         let of = |request: &ListRequest| request.url.contains("anthropic") == (provider == Provider::Anthropic);
         replica.recipe_model_requests(true).into_iter().find(of).unwrap()
     }
@@ -500,7 +551,7 @@ mod tests {
     fn an_answer_for_another_key_is_not_taken() {
         let mut replica = replica();
         let (asked, answer) =
-            (request(&replica, Provider::Anthropic), list(vec![claude("claude-haiku-5-5", "Claude Haiku 5.5")]));
+            (request(&mut replica, Provider::Anthropic), list(vec![claude("claude-haiku-5-5", "Claude Haiku 5.5")]));
         // The key was replaced, or forgotten, while the provider was asked.
         for key in ["sk-ant-test-other", ""] {
             replica.set_recipe_key(key, 3).unwrap();
@@ -574,6 +625,119 @@ mod tests {
         assert_eq!(replica.default_recipe_model(Provider::OpenAi), "gpt-5.4-mini");
     }
 
+    fn chosen(replica: &Replica) -> (String, bool) {
+        let settings = replica.recipe_settings();
+        (settings.model, settings.model_available)
+    }
+
+    fn retired(id: &str, name: &str) -> Value {
+        let mut model = claude(id, name);
+        model["lifecycle"] = "retired".into();
+        model
+    }
+
+    #[test]
+    fn the_last_model_can_be_retired_too() {
+        let mut replica = with_both();
+        let opus = claude("claude-opus-5-5", "Claude Opus 5.5");
+        take(&mut replica, Provider::Anthropic, &list(vec![opus]));
+        let answer = list(vec![retired("claude-opus-5-5", "Claude Opus 5.5")]);
+        assert!(take(&mut replica, Provider::Anthropic, &answer));
+        assert_eq!(ids(&replica), ["gpt-5.4-mini", "gpt-5.4"]);
+        assert_eq!(chosen(&replica), ("claude-opus-5-5".into(), false));
+        assert!(replica.scan_request(&scan(), true).is_err());
+        assert!(replica.set_recipe_model("claude-sonnet-5-5", 3).is_err());
+
+        // The provider can still be turned to, for its key, and one that is new brings its models back.
+        replica.set_recipe_model("gpt-5.4", 4).unwrap();
+        let begins = replica.default_recipe_model(Provider::Anthropic);
+        replica.set_recipe_model(&begins, 5).unwrap();
+        assert_eq!(chosen(&replica), (begins, false));
+        assert!(replica.recipe_settings().has_key);
+        replica.set_recipe_key("sk-ant-test-other", 6).unwrap();
+        assert!(take(&mut replica, Provider::Anthropic, &list(vec![claude("claude-opus-5-5", "Claude Opus 5.5")])));
+        assert_eq!(chosen(&replica), ("claude-opus-5-5".into(), true));
+    }
+
+    #[test]
+    fn a_chosen_model_that_cannot_do_a_scan_is_not_sent_one() {
+        for lacking in ["image_input", "structured_outputs", "effort/medium", "thinking/types/adaptive"] {
+            let mut replica = with_both();
+            let mut opus = claude("claude-opus-5-5", "Claude Opus 5.5");
+            *opus.pointer_mut(&format!("/capabilities/{lacking}/supported")).unwrap() = false.into();
+            let sonnet = claude("claude-sonnet-5-5", "Claude Sonnet 5.5");
+            take(&mut replica, Provider::Anthropic, &list(vec![sonnet, opus]));
+            assert_eq!(chosen(&replica), ("claude-opus-5-5".into(), false), "{lacking}");
+            assert!(replica.scan_request(&scan(), true).is_err());
+        }
+    }
+
+    #[test]
+    fn a_list_that_is_not_whole_is_not_taken() {
+        let mut replica = with_both();
+        replica.set_recipe_model("gpt-5.4-mini", 3).unwrap();
+        let before = replica.recipe_models();
+        let mut partial = openai_list(&["gpt-5.4"]);
+        partial.status = 206;
+        let broken = [Value::Null, json!({}), json!({ "id": 7 }), json!({ "id": "" }), json!("gpt-5.4-mini")];
+        let broken = broken.map(|entry| list(vec![json!({ "id": "gpt-5.4" }), entry]));
+        for answer in broken.into_iter().chain([partial]) {
+            assert!(!take(&mut replica, Provider::OpenAi, &answer), "{answer:?}");
+            assert_eq!(replica.recipe_models(), before);
+            assert_eq!(chosen(&replica), ("gpt-5.4-mini".into(), true));
+        }
+    }
+
+    #[test]
+    fn an_older_answer_does_not_replace_a_newer_one() {
+        let mut replica = with_both();
+        let first = request(&mut replica, Provider::OpenAi);
+        let second = request(&mut replica, Provider::OpenAi);
+        assert!(replica.take_recipe_models(&second, &openai_list(&["gpt-5.5", "gpt-5.4"]), NOW));
+        replica.set_recipe_model("gpt-5.5", 3).unwrap();
+        assert!(!replica.take_recipe_models(&first, &openai_list(&["gpt-5.4"]), NOW));
+        assert!(ids(&replica).contains(&"gpt-5.5".to_string()));
+        assert_eq!(chosen(&replica), ("gpt-5.5".into(), true));
+        // One that failed overtakes nothing, and each provider has its own order.
+        let (older, newer) = (request(&mut replica, Provider::OpenAi), request(&mut replica, Provider::OpenAi));
+        assert!(!replica.take_recipe_models(&newer, &Response { status: 500, body: String::new() }, NOW));
+        assert!(replica.take_recipe_models(&older, &openai_list(&["gpt-6", "gpt-5.5"]), NOW));
+        assert!(take(&mut replica, Provider::Anthropic, &list(vec![claude("claude-opus-6", "Claude Opus 6")])));
+    }
+
+    #[test]
+    fn a_sync_does_not_bring_a_retired_model_back() {
+        let mut replica = with_both();
+        replica.set_recipe_model("claude-sonnet-5-5", 3).unwrap();
+        let sonnet = claude("claude-sonnet-5-5", "Claude Sonnet 5.5");
+        let answer = list(vec![sonnet, retired("claude-opus-5-5", "Claude Opus 5.5")]);
+        take(&mut replica, Provider::Anthropic, &answer);
+        // As a sync brings it, from a device whose list is older.
+        replica.set_recipe_setting("model", "claude-opus-5-5", 4).unwrap();
+        take(&mut replica, Provider::Anthropic, &Response { status: 0, body: String::new() });
+        assert_eq!(chosen(&replica), ("claude-opus-5-5".into(), false));
+        assert!(replica.scan_request(&scan(), true).is_err());
+    }
+
+    #[test]
+    fn a_sync_does_not_bring_a_model_back_that_left_the_list() {
+        let mut replica = with_both();
+        replica.set_recipe_model("claude-sonnet-5-5", 3).unwrap();
+        // Anthropic leaves a retired model out of its list, and does not say so of it.
+        take(&mut replica, Provider::Anthropic, &list(vec![claude("claude-sonnet-5-5", "Claude Sonnet 5.5")]));
+        replica.set_recipe_setting("model", "claude-opus-5-5", 4).unwrap();
+        assert_eq!(chosen(&replica), ("claude-opus-5-5".into(), false));
+        assert_eq!(chosen(&restarted(&mut replica)), ("claude-opus-5-5".into(), false));
+        // Nor does it matter how many lists ago that was; back in one, it can be used again.
+        take(&mut replica, Provider::Anthropic, &list(vec![claude("claude-haiku-5-5", "Claude Haiku 5.5")]));
+        replica.set_recipe_setting("model", "claude-sonnet-5-5", 5).unwrap();
+        assert_eq!(chosen(&replica), ("claude-sonnet-5-5".into(), false));
+        replica.set_recipe_setting("model", "claude-opus-5-5", 6).unwrap();
+        assert_eq!(chosen(&replica), ("claude-opus-5-5".into(), false));
+        take(&mut replica, Provider::Anthropic, &list(vec![claude("claude-opus-5-5", "Claude Opus 5.5")]));
+        assert_eq!(chosen(&replica), ("claude-opus-5-5".into(), true));
+    }
+
     #[test]
     fn the_list_stays_on_the_device_and_is_sealed() {
         let mut replica = replica();
@@ -604,7 +768,7 @@ mod tests {
         retired["lifecycle"] = "retired".into();
         let mut deprecated = claude("claude-deprecated", "");
         deprecated["lifecycle"] = "deprecated".into();
-        models.extend([retired, deprecated, claude("gpt-7", "Not Claude"), json!({ "id": 7 }), Value::Null]);
+        models.extend([retired, deprecated, claude("gpt-7", "Not Claude")]);
         let read = read_list(Provider::Anthropic, &list(models), NOW).unwrap().models;
         let read: Vec<_> = read.iter().map(|model| (model.id.as_str(), model.name.as_str())).collect();
         // A deprecated one still answers. Without a name, its id does.

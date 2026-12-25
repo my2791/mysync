@@ -40,9 +40,14 @@ struct RecipeSettingsView: View {
                         ForEach(recipes.models, id: \.id) { model in
                             Text(label(model.id, model.name)).tag(model.id)
                         }
+                        ForEach(recipes.withoutModels, id: \.self) { id in
+                            Text(id.hasPrefix("gpt-") ? "ChatGPT · no model available" : "Claude · no model available").tag(id)
+                        }
                     }
                     if !recipes.settings.modelAvailable {
-                        Text("\(recipes.modelName(recipes.settings.model)) is no longer available. Choose another model to read recipes with.")
+                        Text(recipes.models.contains { $0.id.hasPrefix("gpt-") == recipes.usesOpenAI }
+                            ? "\(recipes.modelName(recipes.settings.model)) is no longer available. Choose another model to read recipes with."
+                            : "This key has no model that can read recipes. Use another key or a model of the other provider.")
                             .font(.footnote).foregroundStyle(.red)
                     }
                 } header: {

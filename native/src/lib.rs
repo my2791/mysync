@@ -1888,17 +1888,28 @@ impl From<ModelHeader> for recipes::Header {
 pub struct ModelListRequest {
     pub url: String,
     pub headers: Vec<ModelHeader>,
+    /// Which question it is. Not sent: a later answer is told from an
+    /// earlier one by it.
+    pub number: u64,
 }
 
 impl From<recipes::ListRequest> for ModelListRequest {
     fn from(request: recipes::ListRequest) -> ModelListRequest {
-        ModelListRequest { url: request.url, headers: request.headers.into_iter().map(Into::into).collect() }
+        ModelListRequest {
+            url: request.url,
+            headers: request.headers.into_iter().map(Into::into).collect(),
+            number: request.number,
+        }
     }
 }
 
 impl From<ModelListRequest> for recipes::ListRequest {
     fn from(request: ModelListRequest) -> recipes::ListRequest {
-        recipes::ListRequest { url: request.url, headers: request.headers.into_iter().map(Into::into).collect() }
+        recipes::ListRequest {
+            url: request.url,
+            headers: request.headers.into_iter().map(Into::into).collect(),
+            number: request.number,
+        }
     }
 }
 
@@ -3307,6 +3318,13 @@ impl Replica {
     pub fn recipe_models(&self) -> Vec<RecipeModel> {
         let models = lock(&self.0).recipe_models();
         models.into_iter().map(|model| RecipeModel { id: model.id, name: model.name }).collect()
+    }
+
+    /// The model to begin with of a provider: OpenAI, or else Anthropic.
+    /// Where it has none to offer, one it no longer has stands for it.
+    pub fn default_recipe_model(&self, openai: bool) -> String {
+        let provider = if openai { recipes::Provider::OpenAi } else { recipes::Provider::Anthropic };
+        lock(&self.0).default_recipe_model(provider)
     }
 
     /// What a model is called, whether or not it is still there; its id

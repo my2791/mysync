@@ -90,6 +90,14 @@ final class MysyncCoreTests: XCTestCase {
         XCTAssertEqual(replica.recipeModelName(id: "claude-opus-5-5"), "Claude Opus 5.5")
         try replica.setRecipeModel(model: "claude-next", now: 4)
         XCTAssertTrue(replica.recipeSettings().modelAvailable)
+
+        // An answer that comes after that to a later question changes nothing.
+        let first = try XCTUnwrap(replica.recipeModelRequests().first)
+        let second = try XCTUnwrap(replica.recipeModelRequests().first)
+        XCTAssertFalse(replica.takeRecipeModels(request: second, response: answer, now: 5))
+        let older = Response(status: 200, body: answer.body.replacingOccurrences(of: "claude-next", with: "claude-before"))
+        XCTAssertFalse(replica.takeRecipeModels(request: first, response: older, now: 6))
+        XCTAssertTrue(replica.recipeSettings().modelAvailable)
     }
 
     /// A recipe is read by Claude: the core writes what is asked and reads

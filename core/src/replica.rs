@@ -260,6 +260,10 @@ pub struct Replica {
     /// What a layer keeps on this device alone, by name: see `set_local`.
     locals: BTreeMap<String, Value>,
     locals_touched: BTreeSet<String>,
+    /// How often the providers were asked for their models, and which time
+    /// each last answered; see `recipes::models`. Not kept.
+    pub(crate) models_asked: u64,
+    pub(crate) models_answered: BTreeMap<&'static str, u64>,
     /// Files whose removal was put off the last time it was prepared; see
     /// `put_off_removal`. Not kept.
     removals_put_off: BTreeSet<String>,
@@ -316,6 +320,8 @@ impl Replica {
             removals_touched: BTreeSet::new(),
             locals: BTreeMap::new(),
             locals_touched: BTreeSet::new(),
+            models_asked: 0,
+            models_answered: BTreeMap::new(),
             removals_put_off: BTreeSet::new(),
             uploads: BTreeMap::new(),
             seen_deleted: BTreeSet::new(),

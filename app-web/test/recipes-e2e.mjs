@@ -76,7 +76,8 @@ const KEY = 'sk-ant-test-0123456789abcdefghijWXYZ'
 const asked = []
 const answers = []
 // Which models each provider says it has, by its host, and who asked for that.
-// Without a list it fails, as a provider does now and then.
+// Without a list it fails, as a provider does now and then. A function gives
+// the list, or a promise of it.
 const lists = {}
 const listed = []
 const page1 = readFileSync(join(root, 'app-web/src/recipes/icon-512.png'))
@@ -126,7 +127,7 @@ async function device(name, origin) {
     if (request.method() === 'GET') {
       const { hostname } = new URL(request.url())
       listed.push({ device: name, url: request.url(), headers: await request.allHeaders() })
-      const list = lists[hostname]
+      const list = typeof lists[hostname] === 'function' ? await lists[hostname]() : lists[hostname]
       return route.fulfill({
         status: list ? 200 : 500, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' },
         body: JSON.stringify(list ? { data: list, has_more: false } : { error: {} }),
@@ -329,6 +330,44 @@ try {
     await eventually(async () => assert.deepEqual(await options(), ['Claude Opus 5.5', 'Claude Sonnet 5.5']), 'the one that is gone is not offered')
     assert.equal(await settings.locator('.message', { hasText: 'no longer available' }).count(), 0)
     await closed()
+
+    // Asked twice, the first answer comes last: it takes back nothing of the second.
+    const held = []
+    lists[claudeHost] = () => new Promise((resolve) => held.push(resolve))
+    await opened()
+    await closed()
+    await opened()
+    await eventually(() => assert.equal(held.length, 2), 'both questions wait')
+    held[1]([claude('claude-opus-7', 'Claude Opus 7'), opus, sonnet])
+    await eventually(async () => assert.deepEqual(await options(), ['Claude Opus 7', 'Claude Opus 5.5', 'Claude Sonnet 5.5']), 'the later answer is taken')
+    await a.page.getByLabel('Model').selectOption('claude-opus-7')
+    const late = a.page.waitForEvent('requestfinished', (request) => request.method() === 'GET' && request.url().includes(claudeHost))
+    held[0]([opus, sonnet])
+    await late
+    await a.page.waitForTimeout(300)
+    assert.deepEqual(await options(), ['Claude Opus 7', 'Claude Opus 5.5', 'Claude Sonnet 5.5'])
+    assert.deepEqual([(await model(a.page, 'settings')).model, (await model(a.page, 'settings')).modelAvailable], ['claude-opus-7', true])
+    await a.page.getByLabel('Model').selectOption('claude-opus-5-5')
+    await closed()
+
+    // The last model of a provider goes: nothing is offered, and its key can still be reached, also from the other provider.
+    lists[claudeHost] = [{ ...opus, lifecycle: 'retired' }]
+    await opened()
+    await settings.locator('.message', { hasText: 'This key has no model that can read recipes.' }).waitFor()
+    assert.deepEqual(await options(), ['Claude Opus 5.5 (no longer available)'])
+    await provider.selectOption('openai')
+    await eventually(async () => assert.equal((await model(a.page, 'settings')).model, 'gpt-5.4-mini'), 'the other provider')
+    await provider.selectOption('anthropic')
+    await settings.locator('.hint', { hasText: 'it ends in WXYZ' }).waitFor()
+    assert.equal((await model(a.page, 'settings')).modelAvailable, false)
+    assert.ok(await a.page.getByRole('button', { name: 'Keep this key' }).isVisible())
+    await shot(a.page, 'no-model')
+    await closed()
+    lists[claudeHost] = [opus, sonnet]
+    await opened()
+    await eventually(async () => assert.deepEqual(await options(), ['Claude Opus 5.5', 'Claude Sonnet 5.5']), 'they are back')
+    await closed()
+    delete lists[claudeHost]
 
     // A failed refresh leaves a choice that was good alone.
     await opened()

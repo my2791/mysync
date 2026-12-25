@@ -1276,9 +1276,10 @@ impl Replica {
     }
 
     /// What to send to hear which models there are now, a GET to each
-    /// provider a key is kept for: `[{ url, headers: [{ name, value }] }]`.
-    /// Each holds that provider's key and goes to it alone.
-    pub fn recipe_model_requests(&self) -> JsResult<String> {
+    /// provider a key is kept for: `[{ url, headers: [{ name, value }],
+    /// number }]`. Each holds that provider's key and goes to it alone;
+    /// `number` is not sent.
+    pub fn recipe_model_requests(&mut self) -> JsResult<String> {
         to_json(&self.0.recipe_model_requests(true))
     }
 
