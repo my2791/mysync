@@ -134,8 +134,9 @@ struct Strength {
     reason: String,
 }
 
-/// The lowest score that is not listed as weak.
+/// Passwords must meet both thresholds to stay off the report.
 const STRONG_ENOUGH: u8 = 3;
+const MIN_LENGTH: usize = 12;
 
 /// What a guesser who knows the login would try first: its username, email,
 /// phone, site and name, whole and in their parts.
@@ -206,7 +207,7 @@ fn strength(login: &Login) -> Strength {
     strength
 }
 
-/// Logins whose password is easy to guess, the weakest first. A login
+/// Logins whose password is too short or easy to guess, the weakest first. A login
 /// without a password has none to judge. No password is in what it says,
 /// only in the logins themselves.
 fn weak(logins: &[Login]) -> Report {
@@ -214,7 +215,7 @@ fn weak(logins: &[Login]) -> Report {
         .iter()
         .filter(|login| !login.password.is_empty())
         .map(|login| (strength(login), login))
-        .filter(|(strength, _)| strength.score < STRONG_ENOUGH)
+        .filter(|(strength, login)| strength.score < STRONG_ENOUGH || login.password.chars().count() < MIN_LENGTH)
         .collect();
     found.sort_by_key(|(strength, _)| (strength.score, strength.guesses));
     let groups: Vec<Group> = found
@@ -225,19 +226,25 @@ fn weak(logins: &[Login]) -> Report {
                 match strength.score {
                     0 => "Very weak",
                     1 => "Weak",
-                    _ => "Fair",
+                    2 => "Fair",
+                    _ => "Too short",
                 },
                 strength.score
             ),
-            detail: format!("{}. Change it for a longer, random one.", strength.reason),
+            detail: if strength.score < STRONG_ENOUGH {
+                format!("{}. Change it for a longer, random one.", strength.reason)
+            } else {
+                format!("Use a random password with at least {MIN_LENGTH} characters.")
+            },
             logins: vec![login.clone()],
         })
         .collect();
     Report {
         id: "weak".into(),
         title: "Weak passwords".into(),
-        about: "Passwords that are easy to guess: short ones, common words, names, dates, keyboard patterns, and ones made of the login's own username or site. Each is scored from 0 to 4 (by zxcvbn); those below 3 are listed, the weakest first."
-            .into(),
+        about: format!(
+            "Passwords shorter than {MIN_LENGTH} characters or with a zxcvbn score below {STRONG_ENOUGH} out of 4 are listed, weakest first. The score estimates how easy a password is to guess using common words, names, dates, keyboard patterns, and the login's username and site."
+        ),
         summary: if groups.is_empty() {
             "No weak passwords found.".into()
         } else {
@@ -317,6 +324,21 @@ mod tests {
         let found = report(&replica);
         assert_eq!(found.summary, "3 logins saved more than once.");
         assert!(found.groups[2].detail.contains("different passwords"));
+    }
+
+    #[test]
+    fn short_passwords_are_listed_even_with_high_scores() {
+        let mut replica = Replica::load(crypto::generate_key().unwrap(), std::iter::empty()).unwrap();
+        for (name, password) in [("Eleven", "vR7#kq2Lw9é"), ("Twelve", "vR7#kq2Lw9éx")] {
+            replica.save_login(None, &typed(name, "ann", password, "example.org"), 1).unwrap();
+        }
+        let report = replica.login_reports().into_iter().find(|r| r.id == "weak").unwrap();
+        assert_eq!(report.groups.len(), 1);
+        let group = &report.groups[0];
+        assert_eq!(group.logins[0].name, "Eleven");
+        assert!(strength(&group.logins[0]).score >= STRONG_ENOUGH);
+        assert!(group.title.starts_with("Too short"));
+        assert!(group.detail.contains("12 characters"));
     }
 
     #[test]
