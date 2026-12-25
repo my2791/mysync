@@ -304,10 +304,11 @@ class SyncedModel: ObservableObject {
         if !Task.isCancelled { retryOnWake = false }
         syncing = false
         if adopting { adopt() }
-        if again, chained {
+        if again, chained || retry {
             // A sync that was asked for meanwhile fetches too, and sends.
+            // Clear again on a wake retry so the background loop cannot retry immediately.
             again = false
-            syncSoon(after: 0)
+            syncSoon(after: retry ? Self.wakeRetryDelay : 0)
         } else if fetchMore {
             syncSoon(after: 0, fetching: true)
         } else if retry {
