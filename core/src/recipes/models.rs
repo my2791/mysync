@@ -217,9 +217,7 @@ struct Listed {
     refused: Vec<String>,
 }
 
-/// Reads a provider's answer; nothing when it is no whole list, or one
-/// that has nothing to offer without a word of why: that says more of the
-/// answer than of the models.
+/// Reads a provider's answer; nothing when it is no whole list.
 fn read_list(provider: Provider, response: &Response, now: i64) -> Option<Listed> {
     // Any other success, such as 206, is not the whole list.
     if response.status != 200 {
@@ -255,7 +253,7 @@ fn read_list(provider: Provider, response: &Response, now: i64) -> Option<Listed
             listed.others.push(id);
         }
     }
-    (!listed.models.is_empty() || !listed.refused.is_empty()).then_some(listed)
+    Some(listed)
 }
 
 impl Replica {
@@ -335,6 +333,14 @@ impl Replica {
             return false;
         }
         let Some(Listed { models, others, refused }) = read_list(provider, response, now) else { return false };
+        // A list that has nothing to offer has to say why: that it refuses
+        // some, or is without all that are offered now. One that still has
+        // them, or is empty, says more of the answer than of the models.
+        let offered = self.models_of(provider);
+        let without = !others.is_empty() && !offered.iter().any(|model| others.contains(&model.id));
+        if models.is_empty() && refused.is_empty() && !without {
+            return false;
+        }
         self.models_answered.insert(provider.list_name(), request.number);
         // What is known here and not in a whole list is gone, chosen or not:
         // a sync may bring it back from a device that has not heard.
@@ -523,8 +529,8 @@ mod tests {
         let other = claude("claude-haiku-6", "Claude Haiku 6");
         let good = list(vec![other.clone()]).body;
         let answer = |status, body: &str| Response { status, body: body.into() };
-        let mut unfit = other.clone();
-        unfit["capabilities"] = Value::Null;
+        let mut unsaid = claude("claude-opus-6", "Claude Opus 6");
+        unsaid["capabilities"] = Value::Null;
         for failed in [
             answer(0, ""),
             answer(401, r#"{"type":"error","error":{"type":"authentication_error"}}"#),
@@ -534,9 +540,9 @@ mod tests {
             answer(200, "{}"),
             answer(200, r#"{"data":null}"#),
             list(vec![]),
-            // A part of the list, and one of which nothing can be used.
+            // A part of the list, and one that has the model but no word of what any can do.
             answer(200, &json!({ "data": [other], "has_more": true }).to_string()),
-            list(vec![unfit]),
+            list(vec![unsaid]),
         ] {
             assert!(!take(&mut replica, Provider::Anthropic, &failed), "{failed:?}");
             assert_eq!(replica.recipe_models(), before);
@@ -657,6 +663,32 @@ mod tests {
         replica.set_recipe_key("sk-ant-test-other", 6).unwrap();
         assert!(take(&mut replica, Provider::Anthropic, &list(vec![claude("claude-opus-5-5", "Claude Opus 5.5")])));
         assert_eq!(chosen(&replica), ("claude-opus-5-5".into(), true));
+    }
+
+    #[test]
+    fn the_last_model_can_leave_the_list_too() {
+        let mut replica = with_both();
+        replica.set_recipe_model("gpt-5.4-mini", 3).unwrap();
+        take(&mut replica, Provider::OpenAi, &openai_list(&["gpt-5.4-mini", "text-embedding-3-large"]));
+        // The key lost it: the list is whole, and has nothing that reads.
+        assert!(take(&mut replica, Provider::OpenAi, &openai_list(&["text-embedding-3-large"])));
+        for replica in [&restarted(&mut replica), &replica] {
+            assert!(!ids(replica).iter().any(|id| id.starts_with("gpt-")));
+            assert_eq!(chosen(replica), ("gpt-5.4-mini".into(), false));
+            assert!(replica.scan_request(&scan(), true).is_err());
+        }
+        // An empty list still says nothing, and the model can come back.
+        assert!(!take(&mut replica, Provider::OpenAi, &openai_list(&[])));
+        assert!(take(&mut replica, Provider::OpenAi, &openai_list(&["gpt-5.4-mini"])));
+        assert_eq!(chosen(&replica), ("gpt-5.4-mini".into(), true));
+
+        // The same of Claude, where what is left is a model of which nothing is said.
+        replica.set_recipe_model("claude-opus-5-5", 4).unwrap();
+        let mut unsaid = claude("claude-unsaid", "Claude Unsaid");
+        unsaid["capabilities"] = Value::Null;
+        assert!(take(&mut replica, Provider::Anthropic, &list(vec![unsaid])));
+        assert_eq!(ids(&replica), ["gpt-5.4-mini"]);
+        assert_eq!(chosen(&replica), ("claude-opus-5-5".into(), false));
     }
 
     #[test]
