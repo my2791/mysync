@@ -1837,19 +1837,16 @@ pub struct RecipeModel {
     pub name: String,
 }
 
-/// The models a recipe can be read by, grouped by provider.
-#[uniffi::export]
-pub fn recipe_models() -> Vec<RecipeModel> {
-    recipes::MODELS.iter().map(|(id, name)| RecipeModel { id: (*id).into(), name: (*name).into() }).collect()
-}
-
 /// The account's settings for recipes, the same on every device.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct RecipeSettings {
     /// The language every recipe that is read is written down in.
     pub language: String,
-    /// The model that reads: one of [`recipe_models`].
+    /// The id of the model that reads.
     pub model: String,
+    /// Whether it can still be used, as far as this device knows. Where it
+    /// cannot, nothing is read until another is chosen.
+    pub model_available: bool,
     /// Whether a key is kept. The key itself is not handed out.
     pub has_key: bool,
     /// How the key ends, to tell it from another. Empty without one.
@@ -1865,11 +1862,55 @@ pub struct RecipePicture {
     pub bytes: Vec<u8>,
 }
 
-/// One header of a [`ModelRequest`].
+/// One header of a [`ModelRequest`] or a [`ModelListRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ModelHeader {
     pub name: String,
     pub value: String,
+}
+
+impl From<recipes::Header> for ModelHeader {
+    fn from(header: recipes::Header) -> ModelHeader {
+        ModelHeader { name: header.name, value: header.value }
+    }
+}
+
+impl From<ModelHeader> for recipes::Header {
+    fn from(header: ModelHeader) -> recipes::Header {
+        recipes::Header { name: header.name, value: header.value }
+    }
+}
+
+/// What to ask a provider for its models: a GET of `url` with these
+/// headers. It holds the account's key and is for that address alone: it
+/// is not to be written down or shown.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ModelListRequest {
+    pub url: String,
+    pub headers: Vec<ModelHeader>,
+    /// Which question it is. Not sent: a later answer is told from an
+    /// earlier one by it.
+    pub number: u64,
+}
+
+impl From<recipes::ListRequest> for ModelListRequest {
+    fn from(request: recipes::ListRequest) -> ModelListRequest {
+        ModelListRequest {
+            url: request.url,
+            headers: request.headers.into_iter().map(Into::into).collect(),
+            number: request.number,
+        }
+    }
+}
+
+impl From<ModelListRequest> for recipes::ListRequest {
+    fn from(request: ModelListRequest) -> recipes::ListRequest {
+        recipes::ListRequest {
+            url: request.url,
+            headers: request.headers.into_iter().map(Into::into).collect(),
+            number: request.number,
+        }
+    }
 }
 
 /// What to send to the model's provider: a POST of `body` to `url`, with
@@ -1889,11 +1930,7 @@ impl From<recipes::ModelRequest> for ModelRequest {
     fn from(request: recipes::ModelRequest) -> ModelRequest {
         ModelRequest {
             url: request.url,
-            headers: request
-                .headers
-                .into_iter()
-                .map(|header| ModelHeader { name: header.name, value: header.value })
-                .collect(),
+            headers: request.headers.into_iter().map(Into::into).collect(),
             body: request.body,
             source: request.source.into(),
         }
@@ -1904,11 +1941,7 @@ impl From<ModelRequest> for recipes::ModelRequest {
     fn from(request: ModelRequest) -> recipes::ModelRequest {
         recipes::ModelRequest {
             url: request.url,
-            headers: request
-                .headers
-                .into_iter()
-                .map(|header| recipes::scan::Header { name: header.name, value: header.value })
-                .collect(),
+            headers: request.headers.into_iter().map(Into::into).collect(),
             body: request.body,
             source: request.source.into(),
         }
@@ -3269,6 +3302,7 @@ impl Replica {
         RecipeSettings {
             language: settings.language,
             model: settings.model,
+            model_available: settings.model_available,
             has_key: settings.has_key,
             key_ending: settings.key_ending,
         }
@@ -3279,7 +3313,40 @@ impl Replica {
         Ok(lock(&self.0).set_recipe_language(&language, now)?)
     }
 
-    /// The model that reads: the id of one of [`recipe_models`].
+    /// The models a recipe can be read by, grouped by provider: those each
+    /// provider last said it has.
+    pub fn recipe_models(&self) -> Vec<RecipeModel> {
+        let models = lock(&self.0).recipe_models();
+        models.into_iter().map(|model| RecipeModel { id: model.id, name: model.name }).collect()
+    }
+
+    /// The model to begin with of a provider: OpenAI, or else Anthropic.
+    /// Where it has none to offer, one it no longer has stands for it.
+    pub fn default_recipe_model(&self, openai: bool) -> String {
+        let provider = if openai { recipes::Provider::OpenAi } else { recipes::Provider::Anthropic };
+        lock(&self.0).default_recipe_model(provider)
+    }
+
+    /// What a model is called, whether or not it is still there; its id
+    /// where nothing more is known.
+    pub fn recipe_model_name(&self, id: String) -> String {
+        lock(&self.0).recipe_model_name(&id)
+    }
+
+    /// What to send to hear which models there are now: a request to each
+    /// provider a key is kept for.
+    pub fn recipe_model_requests(&self) -> Vec<ModelListRequest> {
+        lock(&self.0).recipe_model_requests(false).into_iter().map(Into::into).collect()
+    }
+
+    /// Keeps the models in the answer to one of `recipe_model_requests`,
+    /// on this device alone. Says whether that changed anything; an answer
+    /// that is no list of models changes nothing.
+    pub fn take_recipe_models(&self, request: ModelListRequest, response: Response, now: i64) -> bool {
+        lock(&self.0).take_recipe_models(&request.into(), &response.into(), now)
+    }
+
+    /// The model that reads: the id of one of `recipe_models`.
     pub fn set_recipe_model(&self, model: String, now: i64) -> Result<()> {
         Ok(lock(&self.0).set_recipe_model(&model, now)?)
     }
@@ -3960,6 +4027,29 @@ mod tests {
         assert_eq!((again.notes().len(), again.bin().len(), again.empty_bin(7).unwrap()), (0, 1, 1));
         assert!(matches!(again.trash(id, 8), Err(MysyncError::Failed { status: 0, .. })));
         assert!(Replica::new("not a key".into(), vec![]).is_err());
+    }
+
+    #[test]
+    fn recipe_models_are_refreshed_through_the_bindings() {
+        let replica = Replica::new(crypto::encode(&[7; 32]), vec![]).unwrap();
+        assert!(replica.recipe_model_requests().is_empty());
+        replica.set_recipe_model("gpt-5.4".into(), 1).unwrap();
+        replica.set_recipe_key("sk-proj-test".into(), 1).unwrap();
+        let request = replica.recipe_model_requests().remove(0);
+        assert_eq!(
+            request.headers,
+            [ModelHeader { name: "authorization".into(), value: "Bearer sk-proj-test".into() }]
+        );
+        assert!(!replica.take_recipe_models(request.clone(), Response { status: 0, body: String::new() }, 2));
+        assert!(replica.recipe_settings().model_available);
+
+        let list = Response { status: 200, body: r#"{"data":[{"id":"gpt-6.2-sol"}]}"#.into() };
+        assert!(replica.take_recipe_models(request, list, 2));
+        let models = replica.recipe_models();
+        assert_eq!(models.last().unwrap(), &RecipeModel { id: "gpt-6.2-sol".into(), name: "GPT-6.2 Sol".into() });
+        let settings = replica.recipe_settings();
+        assert_eq!((settings.model.as_str(), settings.model_available), ("gpt-5.4", false));
+        assert_eq!(replica.recipe_model_name(settings.model), "GPT-5.4");
     }
 
     #[test]

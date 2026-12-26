@@ -325,7 +325,7 @@ struct RecipeForm: View {
 
     /// Who read it and what to make of that, with what was not certain.
     private func readSection(_ read: ScanRead) -> some View {
-        let reader = modelName(read.scanned.model)
+        let reader = recipes.modelName(read.scanned.model)
         return Section {
             Label {
                 Text(read.kind == .dish

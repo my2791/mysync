@@ -75,11 +75,24 @@ const KEY = 'sk-ant-test-0123456789abcdefghijWXYZ'
 // question giving `{ status, body }`, or a promise of that.
 const asked = []
 const answers = []
+// Which models each provider says it has, by its host, and who asked for that.
+// Without a list it fails, as a provider does now and then. A function gives
+// the list, or a promise of it.
+const lists = {}
+const listed = []
 const page1 = readFileSync(join(root, 'app-web/src/recipes/icon-512.png'))
 const page2 = readFileSync(join(root, 'app-web/src/recipes/icon-192.png'))
 
 /** An answer with a recipe in it, as the model writes one. */
 const says = (recipe, more = {}) => ({ status: 200, body: { model: 'claude-opus-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(recipe) }], ...more } })
+/** A Claude model that can read recipes, as the provider lists it. */
+const claude = (id, name) => {
+  const yes = { supported: true }
+  return {
+    id, display_name: name, lifecycle: 'active', allowed_fallback_models: ['claude-sonnet-5-5'],
+    capabilities: { image_input: yes, structured_outputs: yes, effort: { medium: yes }, thinking: { types: { adaptive: yes } } },
+  }
+}
 const written = (title, more = {}) => ({
   found: true, problem: '', title, source: '', servings: 4, prep_minutes: 10, cook_minutes: 25,
   ingredients: [
@@ -111,6 +124,15 @@ async function device(name, origin) {
   const context = await browser.newContext({ viewport: { width: 1100, height: 800 } })
   await context.route(/^https:\/\/api\.(anthropic|openai)\.com\//, async (route) => {
     const request = route.request()
+    if (request.method() === 'GET') {
+      const { hostname } = new URL(request.url())
+      listed.push({ device: name, url: request.url(), headers: await request.allHeaders() })
+      const list = typeof lists[hostname] === 'function' ? await lists[hostname]() : lists[hostname]
+      return route.fulfill({
+        status: list ? 200 : 500, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' },
+        body: JSON.stringify(list ? { data: list, has_more: false } : { error: {} }),
+      }).catch(() => {})
+    }
     const question = { device: name, url: request.url(), method: request.method(), headers: request.headers(), body: JSON.parse(request.postData() || 'null') }
     asked.push(question)
     const answer = answers.shift()
@@ -200,7 +222,7 @@ try {
   await a.page.getByRole('button', { name: 'Keep this key' }).click()
   await a.page.locator('dialog.settings .hint', { hasText: /A key is kept: it ends in .*WXYZ\./ }).waitFor()
   assert.equal(await a.page.getByLabel('API key').inputValue(), '')
-  assert.deepEqual(Object.keys(await model(a.page, 'settings')).sort(), ['hasKey', 'keyEnding', 'language', 'model'])
+  assert.deepEqual(Object.keys(await model(a.page, 'settings')).sort(), ['hasKey', 'keyEnding', 'language', 'model', 'modelAvailable'])
   assert.ok(!JSON.stringify(await model(a.page, 'settings')).includes(KEY))
   // Everything is written down in one language, and read by the model that is chosen.
   assert.equal(await a.page.getByLabel('Language').inputValue(), 'English')
@@ -246,6 +268,114 @@ try {
   await provider.selectOption('anthropic')
   await a.page.locator('dialog.settings .hint', { hasText: 'it ends in WXYZ' }).waitFor()
   await a.page.locator('dialog.settings').getByRole('button', { name: 'Close' }).click()
+
+  // Which models there are is asked of the providers, each with its own key
+  // and nothing else. A new one shows while the settings are open.
+  {
+    const claudeHost = 'api.anthropic.com'
+    const gptHost = 'api.openai.com'
+    const settings = a.page.locator('dialog.settings')
+    const options = () => a.page.getByLabel('Model').locator('option').allInnerTexts()
+    const opened = async () => {
+      listed.length = 0
+      await a.page.locator('.sidebar footer .link', { hasText: 'Settings' }).click()
+      await eventually(() => assert.deepEqual(listed.map(({ url }) => new URL(url).hostname).sort(), [claudeHost, gptHost]), 'both are asked')
+    }
+    const closed = () => settings.getByRole('button', { name: 'Close' }).click()
+    const opus = claude('claude-opus-5-5', 'Claude Opus 5.5')
+    const sonnet = claude('claude-sonnet-5-5', 'Claude Sonnet 5.5')
+    lists[claudeHost] = [claude('claude-opus-6', 'Claude Opus 6'), opus, sonnet]
+    lists[gptHost] = [{ id: 'gpt-6.2-sol' }, { id: 'gpt-image-2' }, { id: 'gpt-5.4-mini' }]
+    await opened()
+    await eventually(async () => assert.deepEqual(await options(), ['Claude Opus 6', 'Claude Opus 5.5', 'Claude Sonnet 5.5']), 'the new model is offered')
+    assert.equal(await a.page.getByLabel('Model').inputValue(), 'claude-opus-5-5')
+    for (const { url, headers } of listed) {
+      const [mine, other] = url.includes(claudeHost) ? [KEY, openaiKey] : [openaiKey, KEY]
+      assert.ok(JSON.stringify(headers).includes(mine) && !JSON.stringify(headers).includes(other))
+      for (const header of ['cookie', 'referer']) assert.equal(headers[header], undefined, header)
+    }
+    await provider.selectOption('openai')
+    await eventually(async () => assert.deepEqual(await options(), ['GPT-6.2 Sol', 'GPT-5.4 mini']), 'and that of the other provider')
+    assert.equal(await a.page.getByLabel('Model').inputValue(), 'gpt-5.4-mini')
+    await provider.selectOption('anthropic')
+    await a.page.getByLabel('Model').selectOption('claude-opus-6')
+    await closed()
+
+    // It is retired: it stays the chosen one, shown as gone, and nothing is read until another is chosen.
+    lists[claudeHost] = [opus, sonnet]
+    await opened()
+    await settings.locator('.message', { hasText: 'Claude Opus 6 is no longer available. Choose another model' }).waitFor()
+    assert.deepEqual(await options(), ['Claude Opus 6 (no longer available)', 'Claude Opus 5.5', 'Claude Sonnet 5.5'])
+    assert.equal(await a.page.getByLabel('Model').inputValue(), 'claude-opus-6')
+    await shot(a.page, 'model-gone')
+    await closed()
+    await saved(a.page)
+
+    // The provider fails from here on, and the page is opened again: the last list holds.
+    delete lists[claudeHost]
+    delete lists[gptHost]
+    await a.page.reload()
+    await a.page.locator('.sidebar').waitFor()
+    const before = asked.length
+    await a.page.getByRole('button', { name: 'Add a recipe' }).click()
+    await a.page.locator('dialog.scan .nokey', { hasText: 'Claude Opus 6 is no longer available.' }).waitFor()
+    await kind(a.page, 'Text')
+    await a.page.locator('dialog.scan [name=text]').fill('Lentil soup.')
+    await read(a.page)
+    await a.page.locator('dialog.scan .message', { hasText: 'Choose another model' }).waitFor()
+    assert.equal(asked.length, before)
+    await a.page.locator('dialog.scan .nokey button').click()
+    assert.deepEqual(await options(), ['Claude Opus 6 (no longer available)', 'Claude Opus 5.5', 'Claude Sonnet 5.5'])
+    await a.page.getByLabel('Model').selectOption('claude-opus-5-5')
+    await eventually(async () => assert.deepEqual(await options(), ['Claude Opus 5.5', 'Claude Sonnet 5.5']), 'the one that is gone is not offered')
+    assert.equal(await settings.locator('.message', { hasText: 'no longer available' }).count(), 0)
+    await closed()
+
+    // Asked twice, the first answer comes last: it takes back nothing of the second.
+    const held = []
+    lists[claudeHost] = () => new Promise((resolve) => held.push(resolve))
+    await opened()
+    await closed()
+    await opened()
+    await eventually(() => assert.equal(held.length, 2), 'both questions wait')
+    held[1]([claude('claude-opus-7', 'Claude Opus 7'), opus, sonnet])
+    await eventually(async () => assert.deepEqual(await options(), ['Claude Opus 7', 'Claude Opus 5.5', 'Claude Sonnet 5.5']), 'the later answer is taken')
+    await a.page.getByLabel('Model').selectOption('claude-opus-7')
+    const late = a.page.waitForEvent('requestfinished', (request) => request.method() === 'GET' && request.url().includes(claudeHost))
+    held[0]([opus, sonnet])
+    await late
+    await a.page.waitForTimeout(300)
+    assert.deepEqual(await options(), ['Claude Opus 7', 'Claude Opus 5.5', 'Claude Sonnet 5.5'])
+    assert.deepEqual([(await model(a.page, 'settings')).model, (await model(a.page, 'settings')).modelAvailable], ['claude-opus-7', true])
+    await a.page.getByLabel('Model').selectOption('claude-opus-5-5')
+    await closed()
+
+    // The last model of a provider goes: nothing is offered, and its key can still be reached, also from the other provider.
+    lists[claudeHost] = [{ ...opus, lifecycle: 'retired' }]
+    await opened()
+    await settings.locator('.message', { hasText: 'This key has no model that can read recipes.' }).waitFor()
+    assert.deepEqual(await options(), ['Claude Opus 5.5 (no longer available)'])
+    await provider.selectOption('openai')
+    await eventually(async () => assert.equal((await model(a.page, 'settings')).model, 'gpt-5.4-mini'), 'the other provider')
+    await provider.selectOption('anthropic')
+    await settings.locator('.hint', { hasText: 'it ends in WXYZ' }).waitFor()
+    assert.equal((await model(a.page, 'settings')).modelAvailable, false)
+    assert.ok(await a.page.getByRole('button', { name: 'Keep this key' }).isVisible())
+    await shot(a.page, 'no-model')
+    await closed()
+    lists[claudeHost] = [opus, sonnet]
+    await opened()
+    await eventually(async () => assert.deepEqual(await options(), ['Claude Opus 5.5', 'Claude Sonnet 5.5']), 'they are back')
+    await closed()
+    delete lists[claudeHost]
+
+    // A failed refresh leaves a choice that was good alone.
+    await opened()
+    await a.page.waitForTimeout(300)
+    assert.deepEqual(await options(), ['Claude Opus 5.5', 'Claude Sonnet 5.5'])
+    assert.equal((await model(a.page, 'settings')).modelAvailable, true)
+    await closed()
+  }
 
   // A recipe is read from text. Claude hears the text and the key, and
   // nothing of the account: no session, no cookie, not where it came from.

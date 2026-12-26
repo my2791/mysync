@@ -341,6 +341,10 @@ The phone sends the selected material directly to `api.anthropic.com` or
 `api.openai.com` with the corresponding key over HTTPS, without cookies
 or redirects. Claude uses web fetch for links and OpenAI uses web search.
 If a page cannot be read, paste the text instead.
+The models to choose from are those each provider says it has: the app asks
+when **Settings** or **+** is opened and when a key is kept, and keeps the
+last list for when it gets no answer. A chosen model that is gone stays
+chosen, marked as no longer available, until you choose another.
 
 On a recipe's screen the ingredients can be shown for more or fewer
 servings: the core works the amounts out, and what is no number stays as it

@@ -187,12 +187,6 @@ pub fn describe_recipe_query(json: &str) -> JsResult<String> {
     to_json(&json!({ "description": query.describe(), "blank": query.is_blank() }))
 }
 
-/// The models a recipe can be read by, grouped by provider: `[[id, name]]`.
-#[wasm_bindgen]
-pub fn recipe_models() -> JsResult<String> {
-    to_json(&recipes::MODELS)
-}
-
 /// What a picture is made into before it is read: the longer side in
 /// pixels, the most bytes it may weigh, and how many are read at once.
 #[wasm_bindgen]
@@ -1253,14 +1247,48 @@ impl Replica {
         Ok(self.0.delete_recipe_photo(id, now as i64)?)
     }
 
-    /// The account's settings for recipes: `{ language, model, hasKey,
-    /// keyEnding }`. The key itself is not handed out.
+    /// The account's settings for recipes: `{ language, model,
+    /// modelAvailable, hasKey, keyEnding }`. The key itself is not handed out.
     pub fn recipe_settings(&self) -> JsResult<String> {
         to_json(&self.0.recipe_settings())
     }
 
     pub fn set_recipe_language(&mut self, language: &str, now: f64) -> JsResult<()> {
         self.0.set_recipe_language(language, now as i64).map_err(|error| fail(error.into()))
+    }
+
+    /// The models a recipe can be read by, grouped by provider: those each
+    /// provider last said it has, as `[{ id, name }]`.
+    pub fn recipe_models(&self) -> JsResult<String> {
+        let models = self.0.recipe_models();
+        to_json(&models.iter().map(|model| json!({ "id": model.id, "name": model.name })).collect::<Vec<_>>())
+    }
+
+    /// The model to begin with of a provider: OpenAI, or else Anthropic.
+    pub fn default_recipe_model(&self, openai: bool) -> String {
+        self.0.default_recipe_model(if openai { recipes::Provider::OpenAi } else { recipes::Provider::Anthropic })
+    }
+
+    /// What a model is called, whether or not it is still there; its id
+    /// where nothing more is known.
+    pub fn recipe_model_name(&self, id: &str) -> String {
+        self.0.recipe_model_name(id)
+    }
+
+    /// What to send to hear which models there are now, a GET to each
+    /// provider a key is kept for: `[{ url, headers: [{ name, value }],
+    /// number }]`. Each holds that provider's key and goes to it alone;
+    /// `number` is not sent.
+    pub fn recipe_model_requests(&mut self) -> JsResult<String> {
+        to_json(&self.0.recipe_model_requests(true))
+    }
+
+    /// Keeps the models in the answer to one of `recipe_model_requests`,
+    /// on this device alone. Says whether that changed anything; an answer
+    /// that is no list of models changes nothing.
+    pub fn take_recipe_models(&mut self, request_json: &str, response_json: &str, now: f64) -> JsResult<bool> {
+        let request: recipes::ListRequest = serde_json::from_str(request_json)?;
+        Ok(self.0.take_recipe_models(&request, &answer(response_json)?, now as i64))
     }
 
     pub fn set_recipe_model(&mut self, model: &str, now: f64) -> JsResult<()> {

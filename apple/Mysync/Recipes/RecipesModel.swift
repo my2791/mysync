@@ -21,6 +21,8 @@ typealias SavedRecipeView = MysyncCore.RecipeView
 /// How long the model is given: reading a page of handwriting, or
 /// fetching a web page first, can take minutes.
 private let patience: TimeInterval = 5 * 60
+/// How long a provider is given to say which models it has.
+private let listPatience: TimeInterval = 30
 
 /// What is asked of the provider goes out without cookies, and nothing of it is
 /// kept on this device.
@@ -42,8 +44,11 @@ final class RecipesModel: SyncedModel {
     @Published private(set) var counts = RecipeCounts(recipes: 0, photos: 0, binned: 0)
     /// What recipes are read with and into: settings of the account, the
     /// same on every device. The key itself never leaves the core.
-    @Published private(set) var settings = RecipeSettings(language: "English", model: "", hasKey: false, keyEnding: "")
+    @Published private(set) var settings = RecipeSettings(language: "English", model: "", modelAvailable: true, hasKey: false, keyEnding: "")
     var usesOpenAI: Bool { settings.model.hasPrefix("gpt-") }
+    /// The models recipes can be read by, grouped by provider: those each
+    /// provider last said it has.
+    @Published private(set) var models: [RecipeModel] = []
     /// How many photos are on their way to the server.
     @Published private(set) var sendingPhotos = 0
     /// Why the photos a recipe was read from were not kept with it, to say
@@ -126,8 +131,40 @@ final class RecipesModel: SyncedModel {
         stored()
     }
 
-    /// Which of `recipeModels()` reads the recipes.
+    /// What a model is called, whether or not it is still there.
+    func modelName(_ id: String) -> String {
+        id.isEmpty ? "The model" : replica.recipeModelName(id: id)
+    }
+
+    /// The providers that have no model to offer and are not the chosen
+    /// one's, each by the model that stands for it: chosen, it leads to
+    /// that provider's key.
+    var withoutModels: [String] {
+        [false, true].map { replica.defaultRecipeModel(openai: $0) }.filter { id in
+            id != settings.model && !models.contains { $0.id == id }
+        }
+    }
+
+    /// Asks each provider there is a key for which models it has now, with
+    /// that key and nothing else. The list is kept on this device; where a
+    /// provider gives none, the one from before stays, and nothing is said.
+    func refreshModels() {
+        for request in replica.recipeModelRequests() {
+            Task { [weak self] in
+                guard let answer = try? await Self.ask(request.url, headers: request.headers, body: nil, patience: listPatience),
+                      let self, self.replica.takeRecipeModels(request: request, response: answer, now: now())
+                else { return }
+                // Nothing of it is for the server: no sync follows.
+                self.storeQuietly()
+                self.refresh()
+            }
+        }
+    }
+
+    /// Which of `models` reads the recipes.
     func setModel(_ model: String) {
+        // The one that is chosen but gone is in the picker too: tapped again, it changes nothing.
+        guard model != settings.model else { return }
         change { try replica.setRecipeModel(model: model, now: now()) }
     }
 
@@ -137,6 +174,8 @@ final class RecipesModel: SyncedModel {
     func setKey(_ key: String) throws {
         try replica.setRecipeKey(key: key, now: now())
         stored()
+        // Another key may have other models.
+        if !key.isEmpty { refreshModels() }
     }
 
     // --------------------------------------------------------------- reading
@@ -166,7 +205,7 @@ final class RecipesModel: SyncedModel {
         }
         var request = try replica.scanRecipeRequest(source: source, text: text, pictures: small)
         while true {
-            let answer = try await Self.ask(request)
+            let answer = try await Self.ask(request.url, headers: request.headers, body: request.body, patience: patience)
             try Task.checkCancellation()
             switch try readRecipeScan(request: request, response: answer) {
             case let .done(scanned): return scanned
@@ -176,16 +215,19 @@ final class RecipesModel: SyncedModel {
         }
     }
 
-    /// Carries one request to the provider and its answer back. An answer that
-    /// never came has status 0, which the core says in words. It goes to an
-    /// encrypted address only, and follows no redirect to anywhere else.
-    private nonisolated static func ask(_ request: ModelRequest) async throws -> Response {
-        guard let url = credentialURL(request.url) else { return Response(status: 0, body: "") }
+    /// Carries one request to the provider and its answer back: a POST of
+    /// `body`, or a GET where there is none. An answer that never came has
+    /// status 0, which the core says in words. It goes to an encrypted
+    /// address only, and follows no redirect to anywhere else.
+    private nonisolated static func ask(
+        _ address: String, headers: [ModelHeader], body: String?, patience: TimeInterval
+    ) async throws -> Response {
+        guard let url = credentialURL(address) else { return Response(status: 0, body: "") }
         var call = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: patience)
-        call.httpMethod = "POST"
-        call.httpBody = Data(request.body.utf8)
+        call.httpMethod = body == nil ? "GET" : "POST"
+        call.httpBody = body.map { Data($0.utf8) }
         call.httpShouldHandleCookies = false
-        for header in request.headers {
+        for header in headers {
             call.setValue(header.value, forHTTPHeaderField: header.name)
         }
         do {
@@ -457,6 +499,7 @@ final class RecipesModel: SyncedModel {
         super.refresh()
         counts = replica.recipeCounts()
         settings = replica.recipeSettings()
+        models = replica.recipeModels()
         tags = replica.recipeTags()
         // A view whose search this version cannot read is not shown.
         views = replica.recipeViews().filter { $0.queryJson != nil }
@@ -529,11 +572,6 @@ func sentence(_ error: Error) -> String {
 func minutesText(_ minutes: UInt32) -> String {
     if minutes < 60 { return "\(minutes) min" }
     return minutes % 60 == 0 ? "\(minutes / 60) h" : "\(minutes / 60) h \(minutes % 60) min"
-}
-
-/// OpenAI can return a dated snapshot of the selected model.
-func modelName(_ id: String) -> String {
-    recipeModels().first { $0.id == id || id.hasPrefix($0.id + "-20") }?.name ?? (id.isEmpty ? "The model" : id)
 }
 
 /// Where a recipe came from, in words; nil for one that was typed in.

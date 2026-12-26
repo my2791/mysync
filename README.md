@@ -298,11 +298,11 @@ Claude or ChatGPT can read up to eight photos of handwritten or printed
 pages, pasted text or a public web page. You can also upload a photo of
 a finished dish to get a suggested recipe. Suggestions stay marked as
 estimates. Review the filled form and any uncertain details before saving.
-Closing the form discards the suggestion. You can always type a recipe
-yourself without contacting either provider.
+Closing the form discards the suggestion. A recipe you type yourself is
+sent to neither provider.
 
-In **Settings → Provider**, choose **Claude** (Opus by default, Sonnet or
-Haiku) or **ChatGPT (OpenAI)** (GPT-5.4 mini or GPT-5.4). Enter your own
+In **Settings → Provider**, choose **Claude** (Opus by default) or
+**ChatGPT (OpenAI)**, and one of the provider's models. Enter your own
 API key from the [Claude Console](https://platform.claude.com/) or
 [OpenAI Platform](https://platform.openai.com/api-keys). API usage is
 billed separately from chat subscriptions. The model and output language
@@ -320,6 +320,18 @@ The core builds the request and parses the answer (`core/src/recipes/scan.rs`).
 The apps send it without cookies and refuse redirects. For a URL, Claude
 uses web fetch and OpenAI uses web search. If the page is inaccessible
 or the requested source cannot be verified, paste the text instead.
+
+Which models there are to choose from comes from the providers
+(`core/src/recipes/models.rs`): when Settings or **Add a recipe** opens and
+when a key is kept, the device asks each provider with a key for its list
+(`GET /v1/models`) with that key and nothing else. It offers the models that
+can do what reading takes. Anthropic says so of each model; OpenAI does not,
+so its general models from GPT-5 on are taken by their names. The last list
+stays on the device, encrypted, and is used when a provider cannot be reached.
+Without one, the models that came with the app are offered. If the chosen
+model is no longer in its provider's list, or the list says that it cannot
+read recipes, the app asks for another before it reads anything, and never
+changes it by itself.
 
 Ingredients are kept as lines of an amount, a unit, a name and a note, with
 headings over groups of them, so a recipe can be shown for more or fewer

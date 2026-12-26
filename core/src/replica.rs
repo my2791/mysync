@@ -29,6 +29,7 @@ use crate::merge::{merge_fields_later, Fields};
 use crate::protocol::{Change, RevisionPage, ServerItem, SyncRequest, SyncResponse};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const THEME: &str = "theme";
@@ -232,6 +233,8 @@ const META_KEY: &str = "meta";
 const ITEM_PREFIX: &str = "item:";
 /// A file deleted for good, whose chunks the server still has: see `files`.
 const REMOVAL_PREFIX: &str = "removal:";
+/// What this device alone keeps, by name: see `set_local`.
+const LOCAL_PREFIX: &str = "local:";
 
 /// Where an item is on its way out of this replica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +257,13 @@ pub struct Replica {
     /// until the server has removed them; see `files`.
     removals: BTreeMap<String, Vec<String>>,
     removals_touched: BTreeSet<String>,
+    /// What a layer keeps on this device alone, by name: see `set_local`.
+    locals: BTreeMap<String, Value>,
+    locals_touched: BTreeSet<String>,
+    /// How often the providers were asked for their models, and which time
+    /// each last answered; see `recipes::models`. Not kept.
+    pub(crate) models_asked: u64,
+    pub(crate) models_answered: BTreeMap<&'static str, u64>,
     /// Files whose removal was put off the last time it was prepared; see
     /// `put_off_removal`. Not kept.
     removals_put_off: BTreeSet<String>,
@@ -308,6 +318,10 @@ impl Replica {
             entries: BTreeMap::new(),
             removals: BTreeMap::new(),
             removals_touched: BTreeSet::new(),
+            locals: BTreeMap::new(),
+            locals_touched: BTreeSet::new(),
+            models_asked: 0,
+            models_answered: BTreeMap::new(),
             removals_put_off: BTreeSet::new(),
             uploads: BTreeMap::new(),
             seen_deleted: BTreeSet::new(),
@@ -364,6 +378,8 @@ impl Replica {
             self.entries.insert(id.to_string(), serde_json::from_slice(&plain).map_err(invalid)?);
         } else if let Some(id) = name.strip_prefix(REMOVAL_PREFIX) {
             self.removals.insert(id.to_string(), serde_json::from_slice(&plain).map_err(invalid)?);
+        } else if let Some(id) = name.strip_prefix(LOCAL_PREFIX) {
+            self.locals.insert(id.to_string(), serde_json::from_slice(&plain).map_err(invalid)?);
         }
         Ok(())
     }
@@ -420,6 +436,13 @@ impl Replica {
             ops.push(PersistOp { key, value });
         }
         ops.extend(self.drain_removals()?);
+        for id in std::mem::take(&mut self.locals_touched) {
+            let Some(value) = self.locals.get(&id) else { continue };
+            let key = format!("{LOCAL_PREFIX}{id}");
+            let plain = serde_json::to_vec(value).map_err(invalid)?;
+            let value = Some(crypto::seal_text(&self.key, key.as_bytes(), &plain)?);
+            ops.push(PersistOp { key, value });
+        }
         if std::mem::take(&mut self.meta_touched) {
             let plain =
                 serde_json::to_vec(&Meta { cursor: self.cursor, epoch: self.epoch.clone() }).map_err(invalid)?;
@@ -556,6 +579,23 @@ impl Replica {
         if changed {
             self.removals_touched.insert(id.into());
         }
+    }
+
+    /// What a layer keeps under this name on this device alone.
+    pub(crate) fn local(&self, name: &str) -> Option<&Value> {
+        self.locals.get(name)
+    }
+
+    /// Keeps something on this device alone, sealed and stored with the
+    /// items and never sent: what was last heard from elsewhere and can be
+    /// asked for again. Says whether it is anything new.
+    pub(crate) fn set_local(&mut self, name: &str, value: Value) -> bool {
+        if self.locals.get(name) == Some(&value) {
+            return false;
+        }
+        self.locals.insert(name.into(), value);
+        self.locals_touched.insert(name.into());
+        true
     }
 
     /// Number of changes not yet confirmed by the server.

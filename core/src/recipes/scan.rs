@@ -16,6 +16,7 @@
 //! a browser may not read another site's pages, and this way the phone
 //! and the browser do the same.
 
+use super::models::{anthropic_headers, Header, Provider, FALLBACK};
 use super::{Ingredient, Nutrition, Origin, Typed};
 use crate::client::{self, Response};
 use crate::repos::failure;
@@ -27,11 +28,6 @@ use serde_json::{json, Value};
 
 const MESSAGES: &str = "https://api.anthropic.com/v1/messages";
 const RESPONSES: &str = "https://api.openai.com/v1/responses";
-const VERSION: &str = "2026-10-21";
-/// Lets a model that declines be stood in for by another, where there is one.
-const FALLBACK: &str = "server-side-fallback-2026-07-01";
-/// The models that have another to stand in for them.
-const WITH_FALLBACK: [&str; 2] = ["claude-opus-5-5", "claude-sonnet-5-5"];
 const MAX_TOKENS: u32 = 16_000;
 /// How often a reading that the provider paused is taken up again.
 const RESUMED_AT_MOST: usize = 4;
@@ -72,12 +68,6 @@ pub struct Scan {
     /// the cook's about them, if there is one ("my aunt's handwriting",
     /// "it was a Thai curry").
     pub text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Header {
-    pub name: String,
-    pub value: String,
 }
 
 /// What to send to the model's provider: a POST of `body` to `url`, with
@@ -225,14 +215,22 @@ fn hint(text: &str) -> Result<String> {
 }
 
 /// What to send to have `scan` read by `model` with the key `key`, the
-/// recipe to be written in `language`. `browser` says that a web page
-/// sends it: the provider takes a request from a page only when it says
-/// that it is meant to come from one.
-pub fn request(key: &str, model: &str, language: &str, scan: &Scan, browser: bool) -> Result<ModelRequest> {
+/// recipe to be written in `language`. `stand_in` says that the model has
+/// others that can take over what it declines. `browser` says that a web
+/// page sends it: the provider takes a request from a page only when it
+/// says that it is meant to come from one.
+pub fn request(
+    key: &str,
+    model: &str,
+    stand_in: bool,
+    language: &str,
+    scan: &Scan,
+    browser: bool,
+) -> Result<ModelRequest> {
     if key.is_empty() {
         return Err(refused("reading a recipe needs an API key: add one in the settings"));
     }
-    let openai = super::uses_openai(model);
+    let openai = Provider::of(model) == Provider::OpenAi;
     let text_block = |text: String| json!({ "type": if openai { "input_text" } else { "text" }, "text": text });
     let content = match scan.source {
         Origin::Paper => {
@@ -276,7 +274,6 @@ pub fn request(key: &str, model: &str, language: &str, scan: &Scan, browser: boo
         }
         Origin::Typed => return Err(refused("there is nothing to read")),
     };
-    let header = |name: &str, value: &str| Header { name: name.into(), value: value.into() };
     if openai {
         let mut body = json!({
             "model": model,
@@ -295,8 +292,8 @@ pub fn request(key: &str, model: &str, language: &str, scan: &Scan, browser: boo
         return Ok(ModelRequest {
             url: RESPONSES.into(),
             headers: vec![
-                header("content-type", "application/json"),
-                header("authorization", &format!("Bearer {key}")),
+                Header::new("content-type", "application/json"),
+                Header::new("authorization", &format!("Bearer {key}")),
             ],
             body: body.to_string(),
             source: scan.source,
@@ -309,20 +306,14 @@ pub fn request(key: &str, model: &str, language: &str, scan: &Scan, browser: boo
         "output_config": { "effort": "medium", "format": { "type": "json_schema", "schema": schema() } },
         "messages": [{ "role": "user", "content": content }],
     });
-    let mut headers = vec![
-        header("content-type", "application/json"),
-        header("x-api-key", key),
-        header("anthropic-version", VERSION),
-    ];
+    let mut headers = vec![Header::new("content-type", "application/json")];
+    headers.extend(anthropic_headers(key, browser));
     if scan.source == Origin::Link {
         body["tools"] = json!([{ "type": "web_fetch_20260318", "name": "web_fetch", "max_uses": 3 }]);
     }
-    if WITH_FALLBACK.contains(&model) {
+    if stand_in {
         body["fallbacks"] = "default".into();
-        headers.push(header("anthropic-beta", FALLBACK));
-    }
-    if browser {
-        headers.push(header("anthropic-dangerous-direct-browser-access", "true"));
+        headers.push(Header::new("anthropic-beta", FALLBACK));
     }
     Ok(ModelRequest { url: MESSAGES.into(), headers, body: body.to_string(), source: scan.source })
 }
@@ -409,7 +400,7 @@ fn problem(response: &Response, openai: bool) -> client::Failure {
         _ if openai && (response.status == 402 || body["error"]["code"] == "insufficient_quota") => {
             "Check your OpenAI API credit balance and spending limit.".into()
         }
-        404 if openai => "This model is unavailable for your OpenAI key. Choose another model in Settings.".into(),
+        404 => format!("This model is unavailable for your {provider} key. Choose another model in Settings."),
         _ if said.to_lowercase().contains("credit balance") || response.status == 402 => {
             "The account of the API key has no credit left. Add some in the Claude Console.".into()
         }
@@ -465,6 +456,8 @@ pub fn read(request: &ModelRequest, response: &Response) -> client::Result<ScanS
             return Ok(ScanStep::More(ModelRequest { body: body.to_string(), ..request.clone() }));
         }
         "refusal" => return Err(failure(response.status, "Claude declined to read this.".into())),
+        // What it wrote is not in the form that was asked for, though it may look like it.
+        "schema_enforcement_failed" => return Err(unread()),
         "max_tokens" => {
             let message = "This is too long to read in one go. Try it in parts.";
             return Err(failure(response.status, message.into()));
@@ -561,8 +554,12 @@ mod tests {
         Scan { source: Origin::Paper, pictures: vec![photo(), photo()], text: " my aunt's hand ".into() }
     }
 
+    fn stands_in(model: &str) -> bool {
+        super::super::models::built_in(Provider::of(model)).iter().any(|known| known.id == model && known.stand_in)
+    }
+
     fn asked(scan: &Scan, model: &str, browser: bool) -> (ModelRequest, Value) {
-        let request = request(KEY, model, "Deutsch", scan, browser).unwrap();
+        let request = request(KEY, model, stands_in(model), "Deutsch", scan, browser).unwrap();
         let body = serde_json::from_str(&request.body).unwrap();
         (request, body)
     }
@@ -664,7 +661,7 @@ mod tests {
     fn openai_reads_pictures_and_text_with_the_same_recipe_schema() {
         for source in [Origin::Paper, Origin::Dish, Origin::Text] {
             let scan = Scan { source, ..paper() };
-            let req = request("sk-test", "gpt-5.4-mini", "Deutsch", &scan, true).unwrap();
+            let req = request("sk-test", "gpt-5.4-mini", false, "Deutsch", &scan, true).unwrap();
             assert_eq!(req.url, RESPONSES);
             assert_eq!(header(&req, "authorization"), Some("Bearer sk-test"));
             assert_eq!(req.headers.len(), 2);
@@ -689,7 +686,7 @@ mod tests {
     fn openai_verifies_links_and_handles_incomplete_or_refused_answers() {
         let url = "https://example.com/soup";
         let scan = Scan { source: Origin::Link, text: url.into(), ..Scan::default() };
-        let req = request("sk-test", "gpt-5.4", "Deutsch", &scan, false).unwrap();
+        let req = request("sk-test", "gpt-5.4", false, "Deutsch", &scan, false).unwrap();
         let body: Value = serde_json::from_str(&req.body).unwrap();
         assert_eq!(body["tools"][0]["type"], "web_search");
         let reply = |body: Value| read(&req, &Response { status: 200, body: body.to_string() });
@@ -716,8 +713,8 @@ mod tests {
 
     #[test]
     fn what_cannot_be_read_is_not_sent() {
-        let ask = |scan: &Scan| why(request(KEY, "claude-opus-5-5", "English", scan, false));
-        assert!(why(request("", "claude-opus-5-5", "English", &paper(), false)).contains("API key"));
+        let ask = |scan: &Scan| why(request(KEY, "claude-opus-5-5", true, "English", scan, false));
+        assert!(why(request("", "claude-opus-5-5", true, "English", &paper(), false)).contains("API key"));
         assert!(ask(&Scan { source: Origin::Paper, ..Scan::default() }).contains("needs a photo"));
         assert!(ask(&Scan { pictures: vec![photo(); 9], ..paper() }).contains("8 photos"));
         let heic = Picture { mime: "image/heic".into(), bytes: JPEG.into() };
@@ -776,6 +773,8 @@ mod tests {
         assert!(said(&answer("end_turn", text(json!({ "found": true })))).message.contains("No recipe"));
         assert!(said(&answer("refusal", json!([]))).message.contains("declined"));
         assert!(said(&answer("max_tokens", text(json!({})))).message.contains("too long"));
+        // What broke the form is no recipe, however much it looks like one.
+        assert!(said(&answer("schema_enforcement_failed", text(written()))).message.contains("could not be read"));
         assert!(said(&answer("end_turn", json!([{ "type": "text", "text": "Sorry." }])))
             .message
             .contains("could not be read"));
@@ -800,6 +799,7 @@ mod tests {
         assert!(error(400, "Your credit balance is too low to access the Anthropic API.")
             .message
             .contains("no credit"));
+        assert!(error(404, "model: claude-opus-5-5").message.contains("Choose another model"));
         assert!(error(413, "too large").message.contains("too large"));
         assert!(error(429, "rate limited.").message.ends_with("It says: rate limited."));
         assert!(error(529, "overloaded").message.contains("busy"));

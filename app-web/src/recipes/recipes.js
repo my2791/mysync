@@ -2,10 +2,11 @@
 // (notes.js), with what the core knows about recipes on top. A recipe can
 // be read from a photo, a text or a page on the web, straight
 // from this browser, with the account's own key and only when the user
-// asks: the core writes the question and reads the answer.
+// asks: the core writes the question and reads the answer. Which models
+// there are to read it is asked of the providers the same way.
 
 import {
-  FileUpload, book_photo_limit, book_query_depth, book_thumb_limit, book_thumb_side, describe_recipe_query, read_recipe_scan, recipe_models,
+  FileUpload, book_photo_limit, book_query_depth, book_thumb_limit, book_thumb_side, describe_recipe_query, read_recipe_scan,
   recipe_scan_limits,
 } from '../core/mysync_core.js'
 import { core } from '../api.js'
@@ -27,9 +28,6 @@ export function describeRecipeQuery(query) {
   return JSON.parse(describe_recipe_query(JSON.stringify(query)))
 }
 
-/** The models a recipe can be read by, grouped by provider: `[[id, name]]`. */
-export const recipeModels = () => JSON.parse(recipe_models())
-
 /**
  * What is read at once at most: `{ side, bytes, pictures, text }`, the
  * longer side of a picture in pixels and what it may weigh, how many
@@ -43,6 +41,8 @@ const PHOTO_KINDS = /^image\/(jpeg|png|webp|gif|heic|heif|avif)$/
 const CHUNK = 4 * 1024 * 1024
 /** How long an answer is waited for: reading takes a while, and a page that is fetched longer. */
 const PATIENCE = 5 * 60 * 1000
+/** How long a provider's list of models is waited for. */
+const LIST_PATIENCE = 30 * 1000
 
 /** The small picture of a photo, the one a grid shows. */
 const thumbOf = (picture) => small(picture, book_thumb_side(), book_thumb_limit(), 'a grid')
@@ -58,7 +58,8 @@ export class Recipes extends Synced {
 
   /**
    * The account's settings for recipes, the same on every device:
-   * `{ language, model, hasKey, keyEnding }`. The key itself stays in the core.
+   * `{ language, model, modelAvailable, hasKey, keyEnding }`. The key
+   * itself stays in the core.
    */
   settings() {
     return JSON.parse(this.replica.recipe_settings())
@@ -70,7 +71,42 @@ export class Recipes extends Synced {
     this.changed()
   }
 
-  /** The model that reads: the id of one of `recipeModels()`. */
+  /**
+   * The models a recipe can be read by, grouped by provider:
+   * `[{ id, name }]`, those each provider last said it has.
+   */
+  models() {
+    return JSON.parse(this.replica.recipe_models())
+  }
+
+  /** The model to begin with of a provider: "openai" or "anthropic". */
+  defaultModel(provider) {
+    return this.replica.default_recipe_model(provider === 'openai')
+  }
+
+  /** What a model is called, whether or not it is still there. */
+  modelName(id) {
+    return this.replica.recipe_model_name(id) || 'The model'
+  }
+
+  /**
+   * Asks each provider there is a key for which models it has now, with
+   * that key and nothing else. The list is kept on this device; where a
+   * provider gives none, the one from before stays, and nothing is said.
+   */
+  async refreshModels() {
+    const requests = JSON.parse(this.replica.recipe_model_requests())
+    await Promise.all(requests.map(async (request) => {
+      const answer = await this.ask(request, null, LIST_PATIENCE).catch(() => null)
+      if (!answer || this.stopped) return
+      if (!this.replica.take_recipe_models(JSON.stringify(request), JSON.stringify(answer), Date.now())) return
+      // Nothing of it is for the server: no sync follows.
+      this.persist()
+      this.emit('change')
+    }))
+  }
+
+  /** The model that reads: the id of one of `models()`. */
   setModel(model) {
     core(() => this.replica.set_recipe_model(model, Date.now()))
     this.changed()
@@ -80,6 +116,8 @@ export class Recipes extends Synced {
   setKey(key) {
     core(() => this.replica.set_recipe_key(key, Date.now()))
     this.changed()
+    // Another key may have other models.
+    if (key.trim()) this.refreshModels()
   }
 
   recipe(id) {
@@ -373,14 +411,15 @@ export class Recipes extends Synced {
    * Carries a question to the model's provider and brings the answer
    * back: `{ status, body }`, the status 0 when it could not be reached.
    * Giving up is not an answer: that fails. The question holds the key
-   * and what is to be read, and goes to the address the core wrote and
-   * nowhere else: a redirect is not followed, it is no answer either.
+   * and what is to be read, if anything, and goes to the address the core
+   * wrote and nowhere else: a redirect is not followed, it is no answer
+   * either.
    */
-  async ask(request, signal) {
-    const patience = AbortSignal.timeout(PATIENCE)
+  async ask(request, signal, wait = PATIENCE) {
+    const patience = AbortSignal.timeout(wait)
     try {
       const response = await fetch(request.url, {
-        method: 'POST',
+        method: request.body === undefined ? 'GET' : 'POST',
         headers: Object.fromEntries(request.headers.map(({ name, value }) => [name, value])),
         body: request.body,
         credentials: 'omit',
