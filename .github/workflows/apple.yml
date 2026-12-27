@@ -52,7 +52,8 @@ jobs:
 
       - name: Build the eight iOS apps for the simulator, unsigned (Mycontacts, Myvault and Myfiles with their extensions)
         run: |
+          # Let Xcode build SwiftTerm’s generator for macOS and the apps for the simulator.
           for app in Mysync Myvault Mytasks Mycontacts Myrepos Myfiles Mybooks Myrecipes; do
             xcodebuild build -project apple/Mysync/Mysync.xcodeproj -scheme "$app" \
-              -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+              -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
           done
