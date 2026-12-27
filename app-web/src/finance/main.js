@@ -1,0 +1,106 @@
+import { signIn } from '../account.js'
+import { signInForm } from '../account-forms.js'
+import { Replica } from '../core/mysync_core.js'
+import { leaveSignedOut, openStored, show, showTakenOver, startApp, statusButton } from '../shell.js'
+import { saveSession, setUnsent } from '../storage.js'
+import { Synced } from '../sync.js'
+import { claimTab, releaseTab } from '../tab.js'
+import { updateNotice } from '../update.js'
+import { dashboard } from './views.js'
+import { button, day } from './controls.js'
+
+const app = 'myfinance'
+
+function login(last, notice) {
+  const form = signInForm({
+    here: 'finance',
+    title: 'MyFinance',
+    intro: 'Sign in with your mysync account to save and sync your finances.',
+    last,
+    notice,
+    async enter(server, username, password, code) {
+      const session = await signIn(server, username, password, code)
+      saveSession(session)
+      await open(session)
+    },
+  })
+  form.append(button('Explore with sample data', () => demo(last)))
+  show(form)
+}
+
+async function open(session) {
+  const { records, model } = await openStored(Synced, session, app, 'finance records')
+  const render = dashboard(model.replica, () => model.changed(), statusButton(model), false)
+  model.hasDraft = () => !!document.querySelector('dialog[open] form')
+  const unsent = () => setUnsent(app, model.unsent)
+  model.addEventListener('change', () => {
+    render()
+    unsent()
+  })
+  model.addEventListener('status', unsent)
+  let today = day()
+  model.addEventListener('synced', (e) => {
+    if (today !== day() || e.detail.changed.length || e.detail.conflicts.length) {
+      today = day()
+      render()
+    }
+  })
+  async function shut() {
+    model.stop()
+    releaseTab()
+    await model.writes
+    records.close()
+  }
+  model.addEventListener('signedout', async () => {
+    await shut()
+    leaveSignedOut(app, session)
+  })
+  claimTab(
+    session,
+    async () => {
+      await shut()
+      showTakenOver(app)
+    },
+    app,
+  )
+  document.getElementById('app').prepend(updateNotice(app, () => model.writes))
+  model.start()
+}
+
+// A throwaway replica, never connected to a server or any browser storage.
+function demo(last) {
+  const key = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
+    .replaceAll('+', '-')
+    .replaceAll('/', '_')
+    .replace(/=/g, '')
+  const replica = new Replica(key, '[]')
+  const add = (kind, name, amount, fields = {}) =>
+    replica.save_finance('', 0, JSON.stringify({ kind, name, amount, currency: 'CHF', ...fields }), Date.now())
+  add('Account', 'Everyday account', 18420)
+  add('Account', 'Savings', 52000)
+  add('Rate', 'USD', 0.8, { currency: 'USD' })
+  add('Investment', 'Vanguard Total World', 125, { currency: 'USD', symbol: 'VT', units: 1650 })
+  add('Investment', 'Swiss Market ETF', 138, { symbol: 'CSSMI', units: 420 })
+  add('Investment', 'Gold', 2500, { units: 8 })
+  add('Expense', 'Apartment rent', 2150, { date: day(2), repeat: 'Monthly' })
+  add('Expense', 'Health insurance', 380, { date: day(5), repeat: 'Monthly' })
+  add('Income', 'Salary', 7200, { date: day(8), repeat: 'Monthly' })
+  add('Expense', 'Living expenses', 470, { date: day(10), repeat: 'Weekly' })
+  add('Expense', 'Travel', 3200, { date: day(85), repeat: 'Yearly' })
+  add('Expense', 'New kitchen', 12400, { date: day(430), repeat: 'Once' })
+  const render = dashboard(
+    replica,
+    () => render(),
+    button('Sign in', () => login(last), 'signinButton'),
+    true,
+  )
+}
+
+startApp({
+  app,
+  open,
+  signIn(last, notice) {
+    if (last || notice) login(last, notice)
+    else demo()
+  },
+})

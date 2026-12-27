@@ -1,0 +1,158 @@
+import { spawn } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { extname, join, normalize } from 'node:path'
+import assert from 'node:assert/strict'
+import { chromium } from 'playwright'
+
+const root = new URL('../..', import.meta.url).pathname
+const port = 19000 + Math.floor(Math.random() * 900)
+const api = `http://127.0.0.1:${port}`
+const site = `http://localhost:${port + 1000}`
+const notesOrigin = `${site}/notes/`
+const financeOrigin = `${site}/finance/`
+const dir = mkdtempSync(join(tmpdir(), 'mysync-finance-e2e-'))
+const shots = process.env.SHOTS
+const binary = process.env.MYSYNC_BIN || join(root, 'target/debug/mysync')
+
+const types = {
+  '.html': 'text/html',
+  '.js': 'text/javascript',
+  '.css': 'text/css',
+  '.wasm': 'application/wasm',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.webmanifest': 'application/manifest+json',
+}
+const web = createServer((request, response) => {
+  const path = normalize(new URL(request.url, site).pathname).replace(/\/$/, '/index.html')
+  try {
+    const body = readFileSync(join(root, 'app-web', 'dist', path))
+    response.writeHead(200, { 'content-type': types[extname(path)] || 'application/octet-stream' }).end(body)
+  } catch {
+    response.writeHead(404).end()
+  }
+}).listen(Number(new URL(site).port), '127.0.0.1')
+
+const server = spawn(binary, [], {
+  env: {
+    ...process.env,
+    MYSYNC_LISTEN: `127.0.0.1:${port}`,
+    MYSYNC_DATA: join(dir, 'db.sqlite'),
+    MYSYNC_ORIGINS: site,
+    MYSYNC_REGISTRATION: 'first',
+  },
+  stdio: ['ignore', 'inherit', 'inherit'],
+})
+for (let i = 0; ; i++) {
+  try {
+    if ((await fetch(`${api}/v1/health`)).ok) break
+  } catch {}
+  if (i > 100) throw new Error('the server did not start')
+  await new Promise((r) => setTimeout(r, 100))
+}
+
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
+try {
+  const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } })
+  page.setDefaultTimeout(10000)
+  page.on('pageerror', (e) => {
+    throw e
+  })
+  page.on('dialog', (d) => d.accept())
+  const click = (name) => page.getByRole('button', { name, exact: true }).click()
+  const shot = async (name) => shots && page.screenshot({ path: join(shots, name + '.png'), fullPage: true })
+  await page.goto(financeOrigin)
+  await page.locator('.worth').waitFor()
+  await shot('overview')
+  await click('Simulations')
+  const end = page.locator('.forecast .big')
+  const before = await end.textContent()
+  await page.getByLabel('Salary').uncheck()
+  assert.notEqual(before, await end.textContent())
+  await shot('simulation')
+  await page.setViewportSize({ width: 390, height: 840 })
+  await click('Overview')
+  await shot('mobile')
+  assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth))
+  await click('Payments')
+  await click('＋ Add payment')
+  await page.getByLabel('Name', { exact: true }).fill('Trip')
+  await page.getByLabel('Amount').fill('1500')
+  await click('Save')
+  await page.getByText('Trip', { exact: true }).click()
+  await page.getByLabel('Amount').fill('1600')
+  await click('Save changes')
+  await page.locator('.record').filter({ hasText: 'Trip' }).filter({ hasText: '600.00' }).click()
+  await click('Delete')
+  await page.getByText('Trip', { exact: true }).waitFor({ state: 'detached' })
+  await page.getByLabel('Reporting currency').selectOption('EUR')
+  await page.getByText(/Add a EUR exchange rate/).waitFor()
+  await click('Manage rates')
+  await click('＋ Add rate')
+  await page.locator('dialog select').selectOption('EUR')
+  await page.route('https://api.frankfurter.dev/**', (route) =>
+    route.fulfill({ json: { base: 'EUR', quote: 'CHF', rate: 0.95 } }),
+  )
+  await click('Fetch exchange rate')
+  await page.getByText(/Retrieved/).waitFor()
+  await click('Save')
+  await click('Overview')
+  assert.match(await page.locator('.big').textContent(), /EUR 329.873.68/)
+  await page.getByLabel('Reporting currency').selectOption('CHF')
+  await page.goto(notesOrigin)
+  const password = 'correct horse battery'
+  await page.getByLabel('Server').fill(api)
+  await page.getByLabel('Server').blur()
+  await click('Create an account')
+  await page.getByLabel('Username').fill('davide')
+  await page.getByLabel('Password', { exact: true }).fill(password)
+  await page.getByLabel('Repeat password').fill(password)
+  await click('Create account')
+  await page.locator('.shell').waitFor()
+  await page.goto(financeOrigin)
+  await click('Accounts')
+  await click('＋ Add account')
+  await page.getByLabel('Name', { exact: true }).fill('Savings')
+  await page.getByLabel('Cash balance').fill('52000')
+  await click('Save')
+  await page.getByText('Savings').waitFor()
+  await click('Payments')
+  await click('＋ Add payment')
+  await page.getByLabel('Name', { exact: true }).fill('Rent')
+  await page.getByLabel('Amount').fill('1800')
+  await page.getByLabel('Frequency').selectOption('Monthly')
+  await click('Save')
+  await click('Investments')
+  await click('＋ Add investment')
+  await page.getByLabel('Name', { exact: true }).fill('World ETF')
+  await page.getByLabel('Units').fill('10')
+  await page.getByLabel('Ticker (optional)').fill('ETF')
+  await page.getByText('Look up market price').click()
+  await page.getByLabel('Twelve Data API key').fill('test')
+  await page.route('https://api.twelvedata.com/**', (route) =>
+    route.fulfill({ json: { symbol: 'ETF', currency: 'CHF', close: '100' } }),
+  )
+  await click('Fetch price')
+  await page.getByText(/Retrieved/).waitFor()
+  await click('Save')
+  await page.locator('.record').waitFor()
+  await page.locator('.status').click()
+  await page.locator('.status[data-kind=ok]').waitFor()
+  const other = await browser.newPage()
+  await other.goto(financeOrigin)
+  await other.getByRole('button', { name: 'Sign in' }).click()
+  await other.getByLabel('Server').fill(api)
+  await other.getByLabel('Username').fill('davide')
+  await other.getByLabel('Password').fill(password)
+  await other.getByRole('button', { name: 'Sign in' }).click()
+  await other.getByText('Rent', { exact: true }).waitFor()
+  assert.match(await other.locator('.big').textContent(), /53.000/)
+  console.log('MyFinance e2e passed')
+} finally {
+  await browser.close()
+  server.kill()
+  web.close()
+  rmSync(dir, { recursive: true, force: true })
+}

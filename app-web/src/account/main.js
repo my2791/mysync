@@ -14,7 +14,7 @@ import { loadSession, saveSession, syncedIn, syncedWhen, watchSession, watchSync
 const root = document.getElementById('app')
 
 // The apps: as the browser knows them, the page each is on, and its name.
-const APPS = [['mysync', 'notes', 'Notes'], ['myvault', 'vault', 'Passwords'], ['mytasks', 'tasks', 'Tasks'], ['mycontacts', 'contacts', 'Contacts'], ['mybooks', 'books', 'Books'], ['myrecipes', 'recipes', 'Recipes'], ['myrepos', 'repos', 'Repos'], ['myfiles', 'files', 'Files']]
+const APPS = [['mysync', 'notes', 'Notes'], ['myvault', 'vault', 'Passwords'], ['mytasks', 'tasks', 'Tasks'], ['mycontacts', 'contacts', 'Contacts'], ['mybooks', 'books', 'Books'], ['myrecipes', 'recipes', 'Recipes'], ['myrepos', 'repos', 'Repos'], ['myfiles', 'files', 'Files'], ['myfinance', 'finance', 'Finance']]
 const show = (...content) => root.replaceChildren(...content)
 
 async function boot() {

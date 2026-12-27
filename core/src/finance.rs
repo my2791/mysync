@@ -1,0 +1,342 @@
+//! Snapshot balances and planned cash flows. A price and its currency, or
+//! a payment and its schedule, must survive a conflict as a single unit.
+use crate::{Error, Replica, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use time::{Date, Duration, Month};
+
+const KIND: &str = "finance";
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Entry {
+    kind: String,
+    name: String,
+    currency: String,
+    amount: f64,
+    #[serde(default)]
+    units: f64,
+    #[serde(default)]
+    symbol: String,
+    #[serde(default)]
+    date: String,
+    #[serde(default)]
+    repeat: String,
+}
+
+fn refused(message: &str) -> Error {
+    Error::Refused(message.into())
+}
+
+fn date(s: &str) -> Result<Date> {
+    let bad = || refused("Use a valid calendar date (YYYY-MM-DD).");
+    let [y, m, d]: [&str; 3] = s.split('-').collect::<Vec<_>>().try_into().map_err(|_| bad())?;
+    let year = y.parse().map_err(|_| bad())?;
+    if !(1900..=9900).contains(&year) {
+        return Err(bad());
+    }
+    Date::from_calendar_date(
+        year,
+        Month::try_from(m.parse::<u8>().map_err(|_| bad())?).map_err(|_| bad())?,
+        d.parse().map_err(|_| bad())?,
+    )
+    .map_err(|_| bad())
+}
+
+// Anchor at the original day so January 31 → February 28 → March 31.
+fn shifted(start: Date, months: i32) -> Date {
+    let index = start.month() as i32 - 1 + months;
+    let year = start.year() + index / 12;
+    let month = Month::try_from((index % 12 + 1) as u8).unwrap();
+    Date::from_calendar_date(year, month, start.day().min(month.length(year))).unwrap()
+}
+
+impl Entry {
+    fn validate(&self) -> Result<()> {
+        if self.currency.len() != 3 || !self.currency.bytes().all(|c| c.is_ascii_uppercase()) {
+            return Err(refused("Use a three-letter currency code."));
+        }
+        if self.name.trim().is_empty() || self.name.len() > 300 {
+            return Err(refused("Enter a short name."));
+        }
+        if !(0.0..=1e15).contains(&self.amount) || (self.kind != "Account" && self.amount < 1e-15) {
+            return Err(refused("Enter a positive amount."));
+        }
+        match self.kind.as_str() {
+            "Account" => (),
+            "Investment" if self.units > 0. && self.units <= 1e12 && self.symbol.len() <= 50 => (),
+            "Investment" => return Err(refused("Check the units and ticker.")),
+            "Rate" if self.currency != "CHF" => (),
+            "Income" | "Expense" => {
+                date(&self.date)?;
+                if !matches!(self.repeat.as_str(), "Once" | "Weekly" | "Monthly" | "Quarterly" | "Yearly") {
+                    return Err(refused("Choose a payment schedule."));
+                }
+            }
+            _ => return Err(refused("Check the entry type and currency.")),
+        }
+        Ok(())
+    }
+
+    fn occurrences(&self, today: Date, until: Date) -> Result<Vec<Date>> {
+        let start = date(&self.date)?;
+        let mut due = start;
+        let mut dates = Vec::new();
+        let mut i = 0;
+        while due < until {
+            if due >= today {
+                dates.push(due);
+            }
+            i += 1;
+            due = match self.repeat.as_str() {
+                "Weekly" => due + Duration::weeks(1),
+                "Monthly" => shifted(start, i),
+                "Quarterly" => shifted(start, 3 * i),
+                "Yearly" => shifted(start, 12 * i),
+                _ => break,
+            }
+        }
+        Ok(dates)
+    }
+}
+
+#[derive(Deserialize)]
+struct Plan {
+    today: String,
+    currency: String,
+    years: i32,
+    growth: f64,
+    inflation: f64,
+    spending: f64,
+    excluded: BTreeSet<String>,
+}
+
+#[derive(Default, Clone)]
+struct MonthFlow {
+    income: f64,
+    expense: f64,
+    once: f64,
+}
+
+fn project(plan: &Plan, flows: &[MonthFlow], mut cash: f64, mut stocks: f64, baseline: bool) -> Value {
+    let mut points = vec![cash + stocks];
+    let mut shortfall = None;
+    let spending = if baseline { 1. } else { plan.spending / 100. };
+    let growth = (1. + plan.growth / 100.).powf(1. / 12.);
+    for (i, flow) in flows.iter().enumerate() {
+        let inflation = (1. + plan.inflation / 100.).powf(i as f64 / 12.);
+
+        cash += flow.income - flow.once - flow.expense * inflation * spending;
+        stocks *= growth;
+        if cash < 0. {
+            stocks += cash;
+            cash = 0.;
+        }
+        if stocks < -0.000001 {
+            shortfall = Some(i + 1);
+            break;
+        }
+        stocks = stocks.max(0.);
+        points.push(cash + stocks);
+    }
+    json!({"points":points,"shortfall":shortfall})
+}
+
+impl Replica {
+    // Reject stale forms, including a deletion while the form was open.
+    fn check_finance(&self, id: &str, version: u64) -> Result<()> {
+        if self.get(id).is_some_and(|i| i.content.kind == KIND && i.content.version == version) {
+            Ok(())
+        } else {
+            Err(refused("This record changed. Close and reopen it before trying again."))
+        }
+    }
+
+    pub fn save_finance(&mut self, id: &str, version: u64, input: &str, now: i64) -> Result<String> {
+        let entry: Entry = serde_json::from_str(input).map_err(|_| refused("Check the values."))?;
+        entry.validate()?;
+        let fields = [("entry".to_owned(), json!(entry))].into_iter().collect();
+        if id.is_empty() {
+            self.create(KIND, fields, now)
+        } else {
+            self.check_finance(id, version)?;
+            self.update(id, fields, now)?;
+            Ok(id.into())
+        }
+    }
+
+    pub fn delete_finance(&mut self, id: &str, version: u64, now: i64) -> Result<()> {
+        self.check_finance(id, version)?;
+        self.delete(id, now)
+    }
+
+    pub fn finance_report(&self, input: &str) -> Result<String> {
+        let plan: Plan = serde_json::from_str(input).map_err(|_| refused("Check the assumptions."))?;
+        let today = date(&plan.today)?;
+        if !(1..=60).contains(&plan.years)
+            || !(-90.0..=50.).contains(&plan.growth)
+            || !(0.0..=30.).contains(&plan.inflation)
+            || !(0.0..=300.).contains(&plan.spending)
+        {
+            return Err(refused("Check the assumptions."));
+        }
+        let months = plan.years * 12;
+        let dates: Vec<_> = (0..=months).map(|i| shifted(today, i)).collect();
+        // A month runs from today to the same day next month, exclusive.
+        let mut flows = vec![MonthFlow::default(); months as usize];
+        let mut selected = flows.clone();
+        let (mut selected_cash, mut selected_stocks) = (0., 0.);
+        let mut rates = BTreeMap::from([("CHF".to_string(), 1.)]);
+        let mut entries = vec![];
+        let mut issues = BTreeSet::new();
+        for (id, content, _) in self.live_items().filter(|(_, c, _)| c.kind == KIND) {
+            let entry: Entry = serde_json::from_value(content.fields.get("entry").cloned().unwrap_or_default())
+                .map_err(|_| refused("Unknown finance record."))?;
+            entry.validate()?;
+            let conflict = content.conflict_of.as_ref().is_some_and(|original| self.get(original).is_some());
+            if conflict {
+                issues.insert("Resolve conflict copies before using totals.".to_string());
+            }
+            if entry.kind == "Rate" && rates.insert(entry.currency.clone(), entry.amount).is_some() {
+                issues.insert(format!("Remove duplicate {} rates.", entry.currency));
+            }
+            entries.push((id, content.version, conflict, entry));
+        }
+        let mut rows = vec![];
+        let (mut cash, mut stocks) = (0., 0.);
+        for (id, version, conflict, e) in entries {
+            let included = !plan.excluded.contains(id);
+            let mut next = None;
+            let mut value = e.amount;
+            if e.kind != "Rate" && e.currency != plan.currency {
+                for code in [&e.currency, &plan.currency] {
+                    if !rates.contains_key(code) {
+                        issues.insert(format!("Add a {code} exchange rate."));
+                    }
+                }
+                value *= rates.get(&e.currency).unwrap_or(&1.) / rates.get(&plan.currency).unwrap_or(&1.);
+            }
+            match e.kind.as_str() {
+                "Rate" => (),
+                "Account" => {
+                    cash += value;
+                    if included {
+                        selected_cash += value;
+                    }
+                }
+                "Investment" => {
+                    value *= e.units;
+                    stocks += value;
+                    if included {
+                        selected_stocks += value;
+                    }
+                }
+                _ => {
+                    let until = dates[months as usize];
+                    let due = e.occurrences(today, until)?;
+                    next = due.first().copied().or_else(|| date(&e.date).ok().filter(|d| *d >= until));
+                    for d in due {
+                        let i = dates.partition_point(|v| *v <= d) - 1;
+                        let apply = |f: &mut MonthFlow| match e.kind.as_str() {
+                            "Income" => f.income += value,
+                            _ if e.repeat == "Once" => f.once += value,
+                            _ => f.expense += value,
+                        };
+                        apply(&mut flows[i]);
+                        if included {
+                            apply(&mut selected[i]);
+                        }
+                    }
+                }
+            }
+            rows.push(json!({"id": id, "version": version, "conflict": conflict,
+                "entry":e,"next":next.map(|d|d.to_string()),"value":value}));
+        }
+        let f = &flows[0];
+        let totals = issues.is_empty().then(|| {
+            json!({"cash":cash,"stocks":stocks,"income":f.income,"expenses":f.expense+f.once,
+            "baseline":project(&plan,&flows,cash,stocks,true),"scenario":project(&plan,&selected,selected_cash,selected_stocks,false)})
+        });
+        Ok(json!({"rows":rows,"issues":issues,"totals":totals}).to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn report(r: &Replica, excluded: Vec<String>) -> Value {
+        let plan = json!({"today":"2028-01-31","years":1,"currency":"CHF","growth":0,"inflation":0,"spending":100,"excluded":excluded});
+        serde_json::from_str(&r.finance_report(&plan.to_string()).unwrap()).unwrap()
+    }
+    fn add(r: &mut Replica, e: Value) -> String {
+        r.save_finance("", 0, &e.to_string(), 123).unwrap()
+    }
+
+    #[test]
+    fn independent_switches_and_foreign_assets() {
+        let mut r = Replica::new([1; 32]);
+        let bank = add(&mut r, json!({"kind":"Account","name":"Cash","currency":"CHF","amount":400}));
+        add(&mut r, json!({"kind":"Investment","name":"Stock","currency":"USD","amount":100,"units":10}));
+        assert!(report(&r, vec![])["totals"].is_null());
+        add(&mut r, json!({"kind":"Rate","name":"USD","currency":"USD","amount":0.8}));
+        let job = add(
+            &mut r,
+            json!({"kind":"Income","name":"Pay","currency":"CHF","amount":200,"date":"2027-01-31","repeat":"Monthly"}),
+        );
+        add(
+            &mut r,
+            json!({"kind":"Income","name":"Other","currency":"CHF","amount":50,"date":"2027-01-31","repeat":"Monthly"}),
+        );
+        add(
+            &mut r,
+            json!({"kind":"Expense","name":"Rent","currency":"CHF","amount":250,"date":"2028-01-31","repeat":"Monthly"}),
+        );
+        let once = add(
+            &mut r,
+            json!({"kind":"Expense","name":"Fee","currency":"CHF","amount":20,"date":"2028-02-29","repeat":"Once"}),
+        );
+        let t = &report(&r, vec![bank, job, once])["totals"];
+        assert_eq!(t["baseline"]["points"][1], 1200.);
+        assert_eq!(t["baseline"]["points"][12], 1180.);
+        assert_eq!(t["scenario"]["points"][0], 800.);
+        assert_eq!(t["scenario"]["shortfall"], 5);
+        assert_eq!(report(&r, vec![])["totals"]["scenario"], t["baseline"]);
+    }
+
+    #[test]
+    fn investments_compound_and_cash_does_not() {
+        let mut r = Replica::new([2; 32]);
+        add(&mut r, json!({"kind":"Account","name":"Cash","currency":"CHF","amount":1000}));
+        add(&mut r, json!({"kind":"Investment","name":"Fund","currency":"CHF","units":10,"amount":100}));
+        let plan = json!({"today":"2028-01-31","years":1,"currency":"CHF","growth":10,"inflation":0,"spending":100,"excluded":[]});
+        let data: Value = serde_json::from_str(&r.finance_report(&plan.to_string()).unwrap()).unwrap();
+        let end = data["totals"]["scenario"]["points"][12].as_f64().unwrap();
+        assert!((end - 2100.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weekly_and_quarterly_schedules_stop_at_the_horizon() {
+        let mut e:Entry=serde_json::from_value(json!({"kind":"Expense","name":"Bill","currency":"CHF","amount":100,"date":"2027-12-31","repeat":"Quarterly"})).unwrap();
+        let upcoming = |e: &Entry| e.occurrences(date("2028-01-01").unwrap(), date("2028-12-31").unwrap()).unwrap();
+        assert_eq!(upcoming(&e).len(), 3);
+        e.repeat = "Weekly".into();
+        assert_eq!(upcoming(&e).len(), 52);
+        e.repeat = "Once".into();
+        assert!(upcoming(&e).is_empty());
+    }
+
+    #[test]
+    fn dates_and_stale_forms() {
+        let mut r = Replica::new([0; 32]);
+        let mut e = json!({"kind":"Expense","name":"Bill","currency":"CHF","amount":100,"date":"2028-02-30","repeat":"Monthly"});
+        assert!(r.save_finance("", 0, &e.to_string(), 0).is_err());
+        e["date"] = json!("2027-01-31");
+        let id = add(&mut r, e.clone());
+        let v = r.get(&id).unwrap().content.version;
+        e["amount"] = json!(50);
+        r.save_finance(&id, v, &e.to_string(), 456).unwrap();
+        assert!(r.delete_finance(&id, v, 789).is_err());
+        assert_eq!(report(&r, vec![])["totals"]["expenses"], 50.);
+        assert_eq!(shifted(date("2028-01-31").unwrap(), 1).to_string(), "2028-02-29");
+    }
+}

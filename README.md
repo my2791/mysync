@@ -1,7 +1,7 @@
 # mysync
 
 Self-hosted, end-to-end-encrypted sync for personal data: notes, passwords,
-tasks, contacts, books, recipes and an overview of your git repositories. A calendar is meant to follow on the same foundation.
+tasks, contacts, books, recipes, finances and an overview of your git repositories. A calendar is meant to follow on the same foundation.
 
 The server stores only encrypted blobs and cannot read them. The rule that
 shapes everything else: **an edit is never silently lost.**
@@ -12,9 +12,9 @@ shapes everything else: **an edit is never silently lost.**
 | --- | --- |
 | `core/` | Rust. The data model, the encryption and the sync rules. Used unchanged by the browser (as WebAssembly), by the iOS apps and by the server's tests. |
 | `server/` | Rust. Accounts and an append-only store of encrypted items (SQLite), in one binary. Runs on your own machine. |
-| `app-web/` | The browser apps: thin JavaScript interfaces over `core`. Each app has its own folder: the notes, with a Markdown editor (CodeMirror), in `app-web/src/notes`, the password vault in `app-web/src/vault`, the tasks in `app-web/src/tasks`, the contacts in `app-web/src/contacts`, the books in `app-web/src/books`, the recipes in `app-web/src/recipes`, the repositories in `app-web/src/repos` and the account page in `app-web/src/account`; what they share (sign-in, storage, sync, the shell, the base styles) is directly in `app-web/src`. Static files, hosted anywhere (GitHub Pages, for one). |
+| `app-web/` | The browser apps: thin JavaScript interfaces over `core`. Each app has its own folder: the notes, with a Markdown editor (CodeMirror), in `app-web/src/notes`, the password vault in `app-web/src/vault`, the tasks in `app-web/src/tasks`, the contacts in `app-web/src/contacts`, the books in `app-web/src/books`, the recipes in `app-web/src/recipes`, the repositories in `app-web/src/repos`, the finances in `app-web/src/finance` and the account page in `app-web/src/account`; what they share (sign-in, storage, sync, the shell, the base styles) is directly in `app-web/src`. Static files, hosted anywhere (GitHub Pages, for one). |
 | `native/` | Rust. The core's interface for Swift, from which `scripts/build-apple.sh` makes the Swift package. |
-| `apple/` | The Swift package and iOS apps for notes, passwords, tasks, contacts, books, recipes, repositories and files. See `apple/README.md`. |
+| `apple/` | The Swift package and iOS apps for notes, passwords, tasks, contacts, books, recipes, repositories, finances and files. See `apple/README.md`. |
 
 ## How it works
 
@@ -109,14 +109,14 @@ MYSYNC_SERVER=https://sync.example.org sh scripts/build-web.sh   # -> app-web/di
 
 `MYSYNC_SERVER` is optional; it is the server address the sign-in screens
 start with. `app-web/dist` is one site: the notes at `notes/`, the password
-vault at `vault/`, the tasks at `tasks/`, the contacts at `contacts/`, the books at `books/`, the recipes at `recipes/`, the repositories at `repos/`, the account page at `account/`; the
+vault at `vault/`, the tasks at `tasks/`, the contacts at `contacts/`, the books at `books/`, the recipes at `recipes/`, the repositories at `repos/`, finances at `finance/`, the account page at `account/`; the
 address alone leads to the account page. It must be served over HTTPS, or from
-localhost. All of them show one menu (Notes, Passwords, Tasks, Contacts, Books, Recipes, Repos, Files, Account;
+localhost. All of them show one menu (Notes, Passwords, Tasks, Contacts, Books, Recipes, Repos, Files, Finance, Account;
 `app-web/src/menu.js`). The notes, the vault, the tasks, the contacts, the books and the recipes share what is under
 their screens: the sync (`sync.js`) and the
 starting up, status line and leaving (`shell.js`).
 
-**Account → Theme** applies to all eight apps on the web and iOS. **System**
+**Account → Theme** applies to all nine apps on the web and iOS. **System**
 is the default and follows each browser or device as its appearance changes.
 Choose **Light** or **Dark** to use one appearance everywhere. The choice
 syncs as an encrypted account setting. Open tabs in the same browser share
@@ -393,6 +393,32 @@ contents (GitLab: `read_repository`). A browser may not talk to a provider
 that way, so the web app shows the same thing as a line for a terminal, with
 no token in it.
 
+**MyFinance.** Open `finance/` or the Myfinance iOS app. The web demo uses
+temporary sample data until you sign in. Signed-in records sync encrypted
+with your other mysync data. Enter cash balances separately from securities.
+Schedule income or expenses once, weekly, monthly, quarterly or yearly.
+These schedules drive forecasts. They never move money or change balances.
+
+Choose a reporting currency on each device (CHF by default). Each entry
+keeps its own currency. For mixed currencies, add the requested rates in
+Accounts as CHF per unit. Enter rates manually or fetch them from Frankfurter.
+For investments, enter units and a price or look up a ticker with your own
+Twelve Data API key. Only a requested lookup contacts a provider. Frankfurter
+receives the currency pair, Twelve Data the ticker and key. Neither receives
+your balances. The key is not saved. Review and save a quote to use it until
+you update it again.
+
+In **Simulations**, uncheck any income, expense, cash account or investment.
+For example, turn off one paycheck and leave a second one on. To draw on
+investments alone, turn off all income and cash accounts. The comparison
+uses all records and the same investment return and inflation. Simulation
+switches and assumptions last for the session and never change the records.
+Monthly periods start today. Expenses and income in a period are netted,
+cash earns no interest and investments compound monthly before withdrawals.
+Recurring costs inflate, one-time costs and income stay fixed. The chart ends
+at the first uncovered month or the selected horizon. These are nominal
+estimates without taxes, fees, exchange-rate changes or market volatility.
+
 **Account page.** `account/` is the place to create an account (where the server takes new ones), change its
 password, turn two-step sign-in on or off, sign out, and sign out every
 other device, for all the apps alike. Too many wrong passwords or codes are refused for a while.
@@ -426,6 +452,7 @@ node app-web/test/contacts-e2e.mjs    # the contacts, beside the notes app
 node app-web/test/books-e2e.mjs       # the books, with Open Library played by the test
 node app-web/test/recipes-e2e.mjs     # recipes with simulated Claude and OpenAI responses
 node app-web/test/repos-e2e.mjs       # the repositories, with GitHub and GitLab played by the test
+node app-web/test/finance-e2e.mjs     # finance with simulated quotes and a second browser session
 node app-web/test/account-e2e.mjs     # the account page, and the apps as one site
 ```
 

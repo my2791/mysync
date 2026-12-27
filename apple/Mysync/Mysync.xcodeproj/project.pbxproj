@@ -15,6 +15,7 @@
 		B10000000000000000000054 /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = B10000000000000000000034 /* SwiftTerm */; };
 		C10000000000000000000010 /* MysyncCore in Frameworks */ = {isa = PBXBuildFile; productRef = C10000000000000000000009 /* MysyncCore */; };
 		G10000000000000000000010 /* MysyncCore in Frameworks */ = {isa = PBXBuildFile; productRef = G10000000000000000000009 /* MysyncCore */; };
+		F90000000000000000000010 /* MysyncCore in Frameworks */ = {isa = PBXBuildFile; productRef = F90000000000000000000009 /* MysyncCore */; };
 		H10000000000000000000010 /* MysyncCore in Frameworks */ = {isa = PBXBuildFile; productRef = H10000000000000000000009 /* MysyncCore */; };
 		J10000000000000000000010 /* MysyncCore in Frameworks */ = {isa = PBXBuildFile; productRef = J10000000000000000000009 /* MysyncCore */; };
 		A70000000000000000000010 /* MysyncCore in Frameworks */ = {isa = PBXBuildFile; productRef = A70000000000000000000009 /* MysyncCore */; };
@@ -94,6 +95,7 @@
 		B10000000000000000000002 /* Myvault.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Myvault.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C10000000000000000000002 /* Mytasks.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Mytasks.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		G10000000000000000000002 /* Myrepos.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Myrepos.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F90000000000000000000002 /* Myfinance.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Myfinance.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		H10000000000000000000002 /* Mybooks.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Mybooks.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		J10000000000000000000002 /* Myrecipes.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Myrecipes.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A70000000000000000000002 /* Myfiles.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Myfiles.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -133,6 +135,11 @@
 		G10000000000000000000003 /* Repos */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = Repos;
+			sourceTree = "<group>";
+		};
+		F90000000000000000000003 /* Finance */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Finance;
 			sourceTree = "<group>";
 		};
 		H10000000000000000000003 /* Books */ = {
@@ -214,6 +221,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F90000000000000000000006 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F90000000000000000000010 /* MysyncCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		H10000000000000000000006 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -280,6 +295,7 @@
 				B10000000000000000000003 /* Vault */,
 				C10000000000000000000003 /* Tasks */,
 				G10000000000000000000003 /* Repos */,
+				F90000000000000000000003 /* Finance */,
 				H10000000000000000000003 /* Books */,
 				J10000000000000000000003 /* Recipes */,
 				A70000000000000000000003 /* Files */,
@@ -308,6 +324,7 @@
 				B10000000000000000000002 /* Myvault.app */,
 				C10000000000000000000002 /* Mytasks.app */,
 				G10000000000000000000002 /* Myrepos.app */,
+				F90000000000000000000002 /* Myfinance.app */,
 				H10000000000000000000002 /* Mybooks.app */,
 				J10000000000000000000002 /* Myrecipes.app */,
 				A70000000000000000000002 /* Myfiles.app */,
@@ -426,6 +443,31 @@
 			);
 			productName = Myrepos;
 			productReference = G10000000000000000000002 /* Myrepos.app */;
+			productType = "com.apple.product-type.application";
+		};
+		F9000000000000000000000B /* Myfinance */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F90000000000000000000013 /* Build configuration list for PBXNativeTarget "Myfinance" */;
+			buildPhases = (
+				F90000000000000000000005 /* Sources */,
+				F90000000000000000000006 /* Frameworks */,
+				F90000000000000000000007 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				F90000000000000000000003 /* Finance */,
+				A10000000000000000000015 /* Shared */,
+				A10000000000000000000016 /* Store */,
+			);
+			name = Myfinance;
+			packageProductDependencies = (
+				F90000000000000000000009 /* MysyncCore */,
+			);
+			productName = Myfinance;
+			productReference = F90000000000000000000002 /* Myfinance.app */;
 			productType = "com.apple.product-type.application";
 		};
 		H1000000000000000000000B /* Mybooks */ = {
@@ -639,6 +681,7 @@
 				B1000000000000000000000B /* Myvault */,
 				C1000000000000000000000B /* Mytasks */,
 				G1000000000000000000000B /* Myrepos */,
+				F9000000000000000000000B /* Myfinance */,
 				H1000000000000000000000B /* Mybooks */,
 				J1000000000000000000000B /* Myrecipes */,
 				A7000000000000000000000B /* Myfiles */,
@@ -673,6 +716,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		G10000000000000000000007 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F90000000000000000000007 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -753,6 +803,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		G10000000000000000000005 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F90000000000000000000005 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -997,6 +1054,33 @@
 			};
 			name = Debug;
 		};
+		F90000000000000000000011 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Mysync.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = myfinance;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = xyz.matasci.myfinance;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
 		H10000000000000000000011 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -1184,6 +1268,33 @@
 				);
 				MARKETING_VERSION = 0.1;
 				PRODUCT_BUNDLE_IDENTIFIER = xyz.matasci.myrepos;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		F9000000000000000000001A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Mysync.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = myfinance;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = xyz.matasci.myfinance;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -1498,6 +1609,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		F90000000000000000000013 /* Build configuration list for PBXNativeTarget "Myfinance" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F90000000000000000000011 /* Debug */,
+				F9000000000000000000001A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 		H10000000000000000000013 /* Build configuration list for PBXNativeTarget "Mybooks" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
@@ -1631,6 +1751,10 @@
 			productName = MysyncCore;
 		};
 		G10000000000000000000009 /* MysyncCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MysyncCore;
+		};
+		F90000000000000000000009 /* MysyncCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = MysyncCore;
 		};
