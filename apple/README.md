@@ -288,7 +288,7 @@ at a fixed version, for the Myvault target only: Apple's
 [SwiftNIO SSH](https://github.com/apple/swift-nio-ssh) 0.15.4 (Apache 2.0;
 it brings Apple's swift-nio, swift-crypto and swift-atomics, also Apache
 2.0) for the SSH, and [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm)
-1.11.2 (MIT) for the terminal. `Vault/SSHSession.swift` is the connection,
+1.99.6 (MIT) for the terminal. `Vault/SSHSession.swift` is the connection,
 `Vault/SSHShell.swift` the screen, `Vault/SSHTerminalView.swift` the one
 file that knows SwiftTerm. The first build after this fetches them, so it
 needs the internet once.

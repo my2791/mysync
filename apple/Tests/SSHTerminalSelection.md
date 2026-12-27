@@ -19,3 +19,6 @@ an idle prompt and during output.
 5. Scroll back and return to the prompt. Type a command, rotate the device
    and check that the prompt fits above the keyboard. Check Esc, Ctrl,
    Tab and arrow keys, including with an iPad hardware keyboard attached.
+6. Run `printf 'original'; sleep 8; printf '\rreplaced\n'`. Select
+   **original** before the sleep ends. When the line changes, the selection
+   should clear instead of silently selecting **replaced**.

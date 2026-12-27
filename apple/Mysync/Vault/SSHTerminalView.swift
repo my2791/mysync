@@ -12,9 +12,8 @@ struct SSHTerminalView: UIViewRepresentable {
     func makeCoordinator() -> Wires { Wires(shell: shell) }
 
     func makeUIView(context: Context) -> UIView {
-        let view = LocalSelectionTerminal(frame: .zero)
-        // SwiftTerm preserves selection across feed and linefeed only when
-        // taps stay local, even if the remote program requests mouse input.
+        let view = TerminalView(frame: .zero)
+        // Keep selection gestures local even when tmux requests mouse input.
         view.allowMouseReporting = false
         view.terminalDelegate = context.coordinator
         view.nativeBackgroundColor = .black
@@ -54,12 +53,6 @@ struct SSHTerminalView: UIViewRepresentable {
         coordinator.shell.show = nil
     }
 
-    private final class LocalSelectionTerminal: TerminalView {
-        // SwiftTerm 1.11.2 still installs a competing pan recognizer when
-        // tmux enables mouse mode, even with mouse reporting disabled.
-        override func mouseModeChanged(source: Terminal) {}
-    }
-
     /// What the terminal has to say, passed on to the shell.
     final class Wires: NSObject, TerminalViewDelegate {
         let shell: SSHShell
@@ -85,8 +78,8 @@ struct SSHTerminalView: UIViewRepresentable {
         func scrolled(source: TerminalView, position: Double) {}
 
         /// A link a program on the server marked as one: only web pages are opened.
-        func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-            guard let url = URL(string: link), url.scheme == "https" || url.scheme == "http" else { return }
+        func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
+            guard let url = URL(string: request.link), url.scheme == "https" || url.scheme == "http" else { return }
             UIApplication.shared.open(url)
         }
 
