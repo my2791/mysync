@@ -395,7 +395,9 @@ no token in it.
 
 **MyFinance.** Open `finance/` or the Myfinance iOS app. The web demo uses
 temporary sample data until you sign in. Signed-in records sync encrypted
-with your other mysync data. Enter cash balances separately from securities.
+with your other mysync data. Choose a section in the sidebar, or search for a
+record by name, ticker, type or currency. On a phone, use the Finance back
+button to open the list. Enter cash balances separately from securities.
 Schedule income or expenses once, weekly, monthly, quarterly or yearly.
 These schedules drive forecasts. They never move money or change balances.
 

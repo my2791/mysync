@@ -1,4 +1,5 @@
 import Charts
+import Foundation
 import MysyncCore
 import SwiftUI
 
@@ -6,7 +7,31 @@ struct FinanceHome: View {
     @ObservedObject var finance: FinanceModel
     let signOut: () -> Void
     @State private var editing: FinanceRow?
-    @State private var tab = "Overview"
+    @Environment(\.horizontalSizeClass) private var width
+    @State private var path: [Page] = [.overview]
+    @State private var showSettings = false
+    @State private var search = ""
+
+    private enum Page: String, CaseIterable, Hashable {
+        case overview = "Overview"
+        case accounts = "Accounts"
+        case investments = "Investments"
+        case payments = "Payments"
+        case simulations = "Simulations"
+
+        var icon: String {
+            switch self {
+            case .overview: "square.grid.2x2"
+            case .accounts: "building.columns"
+            case .investments: "chart.line.uptrend.xyaxis"
+            case .payments: "arrow.left.arrow.right"
+            case .simulations: "slider.horizontal.3"
+            }
+        }
+    }
+
+    private var sideBySide: Bool { width == .regular }
+    private var selection: Page { path.last ?? .overview }
 
     private var report: FinanceReport { finance.report }
     private var currency: String { finance.plan.currency }
@@ -15,21 +40,121 @@ struct FinanceHome: View {
     }
 
     var body: some View {
-        TabView(selection: $tab) {
-            page("Overview", "square.grid.2x2") { overview }
-            page("Accounts", "building.columns") {
+        Group {
+            if sideBySide {
+                NavigationSplitView {
+                    sidebar.navigationSplitViewColumnWidth(min: 260, ideal: 320, max: 400)
+                } detail: {
+                    NavigationStack { detail(selection).id(selection) }
+                }
+                .navigationSplitViewStyle(.balanced)
+            } else {
+                NavigationStack(path: $path) {
+                    sidebar.navigationDestination(for: Page.self) { page in detail(page) }
+                }
+            }
+        }
+        .sheet(item: $editing) { row in FinanceEditor(finance: finance, row: row) }
+        .sheet(isPresented: $showSettings) { settings }
+    }
+
+    private func count(_ page: Page) -> Int? {
+        switch page {
+        case .accounts: report.rows.filter { $0.entry.kind == "Account" }.count
+        case .investments: report.rows.filter { $0.entry.kind == "Investment" }.count
+        case .payments: payments.count
+        default: nil
+        }
+    }
+
+    @ViewBuilder private func destination(_ page: Page) -> some View {
+        let row = HStack {
+            Label(page.rawValue, systemImage: page.icon)
+            Spacer()
+            if let n = count(page) { Text(String(n)).foregroundStyle(.secondary).monospacedDigit() }
+        }
+        if sideBySide {
+            Button { path = [page] } label: { row.contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                .listRowBackground(selection == page ? Color.mysync.opacity(0.14) : nil)
+        } else {
+            NavigationLink(value: page) { row }
+        }
+    }
+
+    private var shortcuts: [FinanceRow] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return report.rows.filter { row in
+            let e = row.entry
+            if query.isEmpty { return e.kind == "Account" }
+            return [e.name, e.kind, e.currency, e.symbol].contains { $0.localizedCaseInsensitiveContains(query) }
+        }
+    }
+
+    private var sidebar: some View {
+        List {
+            Section {
+                ForEach(Page.allCases, id: \.self) { page in destination(page) }
+            }
+            Section(search.isEmpty ? "Accounts" : "Search results") {
+                ForEach(shortcuts) { row in record(row) }
+                if !search.isEmpty && shortcuts.isEmpty { Text("No matching records").foregroundStyle(.secondary) }
+                add("Account", "Add account")
+            }
+        }
+        .navigationTitle("Finance")
+        .searchable(text: $search, prompt: "Search")
+        .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if !sideBySide, let status = finance.status {
+                Button(status) { finance.syncSoon(after: 0) }.font(.footnote).padding()
+            }
+        }
+    }
+
+    private var settings: some View {
+        NavigationStack {
+            Form {
+                CurrencyPicker(code: $finance.plan.currency, title: "Reporting currency")
+                NavigationLink {
+                    AccountView(account: finance.account, info: finance.info,
+                                warning: signOutWarning(unsent: finance.unsent, kept: "finance records"), signOut: signOut)
+                } label: {
+                    Label("Account", systemImage: "person.crop.circle")
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { showSettings = false } }
+            }
+        }
+    }
+
+    private func detail(_ page: Page) -> some View {
+        List {
+            if let status = finance.status {
+                Button(status) { finance.syncSoon(after: 0) }.font(.footnote)
+            }
+            ForEach(report.issues, id: \.self) { issue in Text(issue).foregroundStyle(.orange) }
+            switch page {
+            case .overview:
+                overview
+            case .accounts:
                 if let totals = report.totals { balance("Total cash", totals.cash) }
                 records("Account", "Cash balances")
                 records("Rate", "Exchange rates")
                 Text("Enter cash separately from investments. Rates are Swiss francs per unit of each currency.")
                     .font(.footnote).foregroundStyle(.secondary)
-            }
-            page("Investments", "chart.line.uptrend.xyaxis") {
+            case .investments:
                 if let totals = report.totals { balance("Market value", totals.stocks) }
                 records("Investment", "Holdings")
                 Text("Open a holding to edit or refresh its price.").font(.footnote).foregroundStyle(.secondary)
-            }
-            page("Payments", "arrow.left.arrow.right") {
+            case .payments:
                 if let totals = report.totals {
                     Section("Next month") {
                         balance("Income", totals.income)
@@ -40,47 +165,24 @@ struct FinanceHome: View {
                 Section("Planned payments") { ForEach(payments) { row in record(row) } }
                 add("Expense", "Add payment")
                 Text("Schedules affect forecasts only. Update balances separately.").font(.footnote).foregroundStyle(.secondary)
-            }
-            page("Simulations", "slider.horizontal.3") {
+            case .simulations:
                 if let totals = report.totals { FinanceSimulation(finance: finance, totals: totals) }
             }
         }
-        .sheet(item: $editing) { row in FinanceEditor(finance: finance, row: row) }
-    }
-
-    private func page<Content: View>(_ title: String, _ icon: String, @ViewBuilder content: () -> Content) -> some View {
-        NavigationStack {
-            List {
-                if let status = finance.status {
-                    Button(status) { finance.syncSoon(after: 0) }.font(.footnote)
-                }
-                ForEach(report.issues, id: \.self) { issue in Text(issue).foregroundStyle(.orange) }
-                content()
-            }
-            .navigationTitle(title)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    NavigationLink {
-                        AccountView(account: finance.account, info: finance.info,
-                                    warning: signOutWarning(unsent: finance.unsent, kept: "finance records"), signOut: signOut)
-                    } label: {
-                        Label("Account", systemImage: "person.crop.circle")
-                    }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        add("Account", "Account")
-                        add("Investment", "Investment")
-                        add("Income", "Income")
-                        add("Expense", "Expense")
-                        add("Rate", "Exchange rate")
-                    } label: {
-                        Label("Add", systemImage: "plus")
-                    }
+        .navigationTitle(page.rawValue)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    add("Account", "Account")
+                    add("Investment", "Investment")
+                    add("Income", "Income")
+                    add("Expense", "Expense")
+                    add("Rate", "Exchange rate")
+                } label: {
+                    Label("Add", systemImage: "plus")
                 }
             }
         }
-        .tabItem { Label(title, systemImage: icon) }.tag(title)
     }
 
     private func add(_ kind: String, _ title: String) -> some View {
@@ -106,7 +208,7 @@ struct FinanceHome: View {
                 }
                 balance("Next month’s cash flow", t.income - t.expenses)
             }
-            Button { tab = "Simulations" } label: {
+            Button { path = [.simulations] } label: {
                 Label("Run a simulation", systemImage: "slider.horizontal.3").font(.headline)
             }
             Section("Upcoming payments") {
@@ -114,7 +216,6 @@ struct FinanceHome: View {
                 add("Expense", "Add payment")
             }
         }
-        CurrencyPicker(code: $finance.plan.currency, title: "Reporting currency")
     }
 
     private func allocation(_ totals: FinanceTotals) -> some View {

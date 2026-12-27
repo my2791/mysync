@@ -1,5 +1,5 @@
 import { h } from '../dom.js'
-import { appMenu } from '../menu.js'
+import { accountSetting, appMenu } from '../menu.js'
 import { edit } from './editor.js'
 import { chart, landscape } from './art.js'
 
@@ -8,7 +8,6 @@ import { button, currencies, day, dialog, select } from './controls.js'
 const payment = (e) => ['Expense', 'Income'].includes(e.kind)
 const tabs = ['Overview', 'Accounts', 'Investments', 'Payments', 'Simulations']
 const icons = {
-  Overview: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
   Accounts: 'M2 9l10-6 10 6H2 M5 12v6m5-6v6m4-6v6m5-6v6M2 21h20',
   Investments: 'M2 18l7-8 5 4 8-10m-7 0h7v7',
   Payments: 'M3 8h18l-5-5m5 13H3l5 5',
@@ -35,15 +34,21 @@ const palette = ['#176555', '#64a594', '#f0b463', '#9399c8', '#ce8166', '#8da4b2
 export function dashboard(replica, changed, status, demo) {
   let tab = 'Overview'
   const plan = { ...defaults(), currency: localStorage.getItem('myfinance.currency') || 'CHF' }
-  const root = h('div.finance')
-  const main = h('main.workspace')
-  const nav = h('nav.tabs', { 'aria-label': 'Finance' })
+  const root = h('div.shell', { 'data-open': 'note' })
+  const main = h('div.workspace.finance')
+  const nav = h('ul.notes.filters')
+  const shortcuts = h('ul.notes.shortcuts')
+  const section = h('h2.section')
+  const title = h('strong.heading-text', { tabindex: -1 })
+  const action = h('button.primary', { type: 'button' })
   const money = (n, d) => plan.currency + ' ' + fmt(n, d)
   const report = () => JSON.parse(replica.finance_report(JSON.stringify({ ...plan, today: day() })))
   const go = (name) => {
     tab = name
     render()
-    window.scrollTo(0, 0)
+    root.dataset.open = 'note'
+    main.scrollTop = 0
+    title.focus({ preventScroll: true })
   }
   function editor(type, row) {
     edit(replica, changed, plan.currency, type, row)
@@ -63,32 +68,123 @@ export function dashboard(replica, changed, status, demo) {
       )
     }
   }
-  const currency = select(currencies, plan.currency, 'Reporting currency', (value) => {
+  const currency = select(currencies, plan.currency, 'Reporting currency', changeCurrency)
+  function changeCurrency(value) {
+    currency.value = value
     plan.currency = value
     localStorage.setItem('myfinance.currency', value)
     render()
+  }
+  function settings() {
+    const popup = h('dialog.settings', { 'aria-label': 'Settings' })
+    popup.append(
+      h(
+        'header.bar',
+        {},
+        h('strong', {}, 'Settings'),
+        h('span.spacer'),
+        button('Close', () => popup.close()),
+      ),
+      h(
+        'div.body',
+        {},
+        h('strong', {}, 'Reporting currency'),
+        h(
+          'p.hint',
+          {},
+          'Choose the currency for totals and projections on this device. Manage exchange rates in Accounts.',
+        ),
+        select(currencies, plan.currency, 'Reporting currency', changeCurrency),
+        h('hr'),
+        accountSetting(),
+      ),
+    )
+    popup.onclose = () => popup.remove()
+    root.append(popup)
+    popup.showModal()
+  }
+
+  const search = h('input', {
+    type: 'search',
+    placeholder: 'Search',
+    'aria-label': 'Search finance records',
+    autocomplete: 'off',
+    oninput: () => showShortcuts(),
   })
+  const back = button(
+    '‹ Finance',
+    () => {
+      root.dataset.open = 'list'
+      nav.querySelector('[aria-current]')?.focus()
+    },
+    'back',
+  )
   root.append(
     h(
-      'header.top',
+      'aside.sidebar',
       {},
+      h('header.bar', {}, search),
       h(
-        '.topInner',
+        'div.lists',
         {},
-        button([h('img', { src: 'icon.svg', alt: '' }), 'MyFinance'], () => go('Overview'), 'brand'),
-        nav,
-        h('.actions', {}, currency, status),
+        h('nav', { 'aria-label': 'Finance' }, nav),
+        section,
+        shortcuts,
+        h(
+          'div.add',
+          {},
+          button('Add account', () => editor('Account')),
+        ),
       ),
-    ),
-    main,
-    h(
-      'footer.suite',
-      {},
       appMenu('finance'),
-      demo ? 'Sample data · Changes last until you leave' : 'Encrypted with mysync',
+      h('footer.bar', {}, status, h('span.spacer'), button('Settings', settings, 'link')),
+    ),
+    h(
+      'main.pane',
+      {},
+      h('header.bar', {}, back, title, h('span.spacer'), h('span.updated', {}, pretty(day())), currency, action),
+      demo && h('div.demo', {}, 'Sample data · Changes are temporary'),
+      main,
     ),
   )
   document.getElementById('app').replaceChildren(root)
+
+  let records = []
+  function showShortcuts() {
+    const query = search.value.trim().toLowerCase()
+    section.textContent = query ? 'Search results' : 'Accounts'
+    const matches = records.filter(({ entry: e }) =>
+      query
+        ? [e.name, e.kind, e.symbol, e.currency].some((field) => field.toLowerCase().includes(query))
+        : e.kind === 'Account',
+    )
+    shortcuts.replaceChildren(
+      ...matches.map((row) => {
+        const e = row.entry
+        const detail = payment(e) ? e.kind + ' · ' + e.repeat : e.symbol || e.kind
+        return h(
+          'li',
+          {},
+          h(
+            'button',
+            {
+              type: 'button',
+              'aria-label': 'Edit ' + e.name,
+              onclick: () => editor(payment(e) ? 'Payment' : e.kind, row),
+            },
+            h('span.title', {}, e.name),
+            h(
+              'span.meta',
+              {},
+              query ? detail + ' · ' : '',
+              e.kind === 'Rate' ? 'CHF ' + e.amount : e.currency + ' ' + fmt(e.amount * (e.units || 1), 2),
+            ),
+          ),
+        )
+      }),
+    )
+    if (query && !matches.length) shortcuts.append(h('li.none', {}, 'No matching records'))
+  }
 
   function line(row) {
     const { entry: e, next, conflict } = row
@@ -121,7 +217,7 @@ export function dashboard(replica, changed, status, demo) {
     return rows.length
       ? rows.map(line)
       : h(
-          '.empty',
+          '.no-records',
           {},
           'No ' + type.toLowerCase() + 's yet. ',
           button('Add ' + type.toLowerCase(), () => editor(type), 'text'),
@@ -345,22 +441,38 @@ export function dashboard(replica, changed, status, demo) {
     rows.sort((a, b) => a.entry.name.localeCompare(b.entry.name))
     const payments = rows.filter((r) => payment(r.entry)).sort((a, b) => (a.next || 'z').localeCompare(b.next || 'z'))
     const rates = rows.filter((r) => r.entry.kind === 'Rate')
-    nav.replaceChildren(...tabs.map((name) => button([icon(name), name], () => go(name), tab === name ? 'active' : '')))
-    const type = tab.slice(0, -1)
-    const specific = ['Accounts', 'Investments', 'Payments'].includes(tab)
-    main.replaceChildren(
-      h(
-        '.titlebar',
-        {},
+    records = rows
+    showShortcuts()
+    const counts = {
+      Accounts: rows.filter((r) => r.entry.kind === 'Account').length,
+      Investments: rows.filter((r) => r.entry.kind === 'Investment').length,
+      Payments: payments.length,
+    }
+    nav.replaceChildren(
+      ...tabs.map((name) =>
         h(
-          'div',
-          {},
-          h('h1', {}, tab),
-          h('small', {}, pretty(day()), demo ? '  ·  Sample data, changes are temporary' : ''),
+          'li',
+          { class: tab === name ? 'selected' : '' },
+          h(
+            'button',
+            { type: 'button', 'aria-current': tab === name && 'page', onclick: () => go(name) },
+            h(
+              'span.title',
+              {},
+              name,
+              counts[name] != null && h('span.count', { 'aria-hidden': 'true' }, String(counts[name])),
+            ),
+          ),
         ),
-        button(specific ? '＋ Add ' + type.toLowerCase() : '＋ Add', specific ? () => editor(type) : add, 'primary'),
       ),
     )
+    const type = tab.slice(0, -1)
+    const specific = ['Accounts', 'Investments', 'Payments'].includes(tab)
+    title.textContent = tab
+    action.replaceChildren('＋ Add', specific ? h('span.action-type', {}, ' ' + type.toLowerCase()) : '')
+    action.setAttribute('aria-label', specific ? '＋ Add ' + type.toLowerCase() : '＋ Add')
+    action.onclick = specific ? () => editor(type) : add
+    main.replaceChildren()
     if (issues.length)
       main.append(
         h(

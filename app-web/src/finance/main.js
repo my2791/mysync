@@ -63,7 +63,7 @@ async function open(session) {
     },
     app,
   )
-  document.getElementById('app').prepend(updateNotice(app, () => model.writes))
+  document.querySelector('.sidebar').prepend(updateNotice(app, () => model.writes))
   model.start()
 }
 
