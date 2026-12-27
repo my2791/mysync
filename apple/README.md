@@ -255,6 +255,11 @@ the app. (On the web there is no such shell: a web page cannot open a
 connection to port 22, so the web vault keeps its `ssh://` link and the
 command to copy.)
 
+- Double-tap a word or long-press and choose **Select**, drag the handles,
+  then choose **Copy**. Gestures stay on the device even in tmux with mouse
+  mode on. Programs on the server receive no mouse input. Copy uses the
+  standard iOS clipboard without the vault's one-minute expiry or restriction
+  to this device. The server cannot put text on the clipboard itself.
 - The key must be in OpenSSH's format, Ed25519 (what the vault makes) or
   ECDSA P-256/P-384. **RSA keys are not signed with**, and the server must
   have an Ed25519 or ECDSA key of its own. The line is encrypted with
@@ -283,7 +288,7 @@ at a fixed version, for the Myvault target only: Apple's
 [SwiftNIO SSH](https://github.com/apple/swift-nio-ssh) 0.15.4 (Apache 2.0;
 it brings Apple's swift-nio, swift-crypto and swift-atomics, also Apache
 2.0) for the SSH, and [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm)
-1.5.1 (MIT) for the terminal. `Vault/SSHSession.swift` is the connection,
+1.11.2 (MIT) for the terminal. `Vault/SSHSession.swift` is the connection,
 `Vault/SSHShell.swift` the screen, `Vault/SSHTerminalView.swift` the one
 file that knows SwiftTerm. The first build after this fetches them, so it
 needs the internet once.
