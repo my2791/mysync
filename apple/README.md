@@ -159,7 +159,7 @@ scheme (Mysync, Myvault, Mytasks, Mycontacts, Myrepos, Myfiles, Mybooks or Myrec
 
 ```sh
 xcodebuild build -project apple/Mysync/Mysync.xcodeproj -scheme Myvault \
-  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
 ```
 
 That unsigned build is what CI makes; it compiles everything but cannot
@@ -256,8 +256,9 @@ connection to port 22, so the web vault keeps its `ssh://` link and the
 command to copy.)
 
 - Double-tap a word or long-press and choose **Select**, drag the handles,
-  then choose **Copy**. Gestures stay on the device even in tmux with mouse
-  mode on. Programs on the server receive no mouse input. Copy uses the
+  then choose **Copy**. Selection starts in local mode even when tmux has
+  mouse mode on. The hand button above the keyboard switches between local
+  selection and sending mouse input to the remote program. Copy uses the
   standard iOS clipboard without the vault's one-minute expiry or restriction
   to this device. The server cannot put text on the clipboard itself.
 - The key must be in OpenSSH's format, Ed25519 (what the vault makes) or

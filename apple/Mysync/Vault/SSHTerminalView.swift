@@ -15,6 +15,9 @@ struct SSHTerminalView: UIViewRepresentable {
         let view = TerminalView(frame: .zero)
         // Keep selection gestures local even when tmux requests mouse input.
         view.allowMouseReporting = false
+        // Paths in prompts can look like links. Keep taps available for focus and Paste.
+        view.touchLinkActivation = .none
+        context.coordinator.terminal = view
         view.terminalDelegate = context.coordinator
         view.nativeBackgroundColor = .black
         view.nativeForegroundColor = UIColor(white: 0.92, alpha: 1)
@@ -51,11 +54,13 @@ struct SSHTerminalView: UIViewRepresentable {
 
     static func dismantleUIView(_ view: UIView, coordinator: Wires) {
         coordinator.shell.show = nil
+        coordinator.terminal?.updateUiClosed()
     }
 
     /// What the terminal has to say, passed on to the shell.
     final class Wires: NSObject, TerminalViewDelegate {
         let shell: SSHShell
+        weak var terminal: TerminalView?
 
         init(shell: SSHShell) {
             self.shell = shell
@@ -77,7 +82,7 @@ struct SSHTerminalView: UIViewRepresentable {
 
         func scrolled(source: TerminalView, position: Double) {}
 
-        /// A link a program on the server marked as one: only web pages are opened.
+        /// Restrict link requests to web URLs.
         func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
             guard let url = URL(string: request.link), url.scheme == "https" || url.scheme == "http" else { return }
             UIApplication.shared.open(url)
