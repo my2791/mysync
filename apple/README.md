@@ -159,7 +159,7 @@ scheme (Mysync, Myvault, Mytasks, Mycontacts, Myrepos, Myfiles, Mybooks or Myrec
 
 ```sh
 xcodebuild build -project apple/Mysync/Mysync.xcodeproj -scheme Myvault \
-  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
 ```
 
 That unsigned build is what CI makes; it compiles everything but cannot
@@ -255,6 +255,12 @@ the app. (On the web there is no such shell: a web page cannot open a
 connection to port 22, so the web vault keeps its `ssh://` link and the
 command to copy.)
 
+- Double-tap a word or long-press and choose **Select**, drag the handles,
+  then choose **Copy**. Selection starts in local mode even when tmux has
+  mouse mode on. The hand button above the keyboard switches between local
+  selection and sending mouse input to the remote program. Copy uses the
+  standard iOS clipboard without the vault's one-minute expiry or restriction
+  to this device. The server cannot put text on the clipboard itself.
 - The key must be in OpenSSH's format, Ed25519 (what the vault makes) or
   ECDSA P-256/P-384. **RSA keys are not signed with**, and the server must
   have an Ed25519 or ECDSA key of its own. The line is encrypted with
@@ -283,10 +289,13 @@ at a fixed version, for the Myvault target only: Apple's
 [SwiftNIO SSH](https://github.com/apple/swift-nio-ssh) 0.15.4 (Apache 2.0;
 it brings Apple's swift-nio, swift-crypto and swift-atomics, also Apache
 2.0) for the SSH, and [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm)
-1.5.1 (MIT) for the terminal. `Vault/SSHSession.swift` is the connection,
+1.99.6 (MIT) for the terminal. `Vault/SSHSession.swift` is the connection,
 `Vault/SSHShell.swift` the screen, `Vault/SSHTerminalView.swift` the one
 file that knows SwiftTerm. The first build after this fetches them, so it
-needs the internet once.
+needs the internet once. When Xcode prompts, review and enable
+`SwiftTermBuildInfoPlugin` for myvault. The Apple and TestFlight workflows
+use `apple/plugins.json` to trust this plugin at the pinned commit. Review
+the plugin and update its fingerprint when changing SwiftTerm versions.
 
 The tasks app opens on what is due today, and what shows from today or a day before. A tick can be taken back for a few
 seconds, also for a task that repeats. It does not alert: what is due shows
