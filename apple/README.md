@@ -291,7 +291,10 @@ it brings Apple's swift-nio, swift-crypto and swift-atomics, also Apache
 1.99.6 (MIT) for the terminal. `Vault/SSHSession.swift` is the connection,
 `Vault/SSHShell.swift` the screen, `Vault/SSHTerminalView.swift` the one
 file that knows SwiftTerm. The first build after this fetches them, so it
-needs the internet once.
+needs the internet once. When Xcode prompts, review and enable
+`SwiftTermBuildInfoPlugin` for myvault. The Apple and TestFlight workflows
+use `apple/plugins.json` to trust this plugin at the pinned commit. Review
+the plugin and update its fingerprint when changing SwiftTerm versions.
 
 The tasks app opens on what is due today, and what shows from today or a day before. A tick can be taken back for a few
 seconds, also for a task that repeats. It does not alert: what is due shows
