@@ -6,6 +6,7 @@
 
 const SESSION = 'mysync.session'
 export const THEME = 'mysync.theme'
+export const FINANCE_CURRENCY = 'myfinance.currency'
 
 export function loadSession() {
   try {
@@ -21,7 +22,10 @@ let mine = loadSession()?.token
 export function saveSession(session) {
   mine = session?.token
   localStorage.setItem(SESSION, JSON.stringify(session))
-  if (!mine) localStorage.removeItem(THEME)
+  if (!mine) {
+    localStorage.removeItem(THEME)
+    localStorage.removeItem(FINANCE_CURRENCY)
+  }
 }
 
 /**

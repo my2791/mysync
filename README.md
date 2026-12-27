@@ -122,9 +122,10 @@ Choose **Light** or **Dark** to use one appearance everywhere. The choice
 syncs as an encrypted account setting. Open tabs in the same browser share
 the saved choice immediately.
 
-**Offline copies.** Export from each app's Settings after syncing. These
-are unencrypted files you can read with a text editor even if the server
-is gone. They cover current entries outside the bin and omit history.
+**Offline copies.** MyFinance does not yet support export. In apps that
+support it, export from Settings after syncing. These are unencrypted
+files you can read with a text editor even if the server is gone. They
+cover current entries outside the bin and omit history.
 
 - Notes writes Markdown files and `mysync-notes.json` with saved searches
   and the typing preference. Unzip the file first.

@@ -63,6 +63,11 @@ try {
   page.on('dialog', (d) => d.accept())
   const click = (name) => page.getByRole('button', { name, exact: true }).click()
   const shot = async (name) => shots && page.screenshot({ path: join(shots, name + '.png'), fullPage: true })
+  // The receiving browser may have a shorter currency list than the originating device.
+  await page.addInitScript(() => {
+    const supported = Intl.supportedValuesOf
+    Intl.supportedValuesOf = (key) => supported(key).filter((code) => code !== 'XAU')
+  })
   await page.goto(financeOrigin)
   await page.locator('.worth').waitFor()
   await shot('overview')
@@ -120,6 +125,21 @@ try {
   await click('Overview')
   assert.match(await page.locator('.big').textContent(), /EUR 329.873.68/)
   await page.getByLabel('Reporting currency').selectOption('CHF')
+  await click('‹ Finance')
+  await click('Accounts')
+  await click('＋ Add account')
+  await page.getByLabel('Name', { exact: true }).fill('Gold')
+  await page.getByLabel('Cash balance').fill('3')
+  // Simulate the originating device offering XAU, then reopen with the browser's own list.
+  const code = page.locator('dialog select')
+  await code.evaluate((select) => select.add(new Option('XAU', 'XAU')))
+  await code.selectOption('XAU')
+  await click('Save')
+  await page.locator('.ledger .record').filter({ hasText: 'Gold' }).click()
+  assert.equal(await code.inputValue(), 'XAU')
+  await page.getByLabel('Name', { exact: true }).fill('Gold savings')
+  await click('Save changes')
+  assert.match(await page.locator('.ledger .record').filter({ hasText: 'Gold savings' }).innerText(), /XAU 3\.00/)
   await page.goto(notesOrigin)
   const password = 'correct horse battery'
   await page.getByLabel('Server').fill(api)
@@ -149,17 +169,17 @@ try {
   await click('Investments')
   await click('＋ Add investment')
   await page.getByLabel('Name', { exact: true }).fill('World ETF')
-  await page.getByLabel('Units').fill('10')
+  await page.getByLabel('Units').fill('0.0015')
   await page.getByLabel('Ticker (optional)').fill('ETF')
   await page.getByText('Look up market price').click()
   await page.getByLabel('Twelve Data API key').fill('test')
   await page.route('https://api.twelvedata.com/**', (route) =>
-    route.fulfill({ json: { symbol: 'ETF', currency: 'CHF', close: '100' } }),
+    route.fulfill({ json: { symbol: 'ETF', currency: 'CHF', close: '60000' } }),
   )
   await click('Fetch price')
   await page.getByText(/Retrieved/).waitFor()
   await click('Save')
-  await page.locator('.record').waitFor()
+  assert.match(await page.locator('.record').innerText(), /0\.0015 × CHF 60000/)
   await click('‹ Finance')
   await page.locator('.status').click()
   await page.locator('.status[data-kind=ok]').waitFor()
@@ -171,7 +191,12 @@ try {
   await other.getByLabel('Password').fill(password)
   await other.getByRole('button', { name: 'Sign in' }).click()
   await other.getByText('Rent', { exact: true }).waitFor()
-  assert.match(await other.locator('.big').textContent(), /53.000/)
+  assert.match(await other.locator('.big').textContent(), /52.090/)
+  await other.getByLabel('Reporting currency').selectOption('USD')
+  await other.goto(site + '/account/')
+  await other.getByRole('button', { name: 'Sign out', exact: true }).click()
+  await other.getByRole('button', { name: 'Sign in', exact: true }).waitFor()
+  assert.equal(await other.evaluate(() => localStorage.getItem('myfinance.currency')), null)
   console.log('MyFinance e2e passed')
 } finally {
   await browser.close()

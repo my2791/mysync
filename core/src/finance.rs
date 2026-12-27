@@ -142,31 +142,37 @@ fn project(plan: &Plan, flows: &[MonthFlow], mut cash: f64, mut stocks: f64, bas
     json!({"points":points,"shortfall":shortfall})
 }
 
+// Two devices can independently reach the same version with different edits.
+// Keep the original fields opaque to clients so reformatting numbers cannot change the comparison.
+fn revision(content: &crate::Content) -> String {
+    json!([content.version, content.fields]).to_string()
+}
+
 impl Replica {
     // Reject stale forms, including a deletion while the form was open.
-    fn check_finance(&self, id: &str, version: u64) -> Result<()> {
-        if self.get(id).is_some_and(|i| i.content.kind == KIND && i.content.version == version) {
+    fn check_finance(&self, id: &str, expected: &str) -> Result<()> {
+        if self.get(id).is_some_and(|i| i.content.kind == KIND && revision(&i.content) == expected) {
             Ok(())
         } else {
             Err(refused("This record changed. Close and reopen it before trying again."))
         }
     }
 
-    pub fn save_finance(&mut self, id: &str, version: u64, input: &str, now: i64) -> Result<String> {
+    pub fn save_finance(&mut self, id: &str, expected: &str, input: &str, now: i64) -> Result<String> {
         let entry: Entry = serde_json::from_str(input).map_err(|_| refused("Check the values."))?;
         entry.validate()?;
         let fields = [("entry".to_owned(), json!(entry))].into_iter().collect();
         if id.is_empty() {
             self.create(KIND, fields, now)
         } else {
-            self.check_finance(id, version)?;
+            self.check_finance(id, expected)?;
             self.update(id, fields, now)?;
             Ok(id.into())
         }
     }
 
-    pub fn delete_finance(&mut self, id: &str, version: u64, now: i64) -> Result<()> {
-        self.check_finance(id, version)?;
+    pub fn delete_finance(&mut self, id: &str, expected: &str, now: i64) -> Result<()> {
+        self.check_finance(id, expected)?;
         self.delete(id, now)
     }
 
@@ -200,11 +206,11 @@ impl Replica {
             if entry.kind == "Rate" && rates.insert(entry.currency.clone(), entry.amount).is_some() {
                 issues.insert(format!("Remove duplicate {} rates.", entry.currency));
             }
-            entries.push((id, content.version, conflict, entry));
+            entries.push((id, revision(content), conflict, entry));
         }
         let mut rows = vec![];
         let (mut cash, mut stocks) = (0., 0.);
-        for (id, version, conflict, e) in entries {
+        for (id, revision, conflict, e) in entries {
             let included = !plan.excluded.contains(id);
             let mut next = None;
             let mut value = e.amount;
@@ -249,7 +255,7 @@ impl Replica {
                     }
                 }
             }
-            rows.push(json!({"id": id, "version": version, "conflict": conflict,
+            rows.push(json!({"id": id, "revision": revision, "conflict": conflict,
                 "entry":e,"next":next.map(|d|d.to_string()),"value":value}));
         }
         let f = &flows[0];
@@ -269,7 +275,7 @@ mod tests {
         serde_json::from_str(&r.finance_report(&plan.to_string()).unwrap()).unwrap()
     }
     fn add(r: &mut Replica, e: Value) -> String {
-        r.save_finance("", 0, &e.to_string(), 123).unwrap()
+        r.save_finance("", "", &e.to_string(), 123).unwrap()
     }
 
     #[test]
@@ -326,16 +332,47 @@ mod tests {
     }
 
     #[test]
+    fn stale_form_after_equal_version_conflict() {
+        let mut server = crate::replica::testing::MemoryServer::default();
+        let mut sync = |r: &mut Replica| {
+            let response = server.sync(&r.begin_sync().unwrap());
+            r.finish_sync(&response).unwrap()
+        };
+        let (mut a, mut b) = (Replica::new([3; 32]), Replica::new([3; 32]));
+        let savings = |amount: i32| json!({"kind":"Account","name":"Savings","currency":"CHF","amount":amount});
+        let id = add(&mut a, savings(100));
+        sync(&mut a);
+        sync(&mut b);
+        let opened_revision = |r: &Replica| report(r, vec![])["rows"][0]["revision"].as_str().unwrap().to_owned();
+        for (device, amount) in [(&mut b, 200), (&mut a, 150)] {
+            device.save_finance(&id, &opened_revision(device), &savings(amount).to_string(), 456).unwrap();
+        }
+        let opened = opened_revision(&a);
+        assert_eq!(a.get(&id).unwrap().content.version, 2);
+        sync(&mut b);
+        let conflict = sync(&mut a);
+        assert_eq!(conflict.conflicts.len(), 1);
+        let original = a.get(&id).unwrap().content;
+        assert_eq!(original.version, 2);
+        assert_eq!(original.fields["entry"]["amount"], 200.);
+        assert_eq!(a.get(&conflict.conflicts[0].copy_id).unwrap().content.fields["entry"]["amount"], 150.);
+        let stale = "This record changed. Close and reopen it before trying again.";
+        assert_eq!(a.save_finance(&id, &opened, &savings(160).to_string(), 789).unwrap_err().to_string(), stale);
+        assert_eq!(a.delete_finance(&id, &opened, 789).unwrap_err().to_string(), stale);
+        assert_eq!(a.get(&id).unwrap().content, original);
+    }
+
+    #[test]
     fn dates_and_stale_forms() {
         let mut r = Replica::new([0; 32]);
         let mut e = json!({"kind":"Expense","name":"Bill","currency":"CHF","amount":100,"date":"2028-02-30","repeat":"Monthly"});
-        assert!(r.save_finance("", 0, &e.to_string(), 0).is_err());
+        assert!(r.save_finance("", "", &e.to_string(), 0).is_err());
         e["date"] = json!("2027-01-31");
         let id = add(&mut r, e.clone());
-        let v = r.get(&id).unwrap().content.version;
+        let v = revision(&r.get(&id).unwrap().content);
         e["amount"] = json!(50);
-        r.save_finance(&id, v, &e.to_string(), 456).unwrap();
-        assert!(r.delete_finance(&id, v, 789).is_err());
+        r.save_finance(&id, &v, &e.to_string(), 456).unwrap();
+        assert!(r.delete_finance(&id, &v, 789).is_err());
         assert_eq!(report(&r, vec![])["totals"]["expenses"], 50.);
         assert_eq!(shifted(date("2028-01-31").unwrap(), 1).to_string(), "2028-02-29");
     }

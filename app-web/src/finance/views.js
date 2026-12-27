@@ -1,5 +1,6 @@
 import { h } from '../dom.js'
 import { accountSetting, appMenu } from '../menu.js'
+import { FINANCE_CURRENCY } from '../storage.js'
 import { edit } from './editor.js'
 import { chart, landscape } from './art.js'
 
@@ -33,7 +34,7 @@ const palette = ['#176555', '#64a594', '#f0b463', '#9399c8', '#ce8166', '#8da4b2
 
 export function dashboard(replica, changed, status, demo) {
   let tab = 'Overview'
-  const plan = { ...defaults(), currency: localStorage.getItem('myfinance.currency') || 'CHF' }
+  const plan = { ...defaults(), currency: localStorage.getItem(FINANCE_CURRENCY) || 'CHF' }
   const root = h('div.shell', { 'data-open': 'note' })
   const main = h('div.workspace.finance')
   const nav = h('ul.notes.filters')
@@ -72,7 +73,7 @@ export function dashboard(replica, changed, status, demo) {
   function changeCurrency(value) {
     currency.value = value
     plan.currency = value
-    localStorage.setItem('myfinance.currency', value)
+    localStorage.setItem(FINANCE_CURRENCY, value)
     render()
   }
   function settings() {
@@ -191,7 +192,7 @@ export function dashboard(replica, changed, status, demo) {
     const detail = payment(e)
       ? e.repeat + ' · ' + (next ? pretty(next) : 'Past')
       : e.kind === 'Investment'
-        ? [e.symbol, fmt(e.units, 2) + ' × ' + e.currency + ' ' + e.amount].filter(Boolean).join(' · ')
+        ? [e.symbol, e.units + ' × ' + e.currency + ' ' + e.amount].filter(Boolean).join(' · ')
         : e.kind === 'Rate'
           ? 'CHF per ' + e.currency
           : 'Cash balance'

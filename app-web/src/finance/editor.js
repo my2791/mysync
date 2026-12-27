@@ -19,11 +19,11 @@ export function edit(replica, changed, base, type, row) {
   const amount = number(e.amount)
   const date = input(e.date || day(), { type: 'date' })
   const repeat = select(['Once', 'Weekly', 'Monthly', 'Quarterly', 'Yearly'], e.repeat, 'Frequency')
-  const currency = select(
-    currencies.filter((x) => !rate || x !== 'CHF'),
-    e.currency || (rate ? 'USD' : base),
-    'Currency',
-  )
+  const current = e.currency || (rate ? 'USD' : base)
+  const codes = currencies.filter((x) => !rate || x !== 'CHF')
+  // The originating device may offer currencies this browser doesn't list.
+  if (!codes.includes(current)) codes.push(current)
+  const currency = select(codes, current, 'Currency')
   if (payment) form.append(field('Direction', kind))
   if (!rate) form.append(field('Name', name))
   if (stock) form.append(h('.pair', {}, field('Ticker (optional)', symbol), field('Units', units)))
@@ -99,7 +99,7 @@ export function edit(replica, changed, base, type, row) {
     () => {
       if (!confirm('Delete ' + e.name + '?')) return
       try {
-        replica.delete_finance(row.id, row.version, Date.now())
+        replica.delete_finance(row.id, row.revision, Date.now())
         changed()
         d.close()
       } catch (err) {
@@ -120,7 +120,7 @@ export function edit(replica, changed, base, type, row) {
     if (payment) Object.assign(entry, { date: date.value, repeat: repeat.value })
     if (stock) Object.assign(entry, { symbol: symbol.value.trim().toUpperCase(), units: +units.value })
     try {
-      replica.save_finance(row?.id || '', row?.version || 0, JSON.stringify(entry), Date.now())
+      replica.save_finance(row?.id || '', row?.revision || '', JSON.stringify(entry), Date.now())
       changed()
       d.close()
     } catch (err) {

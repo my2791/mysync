@@ -23,7 +23,7 @@ struct FinanceEntry: Codable {
 
 struct FinanceRow: Decodable, Identifiable {
     let id: String
-    let version: UInt64
+    let revision: String
     var entry: FinanceEntry
     let conflict: Bool
     let next: String?
@@ -31,7 +31,7 @@ struct FinanceRow: Decodable, Identifiable {
 
     static func draft(_ kind: String, currency: String) -> Self {
         let entry = FinanceEntry(kind: kind, currency: kind == "Rate" ? "USD" : currency)
-        return Self(id: "", version: 0, entry: entry, conflict: false, next: nil, value: 0)
+        return Self(id: "", revision: "", entry: entry, conflict: false, next: nil, value: 0)
     }
 }
 
@@ -107,12 +107,12 @@ final class FinanceModel: SyncedModel {
 
     func save(_ row: FinanceRow) throws {
         let input = String(decoding: try JSONEncoder().encode(row.entry), as: UTF8.self)
-        _ = try replica.saveFinance(id: row.id, version: row.version, input: input, now: now())
+        _ = try replica.saveFinance(id: row.id, revision: row.revision, input: input, now: now())
         stored()
     }
 
     func remove(_ row: FinanceRow) throws {
-        try replica.deleteFinance(id: row.id, version: row.version, now: now())
+        try replica.deleteFinance(id: row.id, revision: row.revision, now: now())
         stored()
     }
 }

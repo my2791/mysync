@@ -75,7 +75,7 @@ function demo(last) {
     .replace(/=/g, '')
   const replica = new Replica(key, '[]')
   const add = (kind, name, amount, fields = {}) =>
-    replica.save_finance('', 0, JSON.stringify({ kind, name, amount, currency: 'CHF', ...fields }), Date.now())
+    replica.save_finance('', '', JSON.stringify({ kind, name, amount, currency: 'CHF', ...fields }), Date.now())
   add('Account', 'Everyday account', 18420)
   add('Account', 'Savings', 52000)
   add('Rate', 'USD', 0.8, { currency: 'USD' })

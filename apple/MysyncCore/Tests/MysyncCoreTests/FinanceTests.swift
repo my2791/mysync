@@ -2,10 +2,24 @@ import XCTest
 @testable import MysyncCore
 
 final class FinanceTests: XCTestCase {
+    func testEditorRequiresUngroupedLocalizedNumbers() {
+        let english = Locale(identifier: "en_US")
+        let german = Locale(identifier: "de_DE")
+        XCTAssertNil(financeNumber("12,500", locale: english))
+        XCTAssertNil(financeNumber("1.500", locale: german))
+        XCTAssertNil(financeNumber("1.500,75", locale: german))
+        XCTAssertEqual(financeNumber("12500.75", locale: english), 12500.75)
+        XCTAssertEqual(financeNumber("1500,75", locale: german), 1500.75)
+        XCTAssertEqual(financeNumberText(0.0015, locale: german), "0,0015")
+        for value in [0.0015, 1.23e-9, 12345.6789123456] {
+            XCTAssertEqual(financeNumber(financeNumberText(value, locale: german), locale: german), value)
+        }
+    }
+
     func testExcludingAnAccountLeavesTheBaselineIntact() throws {
         let replica = try Replica(masterKey: String(repeating: "A", count: 43), records: [])
         let input = #"{"kind":"Account","name":"Savings","currency":"CHF","amount":100}"#
-        let id = try replica.saveFinance(id: "", version: 0, input: input, now: 100)
+        let id = try replica.saveFinance(id: "", revision: "", input: input, now: 100)
         let plan = """
         {"today":"2027-01-01","currency":"CHF","years":1,"growth":5,
          "inflation":2,"spending":100,"excluded":["\(id)"]}
@@ -17,6 +31,8 @@ final class FinanceTests: XCTestCase {
         let scenario = try XCTUnwrap(totals["scenario"] as? [String: Any])
         XCTAssertEqual((baseline["points"] as? [Double])?.last, 100)
         XCTAssertEqual((scenario["points"] as? [Double])?.last, 0)
-        try replica.deleteFinance(id: id, version: 1, now: 200)
+        let rows = try XCTUnwrap(report["rows"] as? [[String: Any]])
+        let revision = try XCTUnwrap(rows.first?["revision"] as? String)
+        try replica.deleteFinance(id: id, revision: revision, now: 200)
     }
 }

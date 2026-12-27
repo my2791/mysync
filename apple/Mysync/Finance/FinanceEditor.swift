@@ -1,4 +1,5 @@
 import Foundation
+import MysyncCore
 import SwiftUI
 
 struct CurrencyPicker: View {
@@ -31,8 +32,8 @@ struct FinanceEditor: View {
         self.finance = finance
         _row = State(initialValue: row)
         _start = State(initialValue: FinancePlan.calendarDay.date(from: row.entry.date) ?? Date())
-        _amount = State(initialValue: row.id.isEmpty ? "" : String(row.entry.amount))
-        _units = State(initialValue: row.id.isEmpty ? "" : String(row.entry.units))
+        _amount = State(initialValue: row.id.isEmpty ? "" : financeNumberText(row.entry.amount))
+        _units = State(initialValue: row.id.isEmpty ? "" : financeNumberText(row.entry.units))
     }
 
     private var rate: Bool { row.entry.kind == "Rate" }
@@ -97,15 +98,11 @@ struct FinanceEditor: View {
         }
     }
 
-    private func number(_ text: String) -> Double? {
-        Double(text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: "."))
-    }
-
     private func save() {
-        guard let value = number(amount) else { message = "Check the amount."; return }
+        guard let value = financeNumber(amount) else { message = "Enter the amount without thousands separators."; return }
         row.entry.amount = value
         if stock {
-            guard let count = number(units) else { message = "Check the units."; return }
+            guard let count = financeNumber(units) else { message = "Enter units without thousands separators."; return }
             row.entry.units = count
             row.entry.symbol = ticker
         }
@@ -147,7 +144,7 @@ struct FinanceEditor: View {
                   code == row.entry.currency, symbol == ticker, original == amount,
                   let price = rate ? result.rate : Double(result.close ?? ""), price.isFinite, price > 0
             else { throw URLError(.badServerResponse) }
-            amount = String(price)
+            amount = financeNumberText(price)
             message = "Retrieved \(result.date ?? result.datetime ?? ""). Review before saving."
         } catch {
             message = "No matching quote. Check the currency and provider details or enter a value manually."

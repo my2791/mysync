@@ -1343,12 +1343,12 @@ impl Replica {
         Ok(self.0.finance_report(plan)?)
     }
 
-    pub fn save_finance(&mut self, id: &str, version: f64, input: &str, now: f64) -> JsResult<String> {
-        Ok(self.0.save_finance(id, version as u64, input, now as i64)?)
+    pub fn save_finance(&mut self, id: &str, revision: &str, input: &str, now: f64) -> JsResult<String> {
+        Ok(self.0.save_finance(id, revision, input, now as i64)?)
     }
 
-    pub fn delete_finance(&mut self, id: &str, version: f64, now: f64) -> JsResult<()> {
-        Ok(self.0.delete_finance(id, version as u64, now as i64)?)
+    pub fn delete_finance(&mut self, id: &str, revision: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.delete_finance(id, revision, now as i64)?)
     }
 
     /// The accounts whose repositories are shown, without their tokens.

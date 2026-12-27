@@ -3498,12 +3498,12 @@ impl Replica {
         Ok(lock(&self.0).finance_report(&plan)?)
     }
 
-    pub fn save_finance(&self, id: String, version: u64, input: String, now: i64) -> Result<String> {
-        Ok(lock(&self.0).save_finance(&id, version, &input, now)?)
+    pub fn save_finance(&self, id: String, revision: String, input: String, now: i64) -> Result<String> {
+        Ok(lock(&self.0).save_finance(&id, &revision, &input, now)?)
     }
 
-    pub fn delete_finance(&self, id: String, version: u64, now: i64) -> Result<()> {
-        Ok(lock(&self.0).delete_finance(&id, version, now)?)
+    pub fn delete_finance(&self, id: String, revision: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).delete_finance(&id, &revision, now)?)
     }
 
     /// The accounts with GitHub and GitLab whose repositories are shown, by
