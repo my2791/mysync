@@ -1,4 +1,4 @@
-// The one menu of the mysync apps: Notes, Passwords, Tasks, Contacts, Books, Recipes, Repos, Files, Account. Every app and
+// The one menu of the mysync apps: Notes, Passwords, Tasks, Contacts, Books, Recipes, Repos, Files, Finance, Account. Every app and
 // the account page show this same one. The apps are folders of one site,
 // side by side.
 
@@ -13,6 +13,7 @@ const pages = [
   ['recipes', 'Recipes'],
   ['repos', 'Repos'],
   ['files', 'Files'],
+  ['finance', 'Finance'],
   ['account', 'Account'],
 ]
 
@@ -27,7 +28,7 @@ export function accountSetting() {
   ]
 }
 
-/** `here` is the page that shows the menu: 'notes', 'vault', 'tasks', 'contacts', 'books', 'recipes', 'repos', 'files' or 'account'. */
+/** `here` is the page that shows the menu: 'notes', 'vault', 'tasks', 'contacts', 'books', 'recipes', 'repos', 'files', 'finance' or 'account'. */
 export function appMenu(here) {
   return h('nav.apps', { 'aria-label': 'mysync' },
     pages.map(([id, name]) => h('a', { href: `../${id}/`, 'aria-current': id === here && 'page' }, name)),

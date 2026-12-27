@@ -3494,6 +3494,18 @@ impl Replica {
         Ok(lock(&self.0).delete_task_list(&id, now)? as u32)
     }
 
+    pub fn finance_report(&self, plan: String) -> Result<String> {
+        Ok(lock(&self.0).finance_report(&plan)?)
+    }
+
+    pub fn save_finance(&self, id: String, revision: String, input: String, now: i64) -> Result<String> {
+        Ok(lock(&self.0).save_finance(&id, &revision, &input, now)?)
+    }
+
+    pub fn delete_finance(&self, id: String, revision: String, now: i64) -> Result<()> {
+        Ok(lock(&self.0).delete_finance(&id, &revision, now)?)
+    }
+
     /// The accounts with GitHub and GitLab whose repositories are shown, by
     /// name, without their tokens.
     pub fn repo_accounts(&self) -> Vec<RepoAccount> {

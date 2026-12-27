@@ -1339,6 +1339,18 @@ impl Replica {
         self.0.export_recipes_json()
     }
 
+    pub fn finance_report(&self, plan: &str) -> JsResult<String> {
+        Ok(self.0.finance_report(plan)?)
+    }
+
+    pub fn save_finance(&mut self, id: &str, revision: &str, input: &str, now: f64) -> JsResult<String> {
+        Ok(self.0.save_finance(id, revision, input, now as i64)?)
+    }
+
+    pub fn delete_finance(&mut self, id: &str, revision: &str, now: f64) -> JsResult<()> {
+        Ok(self.0.delete_finance(id, revision, now as i64)?)
+    }
+
     /// The accounts whose repositories are shown, without their tokens.
     pub fn repo_accounts(&self) -> JsResult<String> {
         to_json(&self.0.repo_accounts())
