@@ -23,6 +23,13 @@ struct FinanceEditor: View {
     @State private var start: Date
     @State private var amount: String
     @State private var units: String
+    @State private var terms: FinanceLoan
+    @State private var interest: String
+    @State private var repayment: String
+    @State private var limit: String
+    @State private var maxLtv: String
+    @State private var hasMaturity: Bool
+    @State private var maturity: Date
     @State private var key = ""
     @State private var busy = false
     @State private var message = ""
@@ -31,11 +38,20 @@ struct FinanceEditor: View {
     init(finance: FinanceModel, row: FinanceRow) {
         self.finance = finance
         _row = State(initialValue: row)
+        let loan = row.entry.loan ?? FinanceLoan()
+        _terms = State(initialValue: loan)
+        _interest = State(initialValue: row.id.isEmpty ? "" : financeNumberText(loan.rate))
+        _repayment = State(initialValue: financeNumberText(loan.repayment))
+        _limit = State(initialValue: row.id.isEmpty ? "" : financeNumberText(loan.limit))
+        _maxLtv = State(initialValue: financeNumberText(loan.maxLtv))
+        _hasMaturity = State(initialValue: !loan.maturity.isEmpty)
+        _maturity = State(initialValue: FinancePlan.calendarDay.date(from: loan.maturity) ?? Date())
         _start = State(initialValue: FinancePlan.calendarDay.date(from: row.entry.date) ?? Date())
         _amount = State(initialValue: row.id.isEmpty ? "" : financeNumberText(row.entry.amount))
         _units = State(initialValue: row.id.isEmpty ? "" : financeNumberText(row.entry.units))
     }
 
+    private var loan: Bool { row.entry.kind == "Loan" }
     private var rate: Bool { row.entry.kind == "Rate" }
     private var stock: Bool { row.entry.kind == "Investment" }
     private var title: String {
@@ -60,7 +76,7 @@ struct FinanceEditor: View {
                         TextField("Units", text: $units).keyboardType(.decimalPad)
                     }
                     CurrencyPicker(code: $row.entry.currency, title: "Currency", rate: rate)
-                    TextField(rate ? "CHF per unit" : stock ? "Unit price" : "Amount", text: $amount)
+                    TextField(rate ? "CHF per unit" : stock ? "Unit price" : loan ? "Outstanding balance" : "Amount", text: $amount)
                         .keyboardType(.decimalPad)
                     if row.entry.payment {
                         DatePicker("First date", selection: $start, displayedComponents: .date)
@@ -69,6 +85,7 @@ struct FinanceEditor: View {
                         }
                     }
                 }
+                if loan { loanFields }
                 if rate || stock {
                     Section {
                         if stock { SecureField("Twelve Data API key", text: $key) }
@@ -98,9 +115,82 @@ struct FinanceEditor: View {
         }
     }
 
+    @ViewBuilder private var loanFields: some View {
+        Section("Loan terms") {
+            Picker("Loan type", selection: $terms.kind) {
+                ForEach(["Lombard", "Mortgage", "Personal"], id: \.self) { Text($0) }
+            }
+            decimal("Annual rate (%)", $interest)
+            Toggle("Variable rate", isOn: $terms.variable)
+            Picker("Interest frequency", selection: $terms.frequency) {
+                ForEach(["Monthly", "Quarterly", "Yearly"], id: \.self) { Text($0) }
+            }
+            Toggle("Capitalise interest when due", isOn: $terms.capitalise)
+            decimal("Monthly principal repayment", $repayment)
+            Toggle("Set maturity", isOn: $hasMaturity)
+            if hasMaturity { DatePicker("Maturity", selection: $maturity, displayedComponents: .date) }
+        }
+        if terms.kind == "Lombard" {
+            Section("Credit line") {
+                decimal("Credit limit", $limit)
+                decimal("Maximum LTV (%)", $maxLtv)
+            }
+            Section("Pledged investments") {
+                let holdings = finance.report.rows.filter { $0.entry.kind == "Investment" }
+                if holdings.isEmpty { Text("Add an investment before opening a Lombard loan.") }
+                ForEach(holdings) { holding in
+                    Toggle(holding.entry.name, isOn: Binding(get: {
+                        terms.collateral.contains(holding.id)
+                    }, set: { selected in
+                        if selected { terms.collateral.insert(holding.id) }
+                        else { terms.collateral.remove(holding.id) }
+                    }))
+                }
+                Text("Loan-to-value (LTV) compares debt with the full market value of the selected holdings.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        Text("Record any cash still held in Accounts. Do not duplicate loan payments under Payments.")
+            .font(.footnote).foregroundStyle(.secondary)
+    }
+
+    private func decimal(_ label: String, _ text: Binding<String>) -> some View {
+        LabeledContent(label) {
+            TextField(label, text: text).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func saveLoan() -> Bool {
+        guard let annual = financeNumber(interest), let principal = financeNumber(repayment) else {
+            message = "Enter the rate and repayment without thousands separators."
+            return false
+        }
+        var saved = terms
+        saved.rate = annual
+        saved.repayment = principal
+        saved.maturity = hasMaturity ? FinancePlan.calendarDay.string(from: maturity) : ""
+        if terms.kind == "Lombard" {
+            guard let credit = financeNumber(limit), let maximum = financeNumber(maxLtv) else {
+                message = "Check the credit limit and maximum LTV."
+                return false
+            }
+            saved.limit = credit
+            saved.maxLtv = maximum
+            let ids = finance.report.rows.filter { $0.entry.kind == "Investment" }.map(\.id)
+            saved.collateral.formIntersection(ids)
+        } else {
+            saved.limit = 0
+            saved.maxLtv = 0
+            saved.collateral = []
+        }
+        row.entry.loan = saved
+        return true
+    }
+
     private func save() {
         guard let value = financeNumber(amount) else { message = "Enter the amount without thousands separators."; return }
         row.entry.amount = value
+        if loan && !saveLoan() { return }
         if stock {
             guard let count = financeNumber(units) else { message = "Enter units without thousands separators."; return }
             row.entry.units = count

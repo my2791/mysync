@@ -16,6 +16,7 @@ struct FinanceHome: View {
         case overview = "Overview"
         case accounts = "Accounts"
         case investments = "Investments"
+        case loans = "Loans"
         case payments = "Payments"
         case simulations = "Simulations"
 
@@ -24,6 +25,7 @@ struct FinanceHome: View {
             case .overview: "square.grid.2x2"
             case .accounts: "building.columns"
             case .investments: "chart.line.uptrend.xyaxis"
+            case .loans: "creditcard"
             case .payments: "arrow.left.arrow.right"
             case .simulations: "slider.horizontal.3"
             }
@@ -62,6 +64,7 @@ struct FinanceHome: View {
         switch page {
         case .accounts: report.rows.filter { $0.entry.kind == "Account" }.count
         case .investments: report.rows.filter { $0.entry.kind == "Investment" }.count
+        case .loans: report.rows.filter { $0.entry.kind == "Loan" }.count
         case .payments: payments.count
         default: nil
         }
@@ -154,6 +157,15 @@ struct FinanceHome: View {
                 if let totals = report.totals { balance("Market value", totals.stocks) }
                 records("Investment", "Holdings")
                 Text("Open a holding to edit or refresh its price.").font(.footnote).foregroundStyle(.secondary)
+            case .loans:
+                records("Loan", "Loans & liabilities")
+                if let totals = report.totals {
+                    Section("Balance sheet") {
+                        debtSummary(totals)
+                        balance("Next month’s loan payments", totals.baseline.service)
+                    }
+                }
+                Button("Run a simulation") { path = [.simulations] }
             case .payments:
                 if let totals = report.totals {
                     Section("Next month") {
@@ -175,6 +187,7 @@ struct FinanceHome: View {
                 Menu {
                     add("Account", "Account")
                     add("Investment", "Investment")
+                    add("Loan", "Loan")
                     add("Income", "Income")
                     add("Expense", "Expense")
                     add("Rate", "Exchange rate")
@@ -194,7 +207,7 @@ struct FinanceHome: View {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Net worth").foregroundStyle(.secondary)
-                    Text(t.cash + t.stocks, format: .currency(code: currency))
+                    Text(t.cash + t.stocks - t.debt, format: .currency(code: currency))
                         .font(.largeTitle.bold()).minimumScaleFactor(0.5).lineLimit(1)
                     ProjectionChart(totals: t, years: finance.plan.years, comparison: false)
                     if let month = t.baseline.shortfall {
@@ -206,6 +219,7 @@ struct FinanceHome: View {
                 if t.cash + t.stocks > 0 {
                     allocation(t)
                 }
+                if report.rows.contains(where: { $0.entry.kind == "Loan" }) { debtSummary(t) }
                 balance("Next month’s cash flow", t.income - t.expenses)
             }
             Button { path = [.simulations] } label: {
@@ -215,6 +229,30 @@ struct FinanceHome: View {
                 ForEach(payments.filter { $0.next != nil }.prefix(4)) { row in record(row) }
                 add("Expense", "Add payment")
             }
+        }
+    }
+
+    @ViewBuilder private func debtSummary(_ t: FinanceTotals) -> some View {
+        balance("Gross assets", t.cash + t.stocks)
+        balance("Outstanding debt", t.debt)
+        let loans = report.rows.filter { $0.entry.loan?.kind == "Lombard" }
+        if !loans.isEmpty { balance("Available credit", t.available) }
+        ForEach(loans) { row in
+            if let loan = row.entry.loan, let security = row.security {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(row.entry.name).font(.headline)
+                    let ltv = security.ltv?.formatted(.number.precision(.fractionLength(1))) ?? "—"
+                    Text("\(ltv)% LTV · \(loan.maxLtv.formatted())% maximum").font(.subheadline)
+                    ProgressView(value: min(security.ltv ?? 0, loan.maxLtv), total: loan.maxLtv)
+                    balance("Collateral", security.collateral)
+                    balance("Available", security.available)
+                    if security.call { Text("Margin call · above the maximum LTV").foregroundStyle(.orange) }
+                    if security.overLimit { Text("Above the credit limit").foregroundStyle(.orange) }
+                }.font(.footnote).padding(.vertical, 4)
+            }
+        }
+        if let call = t.baseline.firstCall {
+            Text("First projected margin call in month \(call.month) · \(call.name)").foregroundStyle(.orange)
         }
     }
 
@@ -253,6 +291,9 @@ struct FinanceHome: View {
                     if e.payment {
                         Text("\(e.kind) · \(e.frequency) · \(row.next ?? "Past")")
                             .font(.caption).foregroundStyle(.secondary)
+                    } else if let loan = e.loan {
+                        Text("\(loan.kind) · \(loan.rate.formatted())% · \(loan.frequency)")
+                            .font(.caption).foregroundStyle(.secondary)
                     } else if e.kind == "Investment" {
                         Text("\(e.symbol) · \(e.units.formatted()) units").font(.caption).foregroundStyle(.secondary)
                     }
@@ -279,6 +320,11 @@ struct ProjectionChart: View {
                 LineMark(x: .value("Month", i), y: .value("Balance", totals.baseline.points[i]),
                          series: .value("Plan", "Current"))
                     .foregroundStyle(comparison ? Color.orange : Color.mysync)
+            }
+            if let call = (comparison ? totals.scenario : totals.baseline).firstCall {
+                RuleMark(x: .value("Month", call.month))
+                    .foregroundStyle(Color.red.opacity(0.75))
+                    .lineStyle(StrokeStyle(lineWidth: 2, dash: [5, 4]))
             }
             if comparison {
                 ForEach(totals.scenario.points.indices, id: \.self) { i in
