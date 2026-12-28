@@ -482,6 +482,13 @@ and the `Server` workflow builds the static binary for those that touch the
 server (`Build`). Merging is what publishes: the web apps to GitHub Pages, the
 server as a new release.
 
+**Apple CI and TestFlight.** If GitHub reports that no hosted Xcode
+runner picked up the job, a Linux workflow retries the same job up to
+three times. Manual retries also count towards this automatic retry limit.
+TestFlight still starts manually and keeps the selected app. Once a runner
+has been assigned or any step has started, automatic retries stop. Build,
+test and upload failures need manual review.
+
 ## Tests
 
 ```sh

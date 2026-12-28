@@ -1,0 +1,31 @@
+name: Retry Xcode runner pickup
+
+on:
+  workflow_run:
+    workflows: [Apple, TestFlight]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+  pull-requests: read
+
+concurrency: retry-xcode-${{ github.event.workflow_run.id }}
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # workflow_run uses the default branch SHA. Never run code from the
+      # triggering PR or its artifacts with this workflow's write permission.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check runner pickup and retry the original job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/retry_xcode.py
