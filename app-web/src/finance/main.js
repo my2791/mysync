@@ -76,13 +76,14 @@ function demo(last) {
   const replica = new Replica(key, '[]')
   const add = (kind, name, amount, fields = {}) =>
     replica.save_finance('', '', JSON.stringify({ kind, name, amount, currency: 'CHF', ...fields }), Date.now())
-  add('Account', 'Everyday account', 18420)
-  add('Account', 'Savings', 52000)
+  add('Account', 'Everyday account', 18420, { date: day() })
+  add('Account', 'Savings', 52000, { date: day(-1) })
   add('Rate', 'USD', 0.8, { currency: 'USD' })
-  const world = add('Investment', 'Vanguard Total World', 125, { currency: 'USD', symbol: 'VT', units: 1650 })
-  const swiss = add('Investment', 'Swiss Market ETF', 138, { symbol: 'CSSMI', units: 420 })
-  add('Investment', 'Gold', 2500, { units: 8 })
+  const world = add('Investment', 'Vanguard Total World (VT)', 125, { currency: 'USD', date: day(-1), units: 1650 })
+  const swiss = add('Investment', 'Swiss Market ETF (CSSMI)', 138, { date: day(-1), units: 420 })
+  add('Investment', 'Gold', 2500, { date: day(-1), units: 8 })
   add('Loan', 'Lombard credit line', 0, {
+    date: day(),
     loan: {
       kind: 'Lombard',
       rate: 2.5,

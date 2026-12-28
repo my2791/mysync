@@ -34,7 +34,7 @@ struct FinanceEntry: Codable {
     var currency: String
     var amount = 0.0
     var units = 0.0
-    var symbol = ""
+    var symbol = "" // Separate ticker on older investments.
     var date = ""
     var frequency = "Once"
     var loan: FinanceLoan?
@@ -46,6 +46,11 @@ struct FinanceEntry: Codable {
 
     var total: Double { kind == "Investment" ? units * amount : amount }
     var payment: Bool { kind == "Expense" || kind == "Income" }
+    var snapshot: Bool { kind == "Account" || kind == "Investment" || kind == "Loan" }
+
+    var investmentLabel: String {
+        symbol.isEmpty || name.uppercased() == symbol.uppercased() ? name : "\(name) (\(symbol))"
+    }
 }
 
 struct FinanceRow: Decodable, Identifiable {

@@ -18,10 +18,10 @@ final class FinanceTests: XCTestCase {
 
     func testLombardLoanInSwiftReport() throws {
         let replica = try Replica(masterKey: String(repeating: "A", count: 43), records: [])
-        let fund = #"{"kind":"Investment","name":"Fund","currency":"CHF","amount":100,"units":10}"#
+        let fund = #"{"kind":"Investment","name":"VT","currency":"CHF","amount":100,"units":10,"date":"2026-12-30"}"#
         let holding = try replica.saveFinance(id: "", revision: "", input: fund, now: 100)
         let loan = """
-        {"kind":"Loan","name":"Portfolio","currency":"CHF","amount":400,
+        {"kind":"Loan","name":"Portfolio","currency":"CHF","amount":400,"date":"2026-12-31",
          "loan":{"kind":"Lombard","rate":2.5,"variable":true,"frequency":"Monthly","capitalise":false,
          "repayment":0,"maturity":"","limit":800,"maxLtv":50,"collateral":["\(holding)"]}}
         """
@@ -33,6 +33,9 @@ final class FinanceTests: XCTestCase {
         let answer = try replica.financeReport(plan: plan)
         let report = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(answer.utf8)) as? [String: Any])
         let totals = try XCTUnwrap(report["totals"] as? [String: Any])
+        let rows = try XCTUnwrap(report["rows"] as? [[String: Any]])
+        let dates = rows.compactMap { ($0["entry"] as? [String: Any])?["date"] as? String }
+        XCTAssertEqual(dates.sorted(), ["2026-12-30", "2026-12-31"])
         XCTAssertEqual(totals["debt"] as? Double, 400)
         XCTAssertEqual(totals["available"] as? Double, 100)
         let scenario = try XCTUnwrap(totals["scenario"] as? [String: Any])

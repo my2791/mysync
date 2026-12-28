@@ -115,8 +115,6 @@
 .financeDialog .choice { width:100%; border:none; padding:14px 4px; }
 .pair { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
 .financeDialog .message:empty { display:none; }
-.financeDialog summary { color:var(--accent); cursor:pointer; }
-.financeDialog details>* { margin:10px 0; }
 .lookup .hint { margin-top:8px; }
 @container (max-width:1030px) {
   .panels { grid-template-columns:minmax(0,1.35fr) minmax(0,1fr); }

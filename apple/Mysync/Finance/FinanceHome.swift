@@ -156,7 +156,7 @@ struct FinanceHome: View {
             case .investments:
                 if let totals = report.totals { balance("Market value", totals.stocks) }
                 records("Investment", "Holdings")
-                Text("Open a holding to edit or refresh its price.").font(.footnote).foregroundStyle(.secondary)
+                Text("Open a holding to update its unit price and date.").font(.footnote).foregroundStyle(.secondary)
             case .loans:
                 records("Loan", "Loans & liabilities")
                 if let totals = report.totals {
@@ -295,7 +295,16 @@ struct FinanceHome: View {
                         Text("\(loan.kind) · \(loan.rate.formatted())% · \(loan.frequency)")
                             .font(.caption).foregroundStyle(.secondary)
                     } else if e.kind == "Investment" {
-                        Text("\(e.symbol) · \(e.units.formatted()) units").font(.caption).foregroundStyle(.secondary)
+                        let units = "\(financeNumberText(e.units)) × \(e.currency) \(financeNumberText(e.amount))"
+                        Text(e.symbol.isEmpty ? units : "\(e.symbol) · \(units)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if e.snapshot {
+                        if let captured = FinancePlan.calendarDay.date(from: e.date) {
+                            Text("As of \(captured.formatted(date: .abbreviated, time: .omitted))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("Date not recorded").font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
                 Spacer()

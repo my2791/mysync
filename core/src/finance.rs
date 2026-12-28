@@ -21,6 +21,7 @@ struct Entry {
     units: f64,
     #[serde(default)]
     symbol: String,
+    // Payment start date or the day a balance or unit price was captured.
     #[serde(default)]
     date: String,
     #[serde(default)]
@@ -71,6 +72,10 @@ impl Entry {
         }
         if self.kind != "Loan" && self.loan.is_some() {
             return Err(refused("Loan terms require a loan record."));
+        }
+        // Older balances and prices were saved without a capture date.
+        if matches!(self.kind.as_str(), "Account" | "Investment" | "Loan") && !self.date.is_empty() {
+            date(&self.date)?;
         }
         match self.kind.as_str() {
             "Account" => (),
@@ -338,6 +343,41 @@ mod tests {
         let mut plan = json!({"today":"2028-01-31","years":1,"currency":"CHF","growth":0,"inflation":0,"spending":100,"excluded":[]});
         plan.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
         serde_json::from_str::<Value>(&r.finance_report(&plan.to_string()).unwrap()).unwrap()["totals"].take()
+    }
+
+    #[test]
+    fn snapshot_dates_are_metadata_and_survive_sync() {
+        let mut r = Replica::new([1; 32]);
+        let bank = add(&mut r, json!({"kind":"Account","name":"Cash","amount":200,"currency":"CHF"}));
+        let fund = add(
+            &mut r,
+            json!({"kind":"Investment","name":"Fund","symbol":"VT","amount":100,"units":10,"currency":"CHF"}),
+        );
+        let line = add(&mut r, secured(&fund, 100.));
+        let before = report(&r, vec![]);
+        for id in [&bank, &fund, &line] {
+            let item = r.get(id).unwrap().content;
+            let mut entry = item.fields["entry"].clone();
+            let rev = revision(&item);
+            entry["date"] = json!("2027-02-29");
+            assert!(r.save_finance(id, &rev, &entry.to_string(), 456).is_err());
+            entry["date"] = json!("2027-02-28");
+            r.save_finance(id, &rev, &entry.to_string(), 456).unwrap();
+            assert!(r.save_finance(id, &rev, &entry.to_string(), 789).is_err());
+        }
+        let mut server = crate::replica::testing::MemoryServer::default();
+        let mut other = Replica::new([1; 32]);
+        for device in [&mut r, &mut other] {
+            let response = server.sync(&device.begin_sync().unwrap());
+            device.finish_sync(&response).unwrap();
+        }
+        let after = report(&other, vec![]);
+        assert_eq!(before["totals"], after["totals"]);
+        assert_eq!(after["rows"].as_array().unwrap().len(), 3);
+        for row in after["rows"].as_array().unwrap() {
+            assert_eq!(row["entry"]["date"], "2027-02-28");
+            assert!(row["next"].is_null());
+        }
     }
 
     #[test]
