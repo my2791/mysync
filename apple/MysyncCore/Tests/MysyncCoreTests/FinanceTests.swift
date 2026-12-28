@@ -46,6 +46,36 @@ final class FinanceTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(scenario["forcedSales"] as? Double), 100)
     }
 
+    func testPledgedAccountAndAccruedInterest() throws {
+        let replica = try Replica(masterKey: String(repeating: "A", count: 43), records: [])
+        let account = #"{"kind":"Account","name":"Broker","currency":"CHF","amount":200}"#
+        let bank = try replica.saveFinance(id: "", revision: "", input: account, now: 100)
+        let fund = """
+        {"kind":"Investment","name":"Fund","currency":"CHF","amount":80,"units":10,"account":"\(bank)"}
+        """
+        _ = try replica.saveFinance(id: "", revision: "", input: fund, now: 101)
+        let loan = """
+        {"kind":"Loan","name":"Portfolio","currency":"CHF","amount":400,
+         "loan":{"kind":"Lombard","rate":0,"variable":true,"frequency":"Monthly","capitalise":false,
+         "accrued":12,"accruedDate":"2026-12-30","repayment":0,"maturity":"","limit":800,
+         "maxLtv":50,"collateral":["\(bank)"]}}
+        """
+        let id = try replica.saveFinance(id: "", revision: "", input: loan, now: 102)
+        let plan = """
+        {"today":"2027-01-01","currency":"CHF","years":1,"growth":0,"inflation":0,
+         "spending":100,"excluded":[],"funding":"\(id)","capitalise":true}
+        """
+        let answer = try replica.financeReport(plan: plan)
+        let report = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(answer.utf8)) as? [String: Any])
+        let totals = try XCTUnwrap(report["totals"] as? [String: Any])
+        XCTAssertEqual(totals["debt"] as? Double, 412)
+        XCTAssertEqual(totals["available"] as? Double, 100)
+        XCTAssertEqual(totals["expenses"] as? Double, 12)
+        let scenario = try XCTUnwrap(totals["scenario"] as? [String: Any])
+        XCTAssertEqual(scenario["capitalised"] as? Double, 12)
+        XCTAssertEqual((scenario["points"] as? [Double])?.last, 588)
+    }
+
     func testExcludingAnAccountLeavesTheBaselineIntact() throws {
         let replica = try Replica(masterKey: String(repeating: "A", count: 43), records: [])
         let input = #"{"kind":"Account","name":"Savings","currency":"CHF","amount":100}"#

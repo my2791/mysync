@@ -21,6 +21,9 @@ struct Entry {
     units: f64,
     #[serde(default)]
     symbol: String,
+    // Investments may belong to a cash account pledged as a whole.
+    #[serde(default)]
+    account: String,
     // Payment start date or the day a balance or unit price was captured.
     #[serde(default)]
     date: String,
@@ -69,6 +72,9 @@ impl Entry {
             || (!matches!(self.kind.as_str(), "Account" | "Loan") && self.amount < 1e-15)
         {
             return Err(refused("Enter a positive amount."));
+        }
+        if self.kind != "Investment" && !self.account.is_empty() {
+            return Err(refused("Only investments can link to an account."));
         }
         if self.kind != "Loan" && self.loan.is_some() {
             return Err(refused("Loan terms require a loan record."));
@@ -162,16 +168,53 @@ impl Replica {
     }
 
     pub fn save_finance(&mut self, id: &str, expected: &str, input: &str, now: i64) -> Result<String> {
-        let entry: Entry = serde_json::from_str(input).map_err(|_| refused("Check the values."))?;
+        let mut entry: Entry = serde_json::from_str(input).map_err(|_| refused("Check the values."))?;
         entry.validate()?;
-        if let Some(terms) = &entry.loan {
-            for holding in &terms.collateral {
-                if !self.get(holding).is_some_and(|i| {
-                    i.content.kind == KIND && i.content.fields.get("entry").is_some_and(|e| e["kind"] == "Investment")
-                }) {
-                    return Err(refused("Select an existing investment as collateral."));
+        let asset = |key: &str| {
+            self.get(key).filter(|i| i.content.kind == KIND).and_then(|mut i| i.content.fields.remove("entry"))
+        };
+        let pledged = || refused("This asset is already pledged. Remove it from the other loan first.");
+        if !entry.account.is_empty() {
+            if !asset(&entry.account).is_some_and(|e| e["kind"] == "Account") {
+                return Err(refused("Select an existing account."));
+            }
+            // Moving an individually pledged holding must not give another
+            // credit line a claim on that same asset.
+            let taken = self.pledges("");
+            if taken.contains(id) && taken.contains(entry.account.as_str()) {
+                return Err(pledged());
+            }
+        }
+        if let Some(terms) = &mut entry.loan {
+            let taken = self.pledges(id);
+            let mut covered = Vec::new();
+            for key in &terms.collateral {
+                let Some(e) = asset(key) else {
+                    return Err(refused("Select an existing account or investment."));
+                };
+                if taken.contains(key.as_str()) {
+                    return Err(pledged());
                 }
-                self.check_pledge(holding, id)?;
+                if e["kind"] == "Account" {
+                    if taken.iter().any(|child| asset(child).is_some_and(|v| v["account"] == *key)) {
+                        return Err(pledged());
+                    }
+                } else if e["kind"] == "Investment" {
+                    if let Some(parent) = e["account"].as_str().filter(|v| !v.is_empty()) {
+                        if taken.contains(parent) {
+                            return Err(pledged());
+                        }
+                        if terms.collateral.contains(parent) {
+                            covered.push(key.clone());
+                        }
+                    }
+                } else {
+                    return Err(refused("Select an existing account or investment."));
+                }
+            }
+            // Store only the account so its members can change over time.
+            for child in covered {
+                terms.collateral.remove(&child);
             }
         }
         let fields = [("entry".to_owned(), json!(entry))].into_iter().collect();
@@ -184,24 +227,28 @@ impl Replica {
         }
     }
 
-    fn check_pledge(&self, holding: &str, except: &str) -> Result<()> {
-        for (id, content, _) in self.live_items().filter(|(_, c, _)| c.kind == KIND) {
-            if id != except
-                && content
-                    .fields
-                    .get("entry")
-                    .and_then(|e| e["loan"]["collateral"].as_array())
-                    .is_some_and(|ids| ids.iter().any(|v| v == holding))
-            {
-                return Err(refused("This investment is already pledged. Remove it from the other loan first."));
-            }
-        }
-        Ok(())
+    fn pledges(&self, except: &str) -> BTreeSet<&str> {
+        self.live_items()
+            .filter(|(id, c, _)| *id != except && c.kind == KIND)
+            .filter_map(|(_, c, _)| c.fields.get("entry")?["loan"]["collateral"].as_array())
+            .flatten()
+            .filter_map(|key| key.as_str())
+            .collect()
     }
 
     pub fn delete_finance(&mut self, id: &str, expected: &str, now: i64) -> Result<()> {
         self.check_finance(id, expected)?;
-        self.check_pledge(id, "")?;
+        let taken = self.pledges("");
+        let item = self.get(id).unwrap().content;
+        if taken.contains(id) || item.fields["entry"]["account"].as_str().is_some_and(|key| taken.contains(key)) {
+            return Err(refused("This asset is pledged. Remove it from the loan first."));
+        }
+        if self
+            .live_items()
+            .any(|(_, c, _)| c.kind == KIND && c.fields.get("entry").is_some_and(|e| e["account"] == id))
+        {
+            return Err(refused("Unlink the investments in this account first."));
+        }
         self.delete(id, now)
     }
 
@@ -241,6 +288,17 @@ impl Replica {
             }
             entries.push((id, revision(content), conflict, entry));
         }
+        let accounts: BTreeSet<_> =
+            entries.iter().filter(|(_, _, _, e)| e.kind == "Account").map(|(id, ..)| *id).collect();
+        let mut members = BTreeMap::<String, Vec<String>>::new();
+        for (id, _, _, e) in &entries {
+            if !e.account.is_empty() {
+                if !accounts.contains(e.account.as_str()) {
+                    issues.insert(format!("Check the missing account for {}.", e.name));
+                }
+                members.entry(e.account.clone()).or_default().push(id.to_string());
+            }
+        }
         let mut rows = vec![];
         let mut stocks = 0.;
         for (id, revision, conflict, e) in entries {
@@ -259,9 +317,9 @@ impl Replica {
             match e.kind.as_str() {
                 "Rate" => (),
                 "Account" => {
-                    baseline.cash += value;
+                    baseline.accounts.insert(id.to_owned(), value);
                     if included {
-                        scenario.cash += value;
+                        scenario.accounts.insert(id.to_owned(), value);
                     }
                 }
                 "Investment" => {
@@ -273,11 +331,20 @@ impl Replica {
                     }
                 }
                 "Loan" => {
+                    // Expand at report time so new holdings follow the account.
+                    // Excluding an account in a scenario excludes just its cash.
                     let terms = e.loan.as_ref().expect("validated");
-                    baseline.loans.push(Loan::new(id, &e.name, terms, value, fx)?);
-                    if included {
-                        scenario.loans.push(Loan::new(id, &e.name, terms, value, fx)?);
+                    let mut expanded = terms.clone();
+                    for key in &terms.collateral {
+                        if let Some(children) = members.get(key) {
+                            expanded.collateral.extend(children.iter().cloned());
+                        }
                     }
+                    let loan = Loan::new(id, &e.name, &expanded, value, fx)?;
+                    if included {
+                        scenario.loans.push(loan.clone());
+                    }
+                    baseline.loans.push(loan);
                 }
                 _ => {
                     let until = dates[months as usize];
@@ -300,6 +367,7 @@ impl Replica {
             rows.push(json!({"id": id, "revision": revision, "conflict": conflict,
                 "entry":e,"next":next.map(|d|d.to_string()),"value":value}));
         }
+        let cash: f64 = baseline.accounts.values().sum();
         baseline.allocate(&mut issues, false);
         scenario.allocate(&mut issues, true);
         for row in &mut rows {
@@ -309,7 +377,6 @@ impl Replica {
         }
         let f = &flows[0];
         let totals = issues.is_empty().then(|| {
-            let cash = baseline.cash;
             let debt = baseline.debt();
             let available = baseline.available(today);
             let current = baseline.project(&plan, &dates, &flows, false);
@@ -378,6 +445,116 @@ mod tests {
             assert_eq!(row["entry"]["date"], "2027-02-28");
             assert!(row["next"].is_null());
         }
+    }
+
+    #[test]
+    fn account_pledge_follows_investments_and_only_securities_move_with_the_market() {
+        let mut r = Replica::new([1; 32]);
+        let bank = add(&mut r, json!({"kind":"Account","name":"Broker","amount":200,"currency":"CHF"}));
+        let loan = add(&mut r, secured(&bank, 400.));
+        let fund = add(
+            &mut r,
+            json!({"kind":"Investment","name":"ETF","amount":100,"units":10,"currency":"USD","account":bank}),
+        );
+        add(&mut r, json!({"kind":"Rate","name":"USD","currency":"USD","amount":0.8}));
+        let t = simulate(&r, json!({"funding":loan,"shock":50}));
+        assert_eq!(t["cash"], 200.);
+        assert_eq!(t["stocks"], 800.);
+        assert_eq!(t["available"], 100.);
+        assert_eq!(t["baseline"]["points"][12], 600.);
+        let s = &t["scenario"];
+        assert_eq!(s["firstCall"]["repayment"], 100.);
+        assert_eq!(s["forcedSales"], 0.);
+        assert_eq!(s["debt"], 200.);
+        assert_eq!(s["points"][12], 200.);
+        assert_eq!(s["ltv"], 50.);
+        let without_cash = simulate(&r, json!({"excluded":[bank]}));
+        assert_eq!(without_cash["scenario"]["points"][0], 400.);
+        assert_eq!(without_cash["scenario"]["calls"], 0);
+        let without_fund = simulate(&r, json!({"excluded":[fund]}));
+        assert_eq!(without_fund["scenario"]["shortfall"], 1);
+        let without_loan = simulate(&r, json!({"excluded":[loan]}));
+        assert_eq!(without_loan["scenario"]["points"][0], 1000.);
+        assert!(r.save_finance("", "", &secured(&fund, 0.).to_string(), 0).is_err());
+        for key in [&bank, &fund] {
+            assert!(r.delete_finance(key, &revision(&r.get(key).unwrap().content), 0).is_err());
+        }
+    }
+
+    #[test]
+    fn spending_pledged_cash_reduces_capacity_and_cannot_create_money() {
+        let mut r = Replica::new([1; 32]);
+        let bank = add(&mut r, json!({"kind":"Account","name":"Broker","amount":500,"currency":"CHF"}));
+        let loan = add(&mut r, secured(&bank, 100.));
+        add(
+            &mut r,
+            json!({"kind":"Expense","name":"Bill","repeat":"Once","date":"2028-01-31","amount":100,"currency":"CHF"}),
+        );
+        let t = simulate(&r, json!({"funding":loan,"growth":10,"shock":100}));
+        let s = &t["scenario"];
+        assert_eq!(s["drawn"], 0.);
+        assert_eq!(s["available"], 100.);
+        assert_eq!(s["points"][12], 300.);
+        assert_eq!(s["ltv"], 25.);
+        add(
+            &mut r,
+            json!({"kind":"Expense","name":"Rent","date":"2028-01-31","amount":100,"currency":"CHF","repeat":"Monthly"}),
+        );
+        let t = simulate(&r, json!({}));
+        assert_eq!(t["scenario"]["shortfall"], 4);
+        assert_eq!(t["scenario"]["forcedSales"], 0.);
+    }
+
+    #[test]
+    fn linked_assets_cannot_be_pledged_twice_in_either_order() {
+        let mut r = Replica::new([1; 32]);
+        let bank = add(&mut r, json!({"kind":"Account","name":"Broker","amount":0,"currency":"CHF"}));
+        let mut entry =
+            json!({"kind":"Investment","name":"Fund","amount":100,"units":1,"currency":"CHF","account":bank});
+        let fund = add(&mut r, entry.clone());
+        let direct = add(&mut r, secured(&fund, 0.));
+        assert!(r.save_finance("", "", &secured(&bank, 0.).to_string(), 0).is_err());
+        assert!(r.delete_finance(&bank, &revision(&r.get(&bank).unwrap().content), 0).is_err());
+        let second = add(&mut r, json!({"kind":"Account","name":"Other","amount":100,"currency":"CHF"}));
+        add(&mut r, secured(&second, 0.));
+        entry["account"] = json!(second);
+        assert!(r.save_finance(&fund, &revision(&r.get(&fund).unwrap().content), &entry.to_string(), 0).is_err());
+        let mut whole = secured(&bank, 0.);
+        whole["loan"]["collateral"] = json!([bank, fund]);
+        r.save_finance(&direct, &revision(&r.get(&direct).unwrap().content), &whole.to_string(), 0).unwrap();
+        assert_eq!(simulate(&r, json!({}))["available"], 100.);
+    }
+
+    #[test]
+    fn opening_interest_is_owed_once_and_compounds_only_after_posting() {
+        let mut r = Replica::new([1; 32]);
+        let bank = add(&mut r, json!({"kind":"Account","name":"Cash","amount":1000,"currency":"CHF"}));
+        add(&mut r, json!({"kind":"Rate","name":"USD","currency":"USD","amount":0.8}));
+        let mut loan = secured(&bank, 125.);
+        loan["currency"] = json!("USD");
+        loan["loan"]["rate"] = json!(12);
+        loan["loan"]["frequency"] = json!("Quarterly");
+        loan["loan"]["accrued"] = json!(10);
+        assert!(r.save_finance("", "", &loan.to_string(), 0).is_err());
+        loan["loan"]["accruedDate"] = json!("2027-02-29");
+        assert!(r.save_finance("", "", &loan.to_string(), 0).is_err());
+        loan["loan"]["accruedDate"] = json!("2028-01-30");
+        loan["loan"]["accrued"] = json!(-10);
+        assert!(r.save_finance("", "", &loan.to_string(), 0).is_err());
+        loan["loan"]["accrued"] = json!(10);
+        let id = add(&mut r, loan);
+        let t = simulate(&r, json!({"funding":id,"capitalise":true}));
+        assert_eq!(t["debt"], 108.);
+        assert_eq!(t["available"], 400.);
+        assert_eq!(t["baseline"]["debt"], 100.);
+        assert_eq!(t["baseline"]["interest"], 12.);
+        assert_eq!(t["baseline"]["points"][12], 880.);
+        let s = &t["scenario"];
+        assert_eq!(s["points"][0], 892.);
+        assert_eq!(s["points"][3], 889.);
+        assert_eq!(s["points"][4], 887.89);
+        assert!((s["debt"].as_f64().unwrap() - 111. * 1.03_f64.powi(3)).abs() < 1e-8);
+        assert_eq!(simulate(&r, json!({"excluded":[id]}))["scenario"]["points"][0], 1000.);
     }
 
     #[test]

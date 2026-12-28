@@ -8,6 +8,8 @@ struct FinanceLoan: Codable {
     var variable = true
     var frequency = "Monthly"
     var capitalise = false
+    var accrued = 0.0
+    var accruedDate = ""
     var repayment = 0.0
     var maturity = ""
     var limit = 0.0
@@ -34,13 +36,14 @@ struct FinanceEntry: Codable {
     var currency: String
     var amount = 0.0
     var units = 0.0
+    var account = ""
     var symbol = "" // Separate ticker on older investments.
     var date = ""
     var frequency = "Once"
     var loan: FinanceLoan?
 
     enum CodingKeys: String, CodingKey {
-        case kind, name, currency, amount, units, symbol, date, loan
+        case kind, name, currency, amount, units, symbol, date, account, loan
         case frequency = "repeat"
     }
 

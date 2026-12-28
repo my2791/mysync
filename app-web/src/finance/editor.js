@@ -50,6 +50,20 @@ export function edit(replica, changed, base, type, row, records) {
   if (stock) form.append(h('.pair', {}, field('Units', units), field('Price as of', date)))
   else if (payment) form.append(h('.pair', {}, field('First date', date), field('Frequency', repeat)))
   else if (!rate) form.append(field('Balance as of', date))
+  const accounts = records.filter((r) => r.entry.kind === 'Account')
+  let account
+  if (stock) {
+    account = h(
+      'select',
+      {},
+      h('option', { value: '' }, 'None'),
+      accounts.map(({ id, entry }) => h('option', { value: id, selected: e.account === id }, entry.name)),
+    )
+    form.append(
+      field('Account (optional)', account),
+      h('small', {}, 'Link this investment to include it when the whole account is pledged.'),
+    )
+  }
   let readLoan
   if (type === 'Loan') {
     const terms = e.loan || {}
@@ -58,33 +72,83 @@ export function edit(replica, changed, base, type, row, records) {
     const variable = select(['Variable', 'Fixed'], terms.variable === false ? 'Fixed' : 'Variable', 'Rate type')
     const frequency = select(['Monthly', 'Quarterly', 'Yearly'], terms.frequency || 'Monthly', 'Interest frequency')
     const capitalise = h('input', { type: 'checkbox', checked: terms.capitalise })
+    const accrued = number(terms.accruedDate ? terms.accrued : '')
+    accrued.required = false
+    accrued.placeholder = 'Optional'
+    const accruedDate = input(terms.accruedDate || day(), { type: 'date', max: day() })
+    accrued.oninput = () => {
+      accruedDate.disabled = accrued.value === ''
+    }
+    accrued.oninput()
     const repayment = number(terms.repayment ?? 0)
     const maturity = input(terms.maturity, { type: 'date', required: false })
     const limit = number(terms.limit)
     const maxLtv = number(terms.maxLtv ?? 50)
     const holdings = records.filter((r) => r.entry.kind === 'Investment')
-    const checks = holdings.map(({ id }) => h('input', { type: 'checkbox', checked: terms.collateral?.includes(id) }))
+    const selected = new Set(terms.collateral)
+    const boxes = new Map()
+    function refreshPledges() {
+      for (const { id, entry } of holdings) {
+        const box = boxes.get(id)
+        box.disabled = selected.has(entry.account)
+        box.checked = box.disabled || selected.has(id)
+      }
+    }
+    function pledge({ id, entry }) {
+      const box = h('input', { type: 'checkbox', checked: selected.has(id) })
+      boxes.set(id, box)
+      box.onchange = () => {
+        if (box.checked) selected.add(id)
+        else selected.delete(id)
+        refreshPledges()
+      }
+      const parent = accounts.find((r) => r.id === entry.account)
+      const detail =
+        parent?.entry.name || (entry.kind === 'Account' ? entry.currency + ' ' + entry.amount + ' cash' : '')
+      return h('label.check', {}, box, h('span', {}, entry.name, detail && h('small', {}, ' · ' + detail)))
+    }
     const secured = h(
       'fieldset.pledge',
       {},
       h('.pair', {}, field('Credit limit', limit), field('Maximum LTV (%)', maxLtv)),
-      h('strong', {}, 'Pledged investments'),
-      holdings.length
-        ? holdings.map(({ entry }, i) => h('label.check', {}, checks[i], entry.name))
-        : h('p.hint', {}, 'Add an investment before opening a Lombard loan.'),
-      h('small', {}, 'Loan-to-value (LTV) compares the balance with the full market value of these holdings.'),
+      h(
+        'small',
+        {},
+        'Loan-to-value is principal divided by pledged assets. Above this percentage, the lender may require repayment or more collateral.',
+      ),
+      accounts.length > 0 && h('strong', {}, 'Whole accounts'),
+      accounts.length > 0 && h('small', {}, 'Includes cash and all linked investments, including future additions.'),
+      accounts.map(pledge),
+      holdings.length > 0 && h('strong', {}, 'Investments'),
+      holdings.map(pledge),
+      !accounts.length && !holdings.length && h('p.hint', {}, 'Add an account or investment to pledge.'),
+      h('small', {}, 'Select only assets your lender accepts. All count at full value here.'),
     )
+    refreshPledges()
     kind.onchange = () => {
       secured.hidden = secured.disabled = kind.value !== 'Lombard'
     }
     kind.onchange()
     form.append(
+      h('.pair', {}, field('Accrued interest', accrued), field('Interest as of', accruedDate)),
+      h('small', {}, 'Enter unpaid interest separately. Leave blank if already included in the outstanding balance.'),
       field('Loan type', kind),
       secured,
       h('.pair', {}, field('Annual rate (%)', rate), field('Rate type', variable)),
+      h('small', {}, 'A variable rate can change. Simulated rate changes apply only to variable loans.'),
       field('Interest frequency', frequency),
       h('label.check', {}, capitalise, 'Capitalise interest when due'),
+      h(
+        'small',
+        {},
+        'Add unpaid interest to the loan. Future interest applies to the higher balance. Otherwise, pay from cash.',
+      ),
       field('Monthly principal repayment', repayment),
+      h(
+        'small',
+        {},
+        'Amount paid towards the borrowed sum each month, excluding interest. Enter 0 for interest-only loans.',
+      ),
       field('Maturity (optional)', maturity),
       h('small', {}, 'Record any cash still held in Accounts. Do not duplicate loan payments under Payments.'),
     )
@@ -94,11 +158,17 @@ export function edit(replica, changed, base, type, row, records) {
       variable: variable.value === 'Variable',
       frequency: frequency.value,
       capitalise: capitalise.checked,
+      accrued: +accrued.value,
+      accruedDate: accrued.value !== '' ? accruedDate.value : '',
       repayment: +repayment.value,
       maturity: maturity.value,
       limit: secured.disabled ? 0 : +limit.value,
       maxLtv: secured.disabled ? 0 : +maxLtv.value,
-      collateral: secured.disabled ? [] : holdings.filter((_, i) => checks[i].checked).map((r) => r.id),
+      collateral: secured.disabled
+        ? []
+        : [...accounts, ...holdings]
+            .filter(({ id, entry }) => selected.has(id) && !selected.has(entry.account))
+            .map((r) => r.id),
     })
   }
   if (rate) {
@@ -160,6 +230,7 @@ export function edit(replica, changed, base, type, row, records) {
     if (payment) entry.repeat = repeat.value
     if (stock) {
       entry.units = +units.value
+      entry.account = account.value
       if (e.symbol && name.value === label) Object.assign(entry, { name: e.name, symbol: e.symbol })
     }
     try {

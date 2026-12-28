@@ -110,7 +110,7 @@ export function loanResult(p, money) {
       metric('Debt at end', money(p.debt, 2)),
       metric('Total drawn', money(p.drawn, 2)),
       metric('Available credit', money(p.available, 2)),
-      metric('Interest accrued', money(p.interest, 2)),
+      metric('New interest', money(p.interest, 2)),
       metric('Capitalised', money(p.capitalised, 2)),
       p.ltv != null && metric('Selected loan LTV', percent(p.ltv)),
     ),
@@ -141,7 +141,7 @@ export function loanResult(p, money) {
     h(
       'p.hint',
       {},
-      'Draws stop at the credit or LTV limit. Interest above the credit limit is paid in cash. A margin call uses cash first, then sells unpledged and finally pledged holdings to restore the limit.',
+      'Draws stop at the credit or LTV limit. Interest above the credit limit is paid in cash. A margin call uses available cash first, then sells unpledged and finally pledged holdings to restore the limit.',
     ),
   )
 }

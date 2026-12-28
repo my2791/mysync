@@ -298,6 +298,10 @@ struct FinanceHome: View {
                         let units = "\(financeNumberText(e.units)) × \(e.currency) \(financeNumberText(e.amount))"
                         Text(e.symbol.isEmpty ? units : "\(e.symbol) · \(units)").font(.caption).foregroundStyle(.secondary)
                     }
+                    if !e.account.isEmpty {
+                        Text(finance.report.rows.first(where: { $0.id == e.account })?.entry.name ?? "Missing account")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if e.snapshot {
                         if let captured = FinancePlan.calendarDay.date(from: e.date) {
                             Text("As of \(captured.formatted(date: .abbreviated, time: .omitted))")
@@ -305,6 +309,11 @@ struct FinanceHome: View {
                         } else {
                             Text("Date not recorded").font(.caption).foregroundStyle(.secondary)
                         }
+                    }
+                    if let loan = e.loan, let captured = FinancePlan.calendarDay.date(from: loan.accruedDate) {
+                        let amount = loan.accrued.formatted(.currency(code: e.currency))
+                        Text("Accrued interest · \(amount) as of \(captured.formatted(date: .abbreviated, time: .omitted))")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Spacer()

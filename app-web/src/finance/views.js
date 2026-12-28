@@ -233,7 +233,19 @@ export function dashboard(replica, changed, status, demo) {
           {},
           h('strong', {}, conflict ? 'Conflict copy · ' : '', e.name),
           h('small', {}, detail),
+          e.account && h('small', {}, records.find((r) => r.id === e.account)?.entry.name || 'Missing account'),
           !payment(e) && e.kind !== 'Rate' && h('small', {}, e.date ? 'As of ' + pretty(e.date) : 'Date not recorded'),
+          e.loan?.accruedDate &&
+            h(
+              'small',
+              {},
+              'Accrued interest · ' +
+                e.currency +
+                ' ' +
+                fmt(e.loan.accrued, 2) +
+                ' as of ' +
+                pretty(e.loan.accruedDate),
+            ),
         ),
         h('strong.amount', { 'data-kind': e.kind }, amount),
         h('span.arrow', {}, '›'),
@@ -453,7 +465,11 @@ export function dashboard(replica, changed, status, demo) {
     }
     inputs.append(
       h('h2', {}, 'Included in simulation'),
-      h('p.hint', {}, 'Uncheck any item to leave it out. Your records stay unchanged.'),
+      h(
+        'p.hint',
+        {},
+        'Uncheck any item to leave it out. Accounts control cash only. Linked investments have their own switches.',
+      ),
     )
     for (const kind of ['Income', 'Expense', 'Account', 'Investment', 'Loan']) {
       const group = rows.filter((r) => r.entry.kind === kind)

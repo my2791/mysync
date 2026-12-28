@@ -418,23 +418,36 @@ unchanged. Projections start today using the values you entered, without
 reconstructing market moves, transactions or interest since the capture date.
 
 **Loans** tracks Lombard credit lines, mortgages and personal loans.
-Update MyFinance on all devices before saving your first loan. Older
-versions cannot display the finance report once a loan syncs.
+Update MyFinance on all devices before using account pledges or accrued
+interest. Older versions can omit those details when editing records.
 
-Enter the outstanding principal in the loan currency. Record any proceeds still
-held as cash or investments separately. Net worth subtracts outstanding
-debt from gross assets. Loan payments are already in the forecast, so
+Enter the outstanding principal in the loan currency. If your statement
+lists accrued interest separately, enter the unpaid amount and **Interest
+as of** date. Leave it blank if it is already included in principal.
+This interest counts towards debt immediately and is paid or capitalised
+at the first scheduled posting. **New interest** counts only interest
+accruing during the forecast. Only principal counts towards the LTV and
+credit limit until interest is capitalised.
+
+Record any proceeds still held as cash or investments separately.
+Net worth subtracts outstanding debt from gross assets. Loan payments are already in the forecast, so
 leave them out of Payments. A monthly repayment reduces principal. The
 remaining balance falls due in the month containing the maturity date.
 
-For a Lombard loan, select the pledged investments and enter the credit
-limit and maximum loan-to-value ratio (LTV). Each holding can back one loan.
+For a Lombard loan, set **Account** on each investment held at the broker.
+Enter only cash in the account balance. In the loan editor, choose the
+account under **Whole accounts** to pledge its cash and all linked holdings,
+including future additions. You can also pledge individual investments.
+Only select assets the lender accepts. Each asset can back one loan.
+
+Enter the credit limit and maximum loan-to-value ratio (LTV).
 Available credit is the lower of the limit and the collateral value times
 maximum LTV, less the amount drawn, floored at zero. The model values
 pledged holdings at their full market prices and uses a single LTV limit.
 
 In **Simulations**, uncheck any income, expense, cash account, investment or loan.
-For example, turn off one paycheck and leave a second one on. To draw on
+Turning off an account removes its cash. Linked investments have their own
+switches. For example, turn off one paycheck and leave a second one on. To draw on
 investments alone, turn off all income and cash accounts. The comparison
 uses all records and the same investment return and inflation. Simulation
 switches and assumptions last for the session and never change the records.
@@ -461,8 +474,11 @@ points, with a zero floor, and apply a one-time market drop at the start
 of a chosen month. The comparison keeps the recorded loan terms.
 
 The projection checks for margin calls at the outset, after the market
-drop and at month-end. It uses cash, then sells unpledged investments,
-then pledged holdings until the LTV is back within the limit. Across
+drop and at month-end. It uses available cash, then sells unpledged
+investments before drawing on required collateral. Pledged cash above
+required cover can be spent. Withdrawals reduce the collateral value.
+When liquidating collateral, cash in that line is used before securities.
+Only securities are affected by market moves and count as forced sales. Across
 multiple loans, the projection sells surplus collateral proportionally
 before drawing on equity that requires a loan repayment. Selling
 pledged holdings also reduces borrowing capacity. For example, with a

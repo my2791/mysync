@@ -45,7 +45,7 @@ struct FinanceSimulation: View {
                 finance.plan = FinancePlan(currency: currency)
             }
         }
-        Text("Turn off individual items to leave them out of your simulation. This does not edit your records.")
+        Text("Turn off any item to leave it out. Accounts control cash only. Linked investments have their own switches.")
             .font(.footnote).foregroundStyle(.secondary)
         ForEach(["Income", "Expense", "Account", "Investment", "Loan"], id: \.self) { kind in
             let rows = finance.report.rows.filter { $0.entry.kind == kind }
@@ -119,7 +119,7 @@ struct FinanceSimulation: View {
         Section("Projected loans") {
             metric("Debt at end", p.debt)
             metric("Total drawn", p.drawn)
-            metric("Interest accrued", p.interest)
+            metric("New interest", p.interest)
             metric("Capitalised", p.capitalised)
             metric("Available credit", p.available)
             if let ltv = p.ltv {
@@ -137,7 +137,7 @@ struct FinanceSimulation: View {
             } else {
                 Text("No margin calls projected")
             }
-            Text("Draws stop at the credit or LTV limit. Interest above the credit limit is paid in cash. A margin call uses cash first, then sells unpledged and finally pledged investments to restore the limit.")
+            Text("Draws stop at the credit or LTV limit. Interest above the credit limit is paid in cash. A margin call uses available cash first, then sells unpledged and finally pledged investments to restore the limit.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
     }

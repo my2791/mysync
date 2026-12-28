@@ -159,6 +159,11 @@
 .borrowing input,.borrowing select { width:100%; min-width:0; }
 .financeDialog .pledge { margin:0; padding:12px; border-radius:10px; border:1px solid var(--line); min-width:0; }
 .pledge strong { display:block; margin-top:14px; }
+.pledge > small { display:block; margin-top:6px; }
+.pledge .check { margin:8px 0; overflow-wrap:anywhere; }
+.pledge .check input { flex-shrink:0; }
+.financeDialog form > small { margin-top:-9px; }
+.financeDialog small { line-height:1.4; }
 .financeDialog .check { display:flex; gap:9px; align-items:center; }
 .financeDialog .check input { width:18px; height:18px; padding:0; accent-color:var(--accent); }
 .financeDialog small { color:var(--muted); font-size:13px; }
