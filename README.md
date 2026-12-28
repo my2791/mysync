@@ -400,7 +400,12 @@ with your other mysync data. Choose a section in the sidebar, or search for a
 record by name, ticker, type or currency. On a phone, use the Finance back
 button to open the list. Enter cash balances separately from securities.
 Schedule income or expenses once, weekly, monthly, quarterly or yearly.
-These schedules drive forecasts. They never move money or change balances.
+These schedules drive forecasts. They never move money or change saved balances.
+Choose an account on each payment to direct income and expenses. **Automatic**
+uses your only account, or shared cash if you have several or none. Choose
+an account explicitly to keep that link when you add another account.
+Update all clients before editing linked payments. Older versions ignore
+the link and can remove it when saving.
 
 Choose a reporting currency on each device (CHF by default). Each entry
 keeps its own currency. For mixed currencies, add the requested rates in
@@ -459,8 +464,15 @@ edit the same record. If you already entered the debt separately, keep
 only one copy.
 
 Enter the annual debit rate charged on borrowing and, optionally, the annual
-credit rate earned on positive cash. Interest posted to an overdrawn account
-increases the amount owed. Add **Accrued interest** and **Interest as of**
+credit rate earned on positive cash. A salary paid into a negative account
+reduces borrowing first. Once the balance turns positive it earns credit
+interest. Expenses on an account with Lombard borrowing can take it below
+zero again. Leave **Monthly principal repayment** at zero if deposits are
+your only repayments. A nonzero amount uses other cash or investments for
+an additional repayment.
+
+Interest posted to an overdrawn account increases the amount owed.
+Add **Accrued interest** and **Interest as of**
 only for interest still owed separately. It reduces net worth immediately
 and posts once at the next interest payment. **New interest** counts only
 interest accruing on debt during the forecast.
@@ -472,10 +484,12 @@ Any remaining balance falls due in the month containing maturity. Leave
 scheduled loan payments out of **Payments** to avoid counting them twice.
 
 In **Simulations**, turn off individual items to leave them out. An account
-switch controls its cash and borrowing together. Linked investments have
-their own switches. Choose a Lombard line under **Fund living costs** and
+switch controls its cash and borrowing together. Payments on an excluded
+account use shared cash unless you turn them off too. Linked investments
+have their own switches. Choose a Lombard line under **Fund living costs** and
 leave monthly draw blank to borrow for cash shortfalls, or specify an
-amount to draw every month in the loan currency. The projection assumes
+amount to transfer to shared cash every month in the loan currency.
+An explicit payment account takes priority over this setting. The projection assumes
 the bank permits all requested draws until maturity. It does not estimate
 lending capacity, collateral requirements or margin calls.
 
@@ -483,9 +497,10 @@ Enter a simulated annual rate for any loan to test a change without editing
 the recorded terms. A market drop changes investment values. Both plans use
 the same annual return and inflation. Periods start today. Interest accrues
 monthly at the annual rate divided by twelve and posts monthly, quarterly
-or yearly. Only posted interest compounds. Positive deposits earn their
-credit rates monthly. Net withdrawals reduce those deposits proportionally.
-Surplus income and draws stay in unassigned cash earning no interest.
+or yearly. Only posted interest compounds. Account interest uses each
+month's opening balance. Positive balances earn credit interest monthly.
+Shared cash earns no interest. If it runs out, shared costs reduce
+positive account balances proportionally.
 
 Recurring expenses rise with inflation. Income and one-time expenses stay
 fixed. Investments compound monthly before sales to cover unfunded costs.

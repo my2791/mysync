@@ -1,6 +1,7 @@
 //! Monthly cash flows, investment returns and loan service in the reporting currency.
-use super::{date, refused, Date, MonthFlow, Plan, Result};
+use super::{date, refused, Date, Entry, MonthFlow, Plan, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 // Allow a few rounding steps at the scale of the amounts being compared.
 fn tolerance(amount: f64) -> f64 {
@@ -52,50 +53,82 @@ impl Terms {
 
 #[derive(Default)]
 pub(super) struct Portfolio {
-    pub cash: f64,
+    unassigned: f64,
     pub investments: f64,
-    // Remaining original deposits and their monthly rates. New income has no
-    // assigned account and earns no credit interest.
-    deposits: Vec<(f64, f64)>,
-    pub loans: Vec<Loan>,
+    pub positions: BTreeMap<String, Position>,
+}
+
+// One signed balance per account. A standalone loan is always non-positive
+// and never receives account payments or credit interest.
+#[derive(Clone)]
+pub(super) struct Position {
+    balance: f64,
+    credit_rate: Option<f64>,
+    loan: Option<Loan>,
 }
 
 #[derive(Clone)]
-pub(super) struct Loan {
-    id: String,
+struct Loan {
     terms: Terms,
-    balance: f64,
-    on_account: bool,
     accrued: f64,
     maturity: Option<Date>,
     fx: f64,
 }
 
-impl Loan {
-    pub fn new(id: &str, terms: &Terms, balance: f64, fx: f64, on_account: bool) -> Result<Self> {
-        let maturity = if terms.maturity.is_empty() { None } else { Some(date(&terms.maturity)?) };
-        Ok(Self { id: id.into(), terms: terms.clone(), balance, on_account, fx, maturity, accrued: terms.accrued * fx })
+impl Position {
+    pub fn new(entry: &Entry, value: f64, fx: f64) -> Result<Self> {
+        let account = entry.kind == "Account";
+        let loan = if let Some(terms) = &entry.loan {
+            let maturity = if terms.maturity.is_empty() { None } else { Some(date(&terms.maturity)?) };
+            Some(Loan { terms: terms.clone(), fx, maturity, accrued: terms.accrued * fx })
+        } else {
+            None
+        };
+        Ok(Self {
+            balance: if account { value } else { -value },
+            credit_rate: account.then_some(entry.credit_rate / 1200.),
+            loan,
+        })
     }
 
-    // Interest accrues monthly. Only interest posted at a payment date compounds.
-    fn service(&mut self, month: usize, end: Date, rate: f64, capitalise: bool, result: &mut Projection) -> f64 {
-        let interest = self.balance * rate / 1200.;
-        self.accrued += interest;
-        result.interest += interest;
-        let interval = match self.terms.frequency.as_str() {
+    fn principal(&self) -> f64 {
+        (-self.balance).max(0.)
+    }
+
+    fn can_borrow(&self, today: Date) -> bool {
+        self.loan.as_ref().is_some_and(|l| l.terms.lombard() && l.maturity.is_none_or(|d| d > today))
+    }
+
+    fn accrue(&mut self, rate: Option<f64>, result: &mut Projection) {
+        let principal = self.principal();
+        if let Some(loan) = &mut self.loan {
+            let interest = principal * rate.unwrap_or(loan.terms.rate) / 1200.;
+            loan.accrued += interest;
+            result.interest += interest;
+        }
+        if let Some(rate) = self.credit_rate {
+            self.balance += self.balance.max(0.) * rate;
+        }
+    }
+
+    fn service(&mut self, month: usize, end: Date, capitalise: Option<bool>, result: &mut Projection) -> f64 {
+        let principal = self.principal();
+        let Some(loan) = &mut self.loan else { return 0. };
+        let interval = match loan.terms.frequency.as_str() {
             "Quarterly" => 3,
             "Yearly" => 12,
             _ => 1,
         };
-        let mature = self.maturity.is_some_and(|d| d < end);
-        let principal = if mature { self.balance } else { self.balance.min(self.terms.repayment * self.fx) };
-        self.balance -= principal;
-        let mut payment = principal;
-        if month.is_multiple_of(interval) || self.balance == 0. {
-            let posted = std::mem::take(&mut self.accrued);
-            if capitalise && self.balance > 0. {
-                result.capitalised += posted;
-                self.balance += posted;
+        let mature = loan.maturity.is_some_and(|d| d < end);
+        let mut payment = if mature { principal } else { principal.min(loan.terms.repayment * loan.fx) };
+        self.balance += payment;
+        let account = self.credit_rate.is_some();
+        if month.is_multiple_of(interval) || mature || (!account && self.balance == 0.) {
+            let posted = std::mem::take(&mut loan.accrued);
+            if (account && !mature) || (self.balance < 0. && capitalise.unwrap_or(loan.terms.capitalise)) {
+                // Only the part that takes the account below zero increases debt.
+                result.capitalised += (posted - self.balance.max(0.)).max(0.);
+                self.balance -= posted;
             } else {
                 payment += posted;
             }
@@ -113,23 +146,36 @@ pub(super) struct Projection {
     interest: f64,
     capitalised: f64,
     debt: f64,
+    balances: BTreeMap<String, f64>,
     pub service: f64,
 }
 
 impl Portfolio {
-    pub fn deposit(&mut self, amount: f64, rate: f64) {
-        self.cash += amount;
-        if rate > 0. && amount > 0. {
-            self.deposits.push((amount, rate / 1200.));
-        }
+    pub fn cash(&self) -> f64 {
+        self.unassigned + self.positions.values().map(|p| p.balance.max(0.)).sum::<f64>()
     }
 
     pub fn debt(&self) -> f64 {
-        self.loans.iter().map(|l| l.balance + l.accrued).sum()
+        self.positions.values().map(|p| p.principal() + p.loan.as_ref().map_or(0., |l| l.accrued)).sum()
     }
 
     fn worth(&self) -> f64 {
-        self.cash + self.investments - self.debt()
+        self.cash() + self.investments - self.debt()
+    }
+
+    // Cover pooled costs from unassigned cash, then positive balances pro rata.
+    fn spend_cash(&mut self) {
+        if self.unassigned >= 0. {
+            return;
+        }
+        let available: f64 = self.positions.values().map(|p| p.balance.max(0.)).sum();
+        if available > 0. {
+            let spent = (-self.unassigned).min(available);
+            for position in self.positions.values_mut().filter(|p| p.balance > 0.) {
+                position.balance *= 1. - spent / available;
+            }
+            self.unassigned += spent;
+        }
     }
 
     pub fn project(mut self, plan: &Plan, dates: &[Date], flows: &[MonthFlow], scenario: bool) -> Projection {
@@ -137,68 +183,81 @@ impl Portfolio {
         result.points.push(self.worth());
         let spending = if scenario { plan.spending / 100. } else { 1. };
         let growth = (1. + plan.growth / 100.).powf(1. / 12.);
-        let funding = self.loans.iter().position(|l| scenario && l.terms.lombard() && l.id == plan.funding);
+        let funding = if scenario { plan.funding.as_str() } else { "" };
         for (i, flow) in flows.iter().enumerate() {
             let month = i + 1;
-            let crash = scenario && plan.shock > 0. && month == plan.shock_month.clamp(1, flows.len());
-            if crash {
+            if scenario && plan.shock > 0. && month == plan.shock_month.clamp(1, flows.len()) {
                 self.investments *= 1. - plan.shock / 100.;
             }
-            for (deposit, rate) in &mut self.deposits {
-                let interest = *deposit * *rate;
-                self.cash += interest;
-                *deposit += interest;
-            }
-            let opening = self.cash;
-            let inflation = (1. + plan.inflation / 100.).powf(i as f64 / 12.);
-            self.cash += flow.income - flow.once - flow.expense * inflation * spending;
-            if let Some(index) = funding {
-                let loan = &mut self.loans[index];
-                if loan.maturity.is_none_or(|d| d > dates[i]) {
-                    let draw = if plan.draw > 0. { plan.draw * loan.fx } else { (-self.cash).max(0.) };
-                    self.cash += draw;
-                    loan.balance += draw;
-                    result.drawn += draw;
+            let rate = |id: &str| if scenario { plan.loan_rates.get(id).copied() } else { None };
+            // Account interest uses the opening balance. Apply the month's
+            // net payments once, then post any interest due to that same account.
+            for (id, position) in &mut self.positions {
+                if position.credit_rate.is_some() {
+                    position.accrue(rate(id), &mut result);
                 }
             }
+            let inflation = (1. + plan.inflation / 100.).powf(i as f64 / 12.);
+            for (id, amounts) in &flow.by_account {
+                let net = amounts.income - amounts.once - amounts.expense * inflation * spending;
+                if let Some(position) = self.positions.get_mut(id) {
+                    let before = position.principal();
+                    position.balance += net;
+                    if position.can_borrow(dates[i]) {
+                        result.drawn += (position.principal() - before).max(0.);
+                    } else if position.balance < 0. {
+                        self.unassigned += position.balance;
+                        position.balance = 0.;
+                    }
+                } else {
+                    // Payments stay independently selectable when an account is excluded.
+                    self.unassigned += net;
+                }
+            }
+            if !funding.is_empty() && plan.draw == 0. {
+                self.spend_cash();
+            }
+            if let Some(position) = self.positions.get_mut(funding).filter(|p| p.can_borrow(dates[i])) {
+                let draw = if plan.draw > 0. {
+                    plan.draw * position.loan.as_ref().unwrap().fx
+                } else {
+                    (-self.unassigned).max(0.)
+                };
+                result.drawn += (draw - position.balance.max(0.)).max(0.);
+                self.unassigned += draw;
+                position.balance -= draw;
+            }
             self.investments *= growth;
-            for (j, loan) in self.loans.iter_mut().enumerate() {
-                let capitalise = if loan.on_account {
-                    true
-                } else if Some(j) == funding {
-                    plan.capitalise.unwrap_or(loan.terms.capitalise)
-                } else {
-                    loan.terms.capitalise
-                };
-                let rate = if scenario {
-                    plan.loan_rates.get(&loan.id).copied().unwrap_or(loan.terms.rate)
-                } else {
-                    loan.terms.rate
-                };
-                let payment = loan.service(month, dates[month], rate, capitalise, &mut result);
+            for (id, position) in &mut self.positions {
+                if position.credit_rate.is_none() {
+                    // Standalone lines accrue on draws immediately, as before.
+                    position.accrue(rate(id), &mut result);
+                }
+                let capitalise = if id == funding { plan.capitalise } else { None };
+                let payment = position.service(month, dates[month], capitalise, &mut result);
                 if i == 0 {
                     result.service += payment;
                 }
-                self.cash -= payment;
+                self.unassigned -= payment;
             }
-            // Net withdrawals reduce the interest-bearing cash proportionally.
-            if opening > 0. && self.cash < opening {
-                for (deposit, _) in &mut self.deposits {
-                    *deposit *= self.cash.max(0.) / opening;
-                }
-            }
-            if self.cash < 0. {
-                let needed = -self.cash;
+            self.spend_cash();
+            if self.unassigned < 0. {
+                let needed = -self.unassigned;
                 if needed > self.investments + tolerance(needed) {
                     result.shortfall = Some(month);
                     break;
                 }
                 self.investments = (self.investments - needed).max(0.);
-                self.cash = 0.;
+                self.unassigned = 0.;
             }
             result.points.push(self.worth());
         }
         result.debt = self.debt();
+        for (id, position) in self.positions {
+            if position.credit_rate.is_some() {
+                result.balances.insert(id, position.balance);
+            }
+        }
         result
     }
 }

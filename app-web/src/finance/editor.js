@@ -67,14 +67,30 @@ export function edit(replica, changed, base, type, row, records) {
   }
   const accounts = records.filter((r) => r.entry.kind === 'Account')
   let account
-  if (stock) {
+  if (stock || payment) {
     account = h(
       'select',
       {},
-      h('option', { value: '' }, 'None'),
+      h(
+        'option',
+        { value: '' },
+        payment
+          ? accounts.length === 1
+            ? 'Automatic · ' + accounts[0].entry.name
+            : 'Automatic · Shared cash'
+          : 'None',
+      ),
       accounts.map(({ id, entry }) => h('option', { value: id, selected: e.account === id }, entry.name)),
     )
     form.append(field('Account (optional)', account))
+    if (payment)
+      form.append(
+        h(
+          'small',
+          {},
+          'Automatic uses your only account, or shared cash if you have several. Income reduces borrowing on the selected account first.',
+        ),
+      )
   }
   let readLoan, creditRate
   if (bank || type === 'Loan') {
@@ -107,7 +123,9 @@ export function edit(replica, changed, base, type, row, records) {
       h(
         'small',
         {},
-        'Amount paid towards the borrowed sum each month, excluding interest. Enter 0 for interest-only loans.',
+        bank
+          ? 'Enter 0 if deposits are your only repayments. An extra repayment uses other cash or investments.'
+          : 'Amount paid towards the borrowed sum each month, excluding interest. Enter 0 for interest-only loans.',
       ),
       field('Maturity (optional)', maturity),
       h('small', {}, 'Do not duplicate scheduled repayments under Payments.'),
@@ -206,10 +224,10 @@ export function edit(replica, changed, base, type, row, records) {
     if (readLoan) entry.loan = readLoan()
     if (bank) entry.creditRate = +creditRate.value
     if (!rate && !e.applePay) entry.date = date.value
+    if (account) entry.account = account.value
     if (payment) entry.repeat = repeat.value
     if (stock) {
       entry.units = +units.value
-      entry.account = account.value
       if (e.symbol && name.value === label) Object.assign(entry, { name: e.name, symbol: e.symbol })
     }
     try {

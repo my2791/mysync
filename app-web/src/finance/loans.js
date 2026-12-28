@@ -30,7 +30,7 @@ export function borrowing(rows, plan, update) {
   const choose = h(
     'select',
     { 'aria-label': 'Fund living costs' },
-    h('option', { value: '' }, 'Use cash and investments'),
+    h('option', { value: '' }, 'Follow payment accounts'),
     choices.map(({ id, entry }) => h('option', { value: id, selected: id === plan.funding }, entry.name)),
   )
   function details() {
@@ -58,7 +58,11 @@ export function borrowing(rows, plan, update) {
       h('label', {}, 'Monthly draw (' + loan.currency + ')', draw),
       error,
       h('small', {}, 'This projection assumes the bank allows the requested borrowing.'),
-      h('small', {}, 'Leave blank or enter 0 to borrow only after cash runs out. Fixed draws start in month one.'),
+      h(
+        'small',
+        {},
+        'Leave blank or enter 0 to cover cash shortfalls. A fixed draw transfers money to shared cash each month. Payments assigned to an account still go through that account.',
+      ),
     )
     if (loan.kind !== 'Account')
       options.append(
@@ -83,7 +87,7 @@ export function borrowing(rows, plan, update) {
   return controls
 }
 
-export function loanResult(p, money) {
+export function loanResult(p, money, loans) {
   return h(
     '.loanSummary',
     {},
@@ -94,6 +98,9 @@ export function loanResult(p, money) {
       metric('Total drawn', money(p.drawn, 2)),
       metric('New interest', money(p.interest, 2)),
       metric('Interest added to debt', money(p.capitalised, 2)),
+      ...loans
+        .filter(({ id }) => id in p.balances)
+        .map(({ id, entry }) => metric(entry.name + ' · balance at end', money(p.balances[id], 2))),
     ),
   )
 }

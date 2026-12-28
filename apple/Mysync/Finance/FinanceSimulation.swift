@@ -56,7 +56,7 @@ struct FinanceSimulation: View {
                 finance.plan = FinancePlan(currency: currency)
             }
         }
-        Text("Turn off any item to leave it out. Accounts include their own borrowing. Linked investments have their own switches.")
+        Text("Accounts include their own borrowing. Payments on excluded accounts use shared cash unless you also turn off the payment.")
             .font(.footnote).foregroundStyle(.secondary)
         ForEach(["Income", "Expense", "Account", "Investment", "Loan"], id: \.self) { kind in
             let rows = finance.report.rows.filter { $0.entry.kind == kind }
@@ -73,7 +73,7 @@ struct FinanceSimulation: View {
                 }
             }
         }
-        Text("Both plans use the same annual return and inflation. Market drops and rate changes apply only to the simulation. Income and one-time costs stay fixed. Recurring expenses rise with inflation. Surpluses stay in cash. Unfunded costs draw on cash, then investments. No taxes, fees or currency changes are modeled.")
+        Text("Both plans use the same annual return and inflation. Market drops and rate changes apply only to the simulation. Income and one-time costs stay fixed. Recurring expenses rise with inflation. Income pays down the selected account’s borrowing before earning credit interest. Expenses can take it below zero if borrowing is enabled. No taxes, fees or currency changes are modeled.")
             .font(.footnote).foregroundStyle(.secondary)
     }
 
@@ -82,7 +82,7 @@ struct FinanceSimulation: View {
         if !choices.isEmpty {
             Section("Fund living costs") {
                 Picker("Source", selection: Binding(get: { finance.plan.funding }, set: selectLoan)) {
-                    Text("Cash and investments").tag("")
+                    Text("Follow payment accounts").tag("")
                     ForEach(choices) { row in Text(row.entry.name).tag(row.id) }
                 }
                 if let row = choices.first(where: { $0.id == finance.plan.funding }) {
@@ -104,7 +104,7 @@ struct FinanceSimulation: View {
                     if invalidDraw {
                         Text("Enter a positive draw without grouping. Using the last valid amount.").foregroundStyle(.orange)
                     }
-                    Text("Leave blank or enter 0 to borrow only after cash runs out. Fixed draws start in month one.")
+                    Text("Leave blank or enter 0 to cover cash shortfalls. A fixed draw transfers money to shared cash each month. Payments assigned to an account still go through that account.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Text("This projection assumes the bank allows the requested borrowing.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -136,6 +136,11 @@ struct FinanceSimulation: View {
             metric("Total drawn", p.drawn)
             metric("New interest", p.interest)
             metric("Interest added to debt", p.capitalised)
+            ForEach(loans) { row in
+                if let balance = p.balances[row.id] {
+                    metric(row.entry.name + " · balance at end", balance)
+                }
+            }
         }
     }
 

@@ -93,6 +93,33 @@ final class FinanceTests: XCTestCase {
         XCTAssertEqual((scenario["points"] as? [Double])?[1], 587)
     }
 
+    func testSalaryCreditsTheSelectedLombardAccount() throws {
+        let replica = try Replica(masterKey: String(repeating: "A", count: 43), records: [])
+        let account = """
+        {"kind":"Account","name":"Broker","currency":"CHF","amount":-100,"creditRate":12,
+         "loan":{"kind":"Lombard","rate":12,"frequency":"Monthly","capitalise":true,"repayment":0,"maturity":""}}
+        """
+        let bank = try replica.saveFinance(id: "", revision: "", input: account, now: 100)
+        let savings = #"{"kind":"Account","name":"Savings","currency":"CHF","amount":500}"#
+        _ = try replica.saveFinance(id: "", revision: "", input: savings, now: 101)
+        let salary = """
+        {"kind":"Income","name":"Pay","currency":"CHF","amount":201,"date":"2027-01-01","repeat":"Once","account":"\(bank)"}
+        """
+        let job = try replica.saveFinance(id: "", revision: "", input: salary, now: 102)
+        let plan = """
+        {"today":"2027-01-01","currency":"CHF","years":1,"growth":0,"inflation":0,"spending":100,"excluded":["\(job)"]}
+        """
+        let answer = try replica.financeReport(plan: plan)
+        let report = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(answer.utf8)) as? [String: Any])
+        let totals = try XCTUnwrap(report["totals"] as? [String: Any])
+        let baseline = try XCTUnwrap(totals["baseline"] as? [String: Any])
+        XCTAssertEqual(baseline["debt"] as? Double, 0)
+        let balances = try XCTUnwrap(baseline["balances"] as? [String: Double])
+        XCTAssertEqual(try XCTUnwrap(balances[bank]), 100 * pow(1.01, 11.0), accuracy: 0.000001)
+        let scenario = try XCTUnwrap(totals["scenario"] as? [String: Any])
+        XCTAssertGreaterThan(try XCTUnwrap(scenario["debt"] as? Double), 100)
+    }
+
     func testExcludingAnAccountLeavesTheBaselineIntact() throws {
         let replica = try Replica(masterKey: String(repeating: "A", count: 43), records: [])
         let input = #"{"kind":"Account","name":"Savings","currency":"CHF","amount":100}"#
