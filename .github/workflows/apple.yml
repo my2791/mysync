@@ -4,10 +4,10 @@ name: Apple
 
 on:
   pull_request:
-    paths: ['core/**', 'native/**', 'apple/**', 'scripts/build-apple.sh', 'scripts/test-file-provider.sh', 'Cargo.*', '.github/workflows/apple.yml']
+    paths: ['core/**', 'native/**', 'apple/**', 'scripts/ci_scope.py', 'scripts/build-apple.sh', 'scripts/test-file-provider.sh', 'Cargo.*', '.github/workflows/apple.yml']
   push:
     branches: [main]
-    paths: ['core/**', 'native/**', 'apple/**', 'scripts/build-apple.sh', 'scripts/test-file-provider.sh', 'Cargo.*', '.github/workflows/apple.yml']
+    paths: ['core/**', 'native/**', 'apple/**', 'scripts/ci_scope.py', 'scripts/build-apple.sh', 'scripts/test-file-provider.sh', 'Cargo.*', '.github/workflows/apple.yml']
   workflow_dispatch:
 
 permissions:
@@ -28,6 +28,12 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Select affected apps
+        id: scope
+        shell: bash
+        run: python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
       - name: Xcode version
         run: xcodebuild -version || { ls -d /Applications/Xcode*.app; exit 1; }
       - run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -42,6 +48,7 @@ jobs:
         run: sh scripts/build-apple.sh
 
       - name: Swift tests, against a real server
+        if: steps.scope.outputs.full == 'true'
         run: |
           cargo build -p mysync-server
           MYSYNC_LISTEN=127.0.0.1:3199 MYSYNC_DATA="$RUNNER_TEMP/mysync.sqlite" MYSYNC_OBJECTS="$RUNNER_TEMP/mysync-objects" MYSYNC_REGISTRATION=open target/debug/mysync &
@@ -50,10 +57,12 @@ jobs:
           (cd apple/MysyncCore && swift test)
           sh scripts/test-file-provider.sh
 
-      - name: Build the nine iOS apps for the simulator, unsigned (Mycontacts, Myvault and Myfiles with their extensions)
+      - name: Build affected iOS apps for the simulator
+        env:
+          SCHEMES: ${{ steps.scope.outputs.schemes }}
         run: |
-          # Let Xcode build SwiftTerm’s generator for macOS and the apps for the simulator.
-          for app in Mysync Myvault Mytasks Mycontacts Myrepos Myfiles Mybooks Myrecipes Myfinance; do
+          for app in $SCHEMES; do
+            echo "Building $app"
             xcodebuild build -project apple/Mysync/Mysync.xcodeproj -scheme "$app" \
               -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
           done

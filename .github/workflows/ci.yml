@@ -25,26 +25,40 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Select affected apps
+        id: scope
+        shell: bash
+        run: python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
+      - name: Test app selection
+        run: python3 -B scripts/test_ci_scope.py
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown && rustup default stable
+        if: steps.scope.outputs.browser != ''
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.scope.outputs.browser != ''
         with:
           cache-bin: true
       - uses: actions/setup-node@v7
+        if: steps.scope.outputs.browser != ''
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: app-web/package-lock.json
 
       - name: Format and lint
+        if: steps.scope.outputs.full == 'true'
         run: |
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo clippy -p mysync-core --target wasm32-unknown-unknown -- -D warnings
 
       - name: Core and server tests
+        if: steps.scope.outputs.full == 'true'
         run: cargo test
 
       - name: Build the web app
+        if: steps.scope.outputs.browser != ''
         run: |
           wasm-bindgen --version 2>/dev/null | grep -q "$WASM_BINDGEN_VERSION" \
             || cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
@@ -52,22 +66,21 @@ jobs:
           sh scripts/build-web.sh
 
       - name: Web app unit tests
+        if: steps.scope.outputs.browser != ''
         run: |
           (cd app-web && npm test)
           node app-web/test/files-large.mjs
 
       - name: End-to-end test in a browser
+        env:
+          BROWSER_TESTS: ${{ steps.scope.outputs.browser }}
+          MYSYNC_BIN: target/release/mysync
+        if: steps.scope.outputs.browser != ''
         run: |
           cargo build --release -p mysync-server
           sh scripts/ci-apt-prep.sh
           (cd app-web && npx playwright install --with-deps chromium)
-          MYSYNC_BIN=target/release/mysync node app-web/test/e2e.mjs
-          MYSYNC_BIN=target/release/mysync node app-web/test/vault-e2e.mjs
-          MYSYNC_BIN=target/release/mysync node app-web/test/tasks-e2e.mjs
-          MYSYNC_BIN=target/release/mysync node app-web/test/contacts-e2e.mjs
-          MYSYNC_BIN=target/release/mysync node app-web/test/books-e2e.mjs
-          MYSYNC_BIN=target/release/mysync node app-web/test/recipes-e2e.mjs
-          MYSYNC_BIN=target/release/mysync node app-web/test/repos-e2e.mjs
-          MYSYNC_BIN=target/release/mysync node app-web/test/finance-e2e.mjs
-          MYSYNC_BIN=target/release/mysync node app-web/test/files-e2e.mjs
-          MYSYNC_BIN=target/release/mysync node app-web/test/account-e2e.mjs
+          for test in $BROWSER_TESTS; do
+            echo "Running $test"
+            node "app-web/test/$test"
+          done
