@@ -36,6 +36,32 @@ final class FinanceTests: XCTestCase {
         XCTAssertEqual((report["totals"] as? [String: Any])?["expenses"] as? Double, 0)
     }
 
+    func testHistoryAndSimulationEvent() throws {
+        let replica = try Replica(masterKey: String(repeating: "A", count: 43), records: [])
+        let income = #"{"kind":"Income","name":"Pay","currency":"CHF","amount":12000,"repeat":"Yearly"}"#
+        let id = try replica.saveFinance(id: "", revision: "", input: income, now: 100)
+        let actual = """
+        {"kind":"History","name":"","currency":"CHF","amount":10800,"paymentId":"\(id)","date":"2026-03-01"}
+        """
+        _ = try replica.saveFinance(id: "", revision: "", input: actual, now: 101)
+        let event = #"{"kind":"Expense","name":"Trip","currency":"CHF","amount":500,"repeat":"Once","date":"2027-03-01"}"#
+        _ = try replica.saveFinance(id: "", revision: "", input: event, now: 102)
+        let plan = """
+        {"today":"2027-01-01","currency":"CHF","years":1,"growth":0,"inflation":0,"spending":100,"excluded":[],"basis":"Average"}
+        """
+        let answer = try replica.financeReport(plan: plan)
+        let report = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(answer.utf8)) as? [String: Any])
+        let rows = try XCTUnwrap(report["rows"] as? [[String: Any]])
+        let history = try XCTUnwrap(rows.first { ($0["id"] as? String) == id }?["history"] as? [String: Any])
+        XCTAssertEqual(history["average"] as? Double, 10800)
+        XCTAssertEqual(history["monthly"] as? Double, 1000)
+        let totals = try XCTUnwrap(report["totals"] as? [String: Any])
+        let baseline = try XCTUnwrap(totals["baseline"] as? [String: Any])
+        let scenario = try XCTUnwrap(totals["scenario"] as? [String: Any])
+        XCTAssertEqual((baseline["points"] as? [Double])?.last, 12000)
+        XCTAssertEqual((scenario["points"] as? [Double])?.last, 10300)
+    }
+
     func testLombardLoanInSwiftReport() throws {
         let replica = try Replica(masterKey: String(repeating: "A", count: 43), records: [])
         let fund = #"{"kind":"Investment","name":"VT","currency":"CHF","amount":100,"units":10,"date":"2026-12-30"}"#
@@ -103,7 +129,7 @@ final class FinanceTests: XCTestCase {
         let savings = #"{"kind":"Account","name":"Savings","currency":"CHF","amount":500}"#
         _ = try replica.saveFinance(id: "", revision: "", input: savings, now: 101)
         let salary = """
-        {"kind":"Income","name":"Pay","currency":"CHF","amount":201,"date":"2027-01-01","repeat":"Once","account":"\(bank)"}
+        {"kind":"Income","name":"Pay","currency":"CHF","amount":201,"repeat":"Monthly","account":"\(bank)"}
         """
         let job = try replica.saveFinance(id: "", revision: "", input: salary, now: 102)
         let plan = """
@@ -115,7 +141,8 @@ final class FinanceTests: XCTestCase {
         let baseline = try XCTUnwrap(totals["baseline"] as? [String: Any])
         XCTAssertEqual(baseline["debt"] as? Double, 0)
         let balances = try XCTUnwrap(baseline["balances"] as? [String: Double])
-        XCTAssertEqual(try XCTUnwrap(balances[bank]), 100 * pow(1.01, 11.0), accuracy: 0.000001)
+        let expected = (0..<11).reduce(100.0) { balance, _ in balance * 1.01 + 201 }
+        XCTAssertEqual(try XCTUnwrap(balances[bank]), expected, accuracy: 0.000001)
         let scenario = try XCTUnwrap(totals["scenario"] as? [String: Any])
         XCTAssertGreaterThan(try XCTUnwrap(scenario["debt"] as? Double), 100)
     }

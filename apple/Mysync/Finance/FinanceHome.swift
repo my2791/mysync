@@ -38,7 +38,7 @@ struct FinanceHome: View {
     private var report: FinanceReport { finance.report }
     private var currency: String { finance.plan.currency }
     private var payments: [FinanceRow] {
-        report.rows.filter { $0.entry.payment }.sorted { ($0.next ?? "z") < ($1.next ?? "z") }
+        report.rows.filter { $0.entry.periodic }
     }
 
     private var purchases: [FinanceRow] {
@@ -172,15 +172,15 @@ struct FinanceHome: View {
                 Button("Run a simulation") { path = [.simulations] }
             case .payments:
                 if let totals = report.totals {
-                    Section("Next month") {
+                    Section("Monthly plan") {
                         balance("Income", totals.income)
                         balance("Expenses", totals.expenses)
                         balance("Net cash flow", totals.income - totals.expenses)
                     }
                 }
-                Section("Planned payments") { ForEach(payments) { row in record(row) } }
+                Section("Periodic payments") { ForEach(payments) { row in record(row) } }
                 add("Expense", "Add payment")
-                Text("Schedules affect forecasts only. Update balances separately.").font(.footnote).foregroundStyle(.secondary)
+                Text("Open a payment to record history. Add one-time events in Simulations.").font(.footnote).foregroundStyle(.secondary)
                 Section("Apple Pay purchases") {
                     DisclosureGroup("Set up iPhone imports") {
                         Text("In Shortcuts on iOS 17 or later, create a Transaction automation for your card. Choose Run Immediately and add Log Apple Pay Purchase.")
@@ -188,10 +188,12 @@ struct FinanceHome: View {
                         Text("Add Show Notification with the action result to see if a possible duplicate was skipped.")
                     }.font(.subheadline)
                     ForEach(purchases) { row in record(row) }
-                    Text("Purchase history leaves balances and forecasts unchanged.").font(.footnote).foregroundStyle(.secondary)
+                    Text("Open a purchase to assign it to an expense or change its label.").font(.footnote).foregroundStyle(.secondary)
                 }
             case .simulations:
-                if let totals = report.totals { FinanceSimulation(finance: finance, totals: totals) }
+                events
+                ForEach(report.eventIssues, id: \.self) { issue in Text(issue).foregroundStyle(.orange) }
+                if report.eventIssues.isEmpty, let totals = report.totals { FinanceSimulation(finance: finance, totals: totals) }
             }
         }
         .navigationTitle(page.rawValue)
@@ -208,6 +210,28 @@ struct FinanceHome: View {
                     Label("Add", systemImage: "plus")
                 }
             }
+        }
+    }
+
+    private var events: some View {
+        let items = report.rows.filter { $0.entry.event }.sorted { $0.entry.date < $1.entry.date }
+        let today = FinancePlan.calendarDay.string(from: Date())
+        return Section("One-time events") {
+            add("Event", "Add event")
+            ForEach(items) { row in
+                HStack {
+                    record(row)
+                    Toggle("Include " + row.entry.name, isOn: Binding(
+                        get: { !finance.plan.excluded.contains(row.id) },
+                        set: { enabled in
+                            if enabled { finance.plan.excluded.remove(row.id) }
+                            else { finance.plan.excluded.insert(row.id) }
+                        }
+                    )).labelsHidden().disabled(row.entry.date < today)
+                }
+            }
+            Text("Only included in the simulation. Past events and events outside the selected years have no effect.")
+                .font(.footnote).foregroundStyle(.secondary)
         }
     }
 
@@ -233,13 +257,13 @@ struct FinanceHome: View {
                     allocation(t)
                 }
                 if report.rows.contains(where: { $0.entry.loan != nil }) { debtSummary(t) }
-                balance("Next month’s cash flow", t.income - t.expenses)
+                balance("Planned monthly cash flow", t.income - t.expenses)
             }
             Button { path = [.simulations] } label: {
                 Label("Run a simulation", systemImage: "slider.horizontal.3").font(.headline)
             }
-            Section("Upcoming payments") {
-                ForEach(payments.filter { $0.next != nil }.prefix(4)) { row in record(row) }
+            Section("Periodic payments") {
+                ForEach(payments.prefix(4)) { row in record(row) }
                 add("Expense", "Add payment")
             }
         }
@@ -286,15 +310,27 @@ struct FinanceHome: View {
                         Label(purchase.details, systemImage: "creditcard.fill").font(.caption).foregroundStyle(Color.mysync)
                         Text(purchase.date.formatted(date: .abbreviated, time: .shortened))
                             .font(.caption).foregroundStyle(.secondary)
-                    } else if e.payment {
-                        Text("\(e.kind) · \(e.frequency) · \(row.next ?? "Past")")
+                    } else if let history = row.history {
+                        Text("\(e.kind) · \(e.frequency) · \(history.monthly.formatted(.currency(code: e.currency))) / month")
                             .font(.caption).foregroundStyle(.secondary)
+                        if let average = history.average {
+                            Text("\(e.frequency) average · \(average.formatted(.currency(code: e.currency)))")
+                                .font(.caption).foregroundStyle(Color.mysync)
+                        } else {
+                            Text("No completed history").font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else if e.event {
+                        Text(e.kind + " · " + e.date).font(.caption).foregroundStyle(.secondary)
                     } else if let loan = e.loan {
                         Text("\(loan.kind) · \(loan.rate.formatted())% · \(loan.frequency)")
                             .font(.caption).foregroundStyle(.secondary)
                     } else if e.kind == "Investment" {
                         let units = "\(financeNumberText(e.units)) × \(e.currency) \(financeNumberText(e.amount))"
                         Text(e.symbol.isEmpty ? units : "\(e.symbol) · \(units)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let id = e.paymentId {
+                        Text(report.rows.first(where: { $0.id == id })?.entry.name ?? "Missing payment")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     if !e.account.isEmpty {
                         Text(finance.report.rows.first(where: { $0.id == e.account })?.entry.name ?? "Missing account")

@@ -74,6 +74,7 @@ struct FinanceEditor: View {
     }
 
     private var title: String {
+        if row.entry.event { return row.id.isEmpty ? "Add event" : "Edit event" }
         let kind = rate ? "exchange rate" : row.entry.payment ? "payment" : row.entry.kind.lowercased()
         return (row.id.isEmpty ? "Add " : "Edit ") + kind
     }
@@ -88,6 +89,21 @@ struct FinanceEditor: View {
                         LabeledContent("Purchased", value: purchase.date.formatted(date: .abbreviated, time: .shortened))
                         if !purchase.card.isEmpty { LabeledContent("Card", value: purchase.card) }
                         TextField("Label", text: $purchaseLabel)
+                        paymentPicker
+                        if row.entry.paymentId != nil && row.entry.name != "Apple Pay purchase" {
+                            Toggle("Remember this merchant", isOn: Binding(
+                                get: { row.entry.applePay?.remember ?? false },
+                                set: { row.entry.applePay?.remember = $0 }
+                            ))
+                        }
+                        hint("Choose an expense in the same currency. Remembering the merchant assigns future purchases in that currency.")
+                    }
+                } else if row.entry.kind == "History" {
+                    Section {
+                        paymentPicker
+                        DatePicker("Date", selection: $start, in: ...Date(), displayedComponents: .date)
+                        decimal("Amount (" + row.entry.currency + ")", $amount)
+                        TextField("Description (optional)", text: $row.entry.name)
                     }
                 } else {
                     Section {
@@ -121,10 +137,11 @@ struct FinanceEditor: View {
                                 Button(stock ? "Set price date" : "Set balance date") { hasDate = true }
                             }
                         }
-                        if row.entry.payment {
-                            DatePicker("First date", selection: $start, displayedComponents: .date)
+                        if row.entry.event {
+                            DatePicker("Event date", selection: $start, displayedComponents: .date)
+                        } else if row.entry.periodic {
                             Picker("Frequency", selection: $row.entry.frequency) {
-                                ForEach(["Once", "Weekly", "Monthly", "Quarterly", "Yearly"], id: \.self) { Text($0) }
+                                ForEach(["Weekly", "Monthly", "Quarterly", "Yearly"], id: \.self) { Text($0) }
                             }
                         }
                     }
@@ -162,6 +179,9 @@ struct FinanceEditor: View {
                         Text("Frankfurter receives the currency pair.")
                     }
                 }
+                if row.entry.periodic && !row.id.isEmpty {
+                    PaymentHistory(finance: finance, row: row, amount: $amount)
+                }
                 if !message.isEmpty { Text(message) }
                 if !row.id.isEmpty {
                     Button("Delete", role: .destructive) { confirm = true }
@@ -179,6 +199,23 @@ struct FinanceEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(busy || (row.entry.snapshot && !hasDate)) }
             }
+        }
+    }
+
+    private var paymentPicker: some View {
+        let purchase = row.entry.applePay != nil
+        let choices = finance.report.rows.filter {
+            $0.entry.periodic && $0.entry.currency == row.entry.currency && (!purchase || $0.entry.kind == "Expense")
+        }
+        return Picker(purchase ? "Assign to expense" : "Payment", selection: Binding(
+            get: { row.entry.paymentId ?? "" },
+            set: { value in
+                row.entry.paymentId = value.isEmpty ? nil : value
+                if value.isEmpty { row.entry.applePay?.remember = false }
+            }
+        )) {
+            if purchase { Text("Unassigned").tag("") }
+            ForEach(choices) { item in Text(item.entry.name).tag(item.id) }
         }
     }
 
@@ -275,7 +312,7 @@ struct FinanceEditor: View {
             }
         }
         if rate { row.entry.name = row.entry.currency }
-        if row.entry.payment || row.entry.snapshot { row.entry.date = FinancePlan.calendarDay.string(from: start) }
+        if row.entry.event || row.entry.kind == "History" || row.entry.snapshot { row.entry.date = FinancePlan.calendarDay.string(from: start) }
         persist()
     }
 

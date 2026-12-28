@@ -161,3 +161,20 @@
 .financeDialog .check input { width:18px; height:18px; padding:0; accent-color:var(--accent); }
 .financeDialog small { color:var(--muted); font-size:13px; }
 .tile[data-kind=Loan] { background:#faf0e2; color:#946636; }
+.paymentHistory { border-top:1px solid var(--line); padding-top:16px; display:grid; gap:10px; min-width:0; }
+.paymentHistory button.text { background:transparent; color:var(--accent); border:none; padding:4px 0; text-align:left; }
+.historyAverage { padding:12px; background:var(--wash); color:var(--accent); border-radius:10px; }
+.historyAverage strong { display:block; font-size:21px; margin:4px 0; }
+.historyAverage span { font-size:13px; }
+.historyBar { display:grid; grid-template-columns:auto 1fr auto; align-items:center; gap:10px; font-size:12px; }
+.historyBar .track { height:8px; border-radius:4px; background:var(--wash); position:relative; }
+.historyBar i { display:block; height:100%; border-radius:4px; background:var(--accent); }
+.historyBar b { position:absolute; top:-2px; height:12px; width:2px; background:#cf893b; }
+.financeDialog .historyRow { display:flex; align-items:center; justify-content:space-between; gap:12px; text-align:left; border:none; border-top:1px solid var(--line); background:transparent; padding:10px 0; border-radius:0; overflow-wrap:anywhere; }
+.historyRow small { display:block; }
+.finance .eventRow { display:flex; align-items:center; gap:12px; }
+.finance .eventRow + .eventRow { border-top:1px solid var(--line); }
+.eventRow input { width:18px; height:18px; flex:none; accent-color:var(--accent); }
+.finance .eventRow .record { padding:12px 0; }
+.finance .basis { display:grid; gap:6px; margin:14px 0; }
+.financeDialog .paymentForm > .lineup:last-child { position:sticky; bottom:-24px; padding:12px 0; background:var(--paper); border-top:1px solid var(--line); }

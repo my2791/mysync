@@ -7,11 +7,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use time::{Date, Duration, Month};
 
 mod loans;
+mod payments;
 use loans::{Portfolio, Position, Terms};
 
 const KIND: &str = "finance";
 // Older clients must skip historical purchases instead of treating them as scheduled flows.
 const PURCHASE: &str = "finance-purchase";
+const PERIODIC: &str = "finance-periodic";
+const EVENT: &str = "finance-event";
+const HISTORY: &str = "finance-history";
+
+fn finance_kind(kind: &str) -> bool {
+    matches!(kind, KIND | PURCHASE | PERIODIC | EVENT | HISTORY)
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 struct ApplePay {
@@ -22,6 +30,8 @@ struct ApplePay {
     label: String,
     #[serde(default)]
     reference: String,
+    #[serde(default)]
+    remember: bool,
 }
 
 fn normalized(text: &str) -> String {
@@ -42,7 +52,9 @@ struct Entry {
     credit_rate: f64,
     #[serde(default, alias = "paymentAccount")]
     account: String,
-    // Payment start date or the day a balance or unit price was captured.
+    #[serde(default, rename = "paymentId", skip_serializing_if = "String::is_empty")]
+    payment_id: String,
+    // Snapshot, history or event date. Legacy start dates are retained for older clients.
     #[serde(default)]
     date: String,
     #[serde(default)]
@@ -84,9 +96,19 @@ impl Entry {
     fn storage_kind(&self) -> &'static str {
         if self.apple_pay.is_some() {
             PURCHASE
+        } else if self.kind == "History" {
+            HISTORY
+        } else if self.event() {
+            EVENT
+        } else if self.periodic() && self.date.is_empty() {
+            PERIODIC
         } else {
             KIND
         }
+    }
+
+    fn accepts_storage(&self, kind: &str) -> bool {
+        self.storage_kind() == kind || (kind == KIND && self.event())
     }
 
     fn duplicate(&self, other: &Self) -> bool {
@@ -105,7 +127,7 @@ impl Entry {
         if self.currency.len() != 3 || !self.currency.bytes().all(|c| c.is_ascii_uppercase()) {
             return Err(refused("Use a three-letter currency code."));
         }
-        if self.name.trim().is_empty() || self.name.len() > 300 {
+        if (self.name.trim().is_empty() && self.kind != "History") || self.name.len() > 300 {
             return Err(refused("Enter a short name."));
         }
         if self.kind == "Account" {
@@ -122,7 +144,9 @@ impl Entry {
                 terms.validate()?;
             }
         } else {
-            if !(0.0..=1e15).contains(&self.amount) || (self.kind != "Loan" && self.amount < 1e-15) {
+            if !(0.0..=1e15).contains(&self.amount)
+                || (!self.periodic() && !matches!(self.kind.as_str(), "Loan" | "History") && self.amount < 1e-15)
+            {
                 return Err(refused("Enter a positive amount."));
             }
             if self.kind != "Loan" && self.loan.is_some() {
@@ -155,8 +179,16 @@ impl Entry {
                 }
             }
             "Rate" if self.currency != "CHF" => (),
-            "Income" | "Expense" => {
+            "History" => {
                 date(&self.date)?;
+                if self.payment_id.is_empty() {
+                    return Err(refused("Select a payment for this history entry."));
+                }
+            }
+            "Income" | "Expense" => {
+                if self.event() || !self.date.is_empty() {
+                    date(&self.date)?;
+                }
                 if !matches!(self.repeat.as_str(), "Once" | "Weekly" | "Monthly" | "Quarterly" | "Yearly") {
                     return Err(refused("Choose a payment schedule."));
                 }
@@ -164,27 +196,6 @@ impl Entry {
             _ => return Err(refused("Check the entry type and currency.")),
         }
         Ok(())
-    }
-
-    fn occurrences(&self, today: Date, until: Date) -> Result<Vec<Date>> {
-        let start = date(&self.date)?;
-        let mut due = start;
-        let mut dates = Vec::new();
-        let mut i = 0;
-        while due < until {
-            if due >= today {
-                dates.push(due);
-            }
-            i += 1;
-            due = match self.repeat.as_str() {
-                "Weekly" => due + Duration::weeks(1),
-                "Monthly" => shifted(start, i),
-                "Quarterly" => shifted(start, 3 * i),
-                "Yearly" => shifted(start, 12 * i),
-                _ => break,
-            }
-        }
-        Ok(dates)
     }
 }
 
@@ -197,6 +208,8 @@ struct Plan {
     inflation: f64,
     spending: f64,
     excluded: BTreeSet<String>,
+    #[serde(default)]
+    basis: String,
     #[serde(default)]
     funding: String,
     #[serde(default)]
@@ -216,6 +229,19 @@ struct MonthFlow {
     by_account: BTreeMap<String, CashFlow>,
 }
 
+impl MonthFlow {
+    fn add(&mut self, e: &Entry, account: &str, value: f64) {
+        let target = self.by_account.entry(account.to_owned()).or_default();
+        for amounts in [&mut self.total, target] {
+            match e.kind.as_str() {
+                "Income" => amounts.income += value,
+                _ if e.event() => amounts.once += value,
+                _ => amounts.expense += value,
+            }
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 struct CashFlow {
     income: f64,
@@ -232,10 +258,7 @@ fn revision(content: &crate::Content) -> String {
 impl Replica {
     // Reject stale forms, including a deletion while the form was open.
     fn check_finance(&self, id: &str, expected: &str) -> Result<String> {
-        if let Some(i) = self
-            .get(id)
-            .filter(|i| matches!(i.content.kind.as_str(), KIND | PURCHASE) && revision(&i.content) == expected)
-        {
+        if let Some(i) = self.get(id).filter(|i| finance_kind(&i.content.kind) && revision(&i.content) == expected) {
             Ok(i.content.kind)
         } else {
             Err(refused("This record changed. Close and reopen it before trying again."))
@@ -244,8 +267,12 @@ impl Replica {
 
     /// An empty ID on return means a duplicate purchase was skipped.
     pub fn save_finance(&mut self, id: &str, expected: &str, input: &str, now: i64) -> Result<String> {
-        let entry: Entry = serde_json::from_str(input).map_err(|_| refused("Check the values."))?;
+        let mut entry: Entry = serde_json::from_str(input).map_err(|_| refused("Check the values."))?;
         entry.validate()?;
+        if id.is_empty() {
+            self.assign_purchase(&mut entry);
+        }
+        self.check_links(id, &entry)?;
         if !entry.account.is_empty()
             && !self.get(&entry.account).is_some_and(|i| {
                 i.content.kind == KIND && i.content.fields.get("entry").is_some_and(|e| e["kind"] == "Account")
@@ -277,7 +304,7 @@ impl Replica {
             }
             self.create(entry.storage_kind(), fields, now)
         } else {
-            if self.check_finance(id, expected)? != entry.storage_kind() {
+            if !entry.accepts_storage(&self.check_finance(id, expected)?) {
                 return Err(refused("Cannot change the record source."));
             }
             self.update(id, fields, now)?;
@@ -287,8 +314,12 @@ impl Replica {
 
     pub fn delete_finance(&mut self, id: &str, expected: &str, now: i64) -> Result<()> {
         self.check_finance(id, expected)?;
+        if self.has_history(id) {
+            return Err(refused("Remove or reassign this payment’s history before deleting it."));
+        }
         if self.live_items().any(|(_, c, _)| {
-            c.kind == KIND && c.fields.get("entry").is_some_and(|e| e["account"] == id || e["paymentAccount"] == id)
+            finance_kind(&c.kind)
+                && c.fields.get("entry").is_some_and(|e| e["account"] == id || e["paymentAccount"] == id)
         }) {
             return Err(refused("Unlink the investments and payments in this account first."));
         }
@@ -318,21 +349,28 @@ impl Replica {
         let mut rates = BTreeMap::from([("CHF".to_string(), 1.)]);
         let mut entries = vec![];
         let mut issues = BTreeSet::new();
-        for (id, content, _) in self.live_items().filter(|(_, c, _)| matches!(c.kind.as_str(), KIND | PURCHASE)) {
+        let mut event_issues = BTreeSet::new();
+        for (id, content, _) in self.live_items().filter(|(_, c, _)| finance_kind(&c.kind)) {
             let entry: Entry = serde_json::from_value(content.fields.get("entry").cloned().unwrap_or_default())
                 .map_err(|_| refused("Unknown finance record."))?;
             entry.validate()?;
             let conflict = content.conflict_of.as_ref().is_some_and(|original| self.get(original).is_some());
-            if entry.storage_kind() != content.kind {
+            if !entry.accepts_storage(&content.kind) {
                 return Err(refused("Unknown finance record source."));
             }
-            if conflict && entry.apple_pay.is_none() {
+            if conflict && !entry.actual() && !entry.event() {
                 issues.insert("Resolve conflict copies before using totals.".to_string());
             }
             if entry.kind == "Rate" && rates.insert(entry.currency.clone(), entry.amount).is_some() {
                 issues.insert(format!("Remove duplicate {} rates.", entry.currency));
             }
             entries.push((id, revision(content), conflict, entry));
+        }
+        let mut actuals: BTreeMap<&str, Vec<&Entry>> = BTreeMap::new();
+        for (_, _, conflict, e) in &entries {
+            if e.actual() && !conflict && !e.payment_id.is_empty() {
+                actuals.entry(&e.payment_id).or_default().push(e);
+            }
         }
         let accounts: BTreeSet<_> =
             entries.iter().filter(|(_, _, _, e)| e.kind == "Account").map(|(id, ..)| *id).collect();
@@ -341,29 +379,43 @@ impl Replica {
         });
         let mut liquidity = 0.;
         let mut rows = vec![];
-        for (id, revision, conflict, e) in entries {
+        for &(id, ref revision, conflict, ref e) in &entries {
             let included = !plan.excluded.contains(id);
-            let mut next = None;
+            let event = if e.event() {
+                let d = date(&e.date)?;
+                (included && d >= today && d < dates[months as usize]).then(|| dates.partition_point(|v| *v <= d) - 1)
+            } else {
+                None
+            };
+            let history = if e.periodic() {
+                Some(e.history(today, actuals.get(id).map(Vec::as_slice).unwrap_or_default(), &plan.basis)?)
+            } else {
+                None
+            };
+            let problems = if e.event() { &mut event_issues } else { &mut issues };
+            if event.is_some() && conflict {
+                problems.insert("Resolve conflicting events before using the simulation.".to_owned());
+            }
             let mut fx = 1.;
-            if e.apple_pay.is_none() && e.kind != "Rate" && e.currency != plan.currency {
+            if !e.actual() && (!e.event() || event.is_some()) && e.kind != "Rate" && e.currency != plan.currency {
                 for code in [&e.currency, &plan.currency] {
                     if !rates.contains_key(code) {
-                        issues.insert(format!("Add a {code} exchange rate."));
+                        problems.insert(format!("Add a {code} exchange rate."));
                     }
                 }
                 fx = rates.get(&e.currency).unwrap_or(&1.) / rates.get(&plan.currency).unwrap_or(&1.);
             }
             let mut value = e.amount * fx;
-            if !e.account.is_empty() && !accounts.contains(e.account.as_str()) {
-                issues.insert(format!("Check the missing account for {}.", e.name));
+            if (!e.event() || event.is_some()) && !e.account.is_empty() && !accounts.contains(e.account.as_str()) {
+                problems.insert(format!("Check the missing account for {}.", e.name));
             }
             match e.kind.as_str() {
-                "Rate" | "Purchase" => (),
+                "Rate" | "Purchase" | "History" => (),
                 "Account" | "Loan" => {
                     if e.kind == "Account" {
                         liquidity += value;
                     }
-                    let position = Position::new(&e, value, fx)?;
+                    let position = Position::new(e, value, fx)?;
                     if included {
                         scenario.positions.insert(id.into(), position.clone());
                     }
@@ -377,9 +429,6 @@ impl Replica {
                     }
                 }
                 _ => {
-                    let until = dates[months as usize];
-                    let due = e.occurrences(today, until)?;
-                    next = due.first().copied().or_else(|| date(&e.date).ok().filter(|d| *d >= until));
                     // Resolve automatic payments before exclusions so toggling an
                     // account cannot silently redirect a salary to a different bank.
                     let account = if e.account.is_empty() && accounts.len() == 1 {
@@ -393,27 +442,21 @@ impl Replica {
                         && e.kind == "Expense"
                         && e.account.is_empty()
                         && (plan.funding != account || plan.draw > 0.);
-                    for d in due {
-                        let i = dates.partition_point(|v| *v <= d) - 1;
-                        let apply = |f: &mut MonthFlow, account: &str| {
-                            let target = f.by_account.entry(account.to_owned()).or_default();
-                            for amounts in [&mut f.total, target] {
-                                match e.kind.as_str() {
-                                    "Income" => amounts.income += value,
-                                    _ if e.repeat == "Once" => amounts.once += value,
-                                    _ => amounts.expense += value,
-                                }
+                    let target = if pooled { "" } else { account };
+                    if let Some(stats) = &history {
+                        for (base, simulation) in flows.iter_mut().zip(&mut selected) {
+                            base.add(e, account, stats.monthly * fx);
+                            if included {
+                                simulation.add(e, target, stats.simulated * fx);
                             }
-                        };
-                        apply(&mut flows[i], account);
-                        if included {
-                            apply(&mut selected[i], if pooled { "" } else { account });
                         }
+                    } else if let Some(i) = event {
+                        selected[i].add(e, target, value);
                     }
                 }
             }
             rows.push(json!({"id": id, "revision": revision, "conflict": conflict,
-                "entry":e,"next":next.map(|d|d.to_string()),"value":value}));
+                "entry":e,"history":history,"value":value}));
         }
         let cash = baseline.cash();
         let stocks = baseline.investments;
@@ -425,7 +468,7 @@ impl Replica {
                 "income":f.income,"expenses":f.expense+f.once+current.service,
                 "baseline":current,"scenario":scenario.project(&plan, &dates, &selected, true)})
         });
-        Ok(json!({"rows":rows,"issues":issues,"totals":totals}).to_string())
+        Ok(json!({"rows":rows,"issues":issues,"eventIssues":event_issues,"totals":totals}).to_string())
     }
 }
 
@@ -566,6 +609,124 @@ mod tests {
     }
 
     #[test]
+    fn periodic_amounts_are_monthly_and_events_only_change_the_scenario() {
+        let mut r = Replica::new([1; 32]);
+        add(&mut r, json!({"kind":"Income","name":"Salary","amount":2000,"currency":"CHF","repeat":"Monthly"}));
+        for (repeat, amount) in [("Yearly", 1200), ("Quarterly", 300), ("Weekly", 120)] {
+            add(&mut r, json!({"kind":"Expense","name":"Bill","amount":amount,"currency":"CHF","repeat":repeat}));
+        }
+        let event = add(
+            &mut r,
+            json!({"kind":"Expense","name":"Trip","amount":500,"currency":"CHF","repeat":"Once","date":"2028-02-29"}),
+        );
+        add(
+            &mut r,
+            json!({"kind":"Income","name":"Bonus","amount":100,"currency":"CHF","repeat":"Once","date":"2028-02-29"}),
+        );
+        add(
+            &mut r,
+            json!({"kind":"Income","name":"Past","amount":999,"currency":"EUR","repeat":"Once","date":"2027-02-28"}),
+        );
+        let t = simulate(&r, json!({}));
+        assert_eq!(t["expenses"], 720.);
+        assert_eq!(t["baseline"]["points"][12], 15360.);
+        assert_eq!(t["scenario"]["points"][1], 1280.);
+        assert_eq!(t["scenario"]["points"][2], 2160.);
+        assert_eq!(t["scenario"]["points"][12], 14960.);
+        assert_eq!(simulate(&r, json!({"excluded":[event]}))["scenario"]["points"][12], 15460.);
+    }
+
+    #[test]
+    fn legacy_dates_and_event_rate_gaps_do_not_block_the_monthly_plan() {
+        let mut r = Replica::new([1; 32]);
+        let old =
+            json!({"kind":"Income","name":"Pay","currency":"CHF","amount":500,"date":"2029-01-01","repeat":"Monthly"});
+        let id = r.create(KIND, [("entry".to_string(), old)].into_iter().collect(), 123).unwrap();
+        let event =
+            json!({"kind":"Expense","name":"Trip","currency":"EUR","amount":200,"date":"2028-03-01","repeat":"Once"});
+        let trip = r.create(KIND, [("entry".to_string(), event)].into_iter().collect(), 123).unwrap();
+        let data = report(&r, vec![]);
+        assert_eq!(data["totals"]["income"], 500.);
+        assert_eq!(data["eventIssues"], json!(["Add a EUR exchange rate."]));
+        assert_eq!(report(&r, vec![trip.clone()])["eventIssues"], json!([]));
+        for row in data["rows"].as_array().unwrap() {
+            let key = row["id"].as_str().unwrap();
+            assert!(key == id || key == trip);
+            let mut edited = row["entry"].clone();
+            edited["currency"] = json!("CHF");
+            r.save_finance(key, row["revision"].as_str().unwrap(), &edited.to_string(), 456).unwrap();
+        }
+        let t = simulate(&r, json!({}));
+        assert_eq!(t["baseline"]["points"][12], 6000.);
+        assert_eq!(t["scenario"]["points"][12], 5800.);
+    }
+
+    #[test]
+    fn history_groups_periods_including_explicit_zero_but_skips_gaps_and_current_period() {
+        let mut r = Replica::new([1; 32]);
+        let id = add(&mut r, json!({"kind":"Income","name":"Pay","currency":"CHF","amount":75,"repeat":"Monthly"}));
+        for (date, amount) in [("2027-09-10", 40), ("2027-09-12", 60), ("2027-12-15", 0), ("2028-01-03", 900)] {
+            add(
+                &mut r,
+                json!({"kind":"History","paymentId":id,"name":"","currency":"CHF","amount":amount,"date":date}),
+            );
+        }
+        let data = report(&r, vec![]);
+        let row = data["rows"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
+        let stats = &row["history"];
+        assert_eq!(stats["periods"][0]["complete"], false);
+        assert_eq!(stats["periods"][2]["amount"], 100.);
+        assert_eq!(stats["average"], 50.);
+        assert!(stats["last12"].is_null());
+        assert_eq!(data["totals"]["income"], 75.);
+        assert_eq!(simulate(&r, json!({"basis":"Average"}))["scenario"]["points"][12], 600.);
+        assert_eq!(simulate(&r, json!({"basis":"Last12"}))["scenario"]["points"][12], 900.);
+        assert!(r.delete_finance(&id, row["revision"].as_str().unwrap(), 567).is_err());
+        let mut invalid = row["entry"].clone();
+        invalid["currency"] = json!("USD");
+        assert!(r.save_finance(&id, row["revision"].as_str().unwrap(), &invalid.to_string(), 567).is_err());
+        for month in 1..=12 {
+            add(
+                &mut r,
+                json!({"kind":"History","paymentId":id,"name":"","currency":"CHF","amount":10,"date":format!("2027-{month:02}-01")}),
+            );
+        }
+        assert!(
+            (simulate(&r, json!({"basis":"Last12"}))["scenario"]["points"][12].as_f64().unwrap() - 220.).abs() < 1e-6
+        );
+    }
+
+    #[test]
+    fn apple_pay_assignments_are_expense_only_and_reuse_a_remembered_merchant() {
+        let mut r = Replica::new([1; 32]);
+        let id = add(&mut r, json!({"kind":"Expense","name":"Food","amount":100,"repeat":"Yearly","currency":"CHF"}));
+        let pay = add(&mut r, json!({"kind":"Income","name":"Job","amount":900,"repeat":"Monthly","currency":"CHF"}));
+        let mut purchase = json!({"kind":"Purchase","name":"Cafe","currency":"CHF","amount":10,"date":"2027-10-12","paymentId":pay,
+            "applePay":{"at":1823300000000_i64,"remember":true}});
+        assert!(r.save_finance("", "", &purchase.to_string(), 123).is_err());
+        purchase["paymentId"] = json!(id);
+        let first = add(&mut r, purchase.clone());
+        assert!(add(&mut r, purchase.clone()).is_empty());
+        purchase["paymentId"] = json!("");
+        purchase["applePay"] = json!({"at":1823400000000_i64});
+        purchase["name"] = json!(" CAFE ");
+        let second = add(&mut r, purchase);
+        let data = report(&r, vec![]);
+        let rows = data["rows"].as_array().unwrap();
+        let row = |key: &str| rows.iter().find(|r| r["id"] == key).unwrap();
+        assert_eq!(row(&second)["entry"]["paymentId"], id);
+        assert_eq!(row(&id)["history"]["average"], 20.);
+        let mut unlinked = row(&first)["entry"].clone();
+        unlinked["paymentId"] = json!("");
+        unlinked["applePay"]["remember"] = json!(false);
+        r.save_finance(&first, row(&first)["revision"].as_str().unwrap(), &unlinked.to_string(), 456).unwrap();
+        assert!(
+            (simulate(&r, json!({"basis":"Average"}))["scenario"]["points"][12].as_f64().unwrap() - 10790.).abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
     fn salary_pays_off_lombard_then_earns_credit_interest() {
         let mut r = Replica::new([1; 32]);
         let mut bank = lombard(-700000.);
@@ -620,8 +781,8 @@ mod tests {
         );
         let t = simulate(&r, json!({"spending":200, "funding":bank}));
         assert_eq!(t["income"], 200.);
-        assert_eq!(t["expenses"], 210.);
-        assert_eq!(t["baseline"]["balances"][&bank], 440.);
+        assert_eq!(t["expenses"], 150.);
+        assert_eq!(t["baseline"]["balances"][&bank], 500.);
         assert_eq!(t["baseline"]["debt"], 700.);
         assert_eq!(t["scenario"]["balances"][&bank], -1360.);
         assert_eq!(t["scenario"]["drawn"], 1260.);
@@ -649,7 +810,8 @@ mod tests {
             json!({"kind":"Expense","name":"Rent","amount":200,"currency":"CHF","date":"2028-01-31","repeat":"Once"}),
         );
         let t = simulate(&r, json!({"funding":id}));
-        assert_eq!(t["baseline"]["shortfall"], 1);
+        assert!(t["baseline"]["shortfall"].is_null());
+        assert_eq!(simulate(&r, json!({}))["scenario"]["shortfall"], 1);
         assert_eq!(t["scenario"]["balances"][&id], -120.);
         assert_eq!(t["scenario"]["drawn"], 120.);
         assert_eq!(t["scenario"]["points"][12], -120.);
@@ -674,7 +836,7 @@ mod tests {
             json!({"kind":"Expense","name":"Bill","amount":25,"currency":"CHF","date":"2028-05-01","repeat":"Once","account":id}),
         );
         let t = simulate(&r, json!({}));
-        let p = &t["baseline"];
+        let p = &t["scenario"];
         assert_eq!(p["points"][1], 5.);
         assert_eq!(p["points"][3], 5.);
         assert_eq!(p["points"][4], -20.);
@@ -841,10 +1003,10 @@ mod tests {
         );
         let t = &report(&r, vec![bank, job, once])["totals"];
         assert_eq!(t["baseline"]["points"][1], 1200.);
-        assert_eq!(t["baseline"]["points"][12], 1180.);
+        assert_eq!(t["baseline"]["points"][12], 1200.);
         assert_eq!(t["scenario"]["points"][0], 800.);
         assert_eq!(t["scenario"]["shortfall"], 5);
-        assert_eq!(report(&r, vec![])["totals"]["scenario"], t["baseline"]);
+        assert_eq!(report(&r, vec![])["totals"]["scenario"]["points"][12], 1180.);
     }
 
     #[test]
@@ -856,17 +1018,6 @@ mod tests {
         let data: Value = serde_json::from_str(&r.finance_report(&plan.to_string()).unwrap()).unwrap();
         let end = data["totals"]["scenario"]["points"][12].as_f64().unwrap();
         assert!((end - 2100.).abs() < 1e-6);
-    }
-
-    #[test]
-    fn weekly_and_quarterly_schedules_stop_at_the_horizon() {
-        let mut e:Entry=serde_json::from_value(json!({"kind":"Expense","name":"Bill","currency":"CHF","amount":100,"date":"2027-12-31","repeat":"Quarterly"})).unwrap();
-        let upcoming = |e: &Entry| e.occurrences(date("2028-01-01").unwrap(), date("2028-12-31").unwrap()).unwrap();
-        assert_eq!(upcoming(&e).len(), 3);
-        e.repeat = "Weekly".into();
-        assert_eq!(upcoming(&e).len(), 52);
-        e.repeat = "Once".into();
-        assert!(upcoming(&e).is_empty());
     }
 
     #[test]
