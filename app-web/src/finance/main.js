@@ -79,9 +79,23 @@ function demo(last) {
   add('Account', 'Everyday account', 18420)
   add('Account', 'Savings', 52000)
   add('Rate', 'USD', 0.8, { currency: 'USD' })
-  add('Investment', 'Vanguard Total World', 125, { currency: 'USD', symbol: 'VT', units: 1650 })
-  add('Investment', 'Swiss Market ETF', 138, { symbol: 'CSSMI', units: 420 })
+  const world = add('Investment', 'Vanguard Total World', 125, { currency: 'USD', symbol: 'VT', units: 1650 })
+  const swiss = add('Investment', 'Swiss Market ETF', 138, { symbol: 'CSSMI', units: 420 })
   add('Investment', 'Gold', 2500, { units: 8 })
+  add('Loan', 'Lombard credit line', 0, {
+    loan: {
+      kind: 'Lombard',
+      rate: 2.5,
+      variable: true,
+      frequency: 'Quarterly',
+      capitalise: false,
+      repayment: 0,
+      maturity: '',
+      limit: 120000,
+      maxLtv: 50,
+      collateral: [world, swiss],
+    },
+  })
   add('Expense', 'Apartment rent', 2150, { date: day(2), repeat: 'Monthly' })
   add('Expense', 'Health insurance', 380, { date: day(5), repeat: 'Monthly' })
   add('Income', 'Salary', 7200, { date: day(8), repeat: 'Monthly' })

@@ -411,7 +411,20 @@ receives the currency pair, Twelve Data the ticker and key. Neither receives
 your balances. The key is not saved. Review and save a quote to use it until
 you update it again.
 
-In **Simulations**, uncheck any income, expense, cash account or investment.
+**Loans** tracks Lombard credit lines, mortgages and personal loans. Enter
+the outstanding principal in the loan currency. Record any proceeds still
+held as cash or investments separately. Net worth subtracts outstanding
+debt from gross assets. Loan payments are already in the forecast, so
+leave them out of Payments. A monthly repayment reduces principal. The
+remaining balance falls due in the month containing the maturity date.
+
+For a Lombard loan, select the pledged investments and enter the credit
+limit and maximum loan-to-value ratio (LTV). Each holding can back one loan.
+Available credit is the lower of the limit and the collateral value times
+maximum LTV, less the amount drawn, floored at zero. The model values
+pledged holdings at their full market prices and uses a single LTV limit.
+
+In **Simulations**, uncheck any income, expense, cash account, investment or loan.
 For example, turn off one paycheck and leave a second one on. To draw on
 investments alone, turn off all income and cash accounts. The comparison
 uses all records and the same investment return and inflation. Simulation
@@ -420,7 +433,32 @@ Monthly periods start today. Expenses and income in a period are netted,
 cash earns no interest and investments compound monthly before withdrawals.
 Recurring costs inflate, one-time costs and income stay fixed. The chart ends
 at the first uncovered month or the selected horizon. These are nominal
-estimates without taxes, fees, exchange-rate changes or market volatility.
+estimates without taxes, fees or exchange-rate changes.
+
+To simulate living on a Lombard loan, deselect income as needed and choose
+the line under **Fund living costs**. Leave the monthly draw blank to fund
+living expenses after income and cash run out, or enter a fixed monthly
+draw in the loan currency. Draws start before interest accrues and cannot
+exceed available credit. Surplus draws stay in cash. When borrowing is
+limited, the forecast uses cash and then sells investments for any gap.
+Borrowing adds equal amounts to cash and debt, leaving net worth unchanged.
+
+Interest accrues monthly at the annual rate divided by twelve. Choose cash
+payment or capitalisation at monthly, quarterly or yearly intervals counted
+from today. Accrued interest reduces projected net worth straight away.
+Only posted interest compounds. Interest above the credit limit is due in
+cash. The simulation can change variable rates by a number of percentage
+points, with a zero floor, and apply a one-time market drop at the start
+of a chosen month. The comparison keeps the recorded loan terms.
+
+The projection checks for margin calls at the outset, after the market
+drop and at month-end. It uses cash, then sells unpledged investments,
+then pledged holdings until the LTV is back within the limit. Selling
+pledged holdings also reduces borrowing capacity. For example, with a
+50% limit, CHF 400 of debt against CHF 700 of collateral needs CHF 50
+of cash or CHF 100 in pledged sales. A shortfall ends the projection
+if it cannot cover a call or payment. These estimates omit intramonth
+price moves and lender-specific haircuts, notice periods and sale rules.
 
 **Account page.** `account/` is the place to create an account (where the server takes new ones), change its
 password, turn two-step sign-in on or off, sign out, and sign out every

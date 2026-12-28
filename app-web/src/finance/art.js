@@ -6,7 +6,7 @@ export function chart(base, scenario, plan, money) {
   const low = Math.min(...all),
     high = Math.max(...all)
   const range = Math.max(1, high - low)
-  const floor = Math.max(0, low - range * 0.12),
+  const floor = low < 0 ? low - range * 0.12 : Math.max(0, low - range * 0.12),
     ceil = high + range * 0.12
   const y = (n) => 180 - ((n - floor) / (ceil - floor)) * 180
   const x = (i) => (i / max) * 600

@@ -1,7 +1,7 @@
 import { h } from '../dom.js'
 import { button, currencies, day, dialog, select } from './controls.js'
 
-export function edit(replica, changed, base, type, row) {
+export function edit(replica, changed, base, type, row, records) {
   const d = dialog((row ? 'Edit ' : 'Add ') + (type === 'Rate' ? 'exchange rate' : type.toLowerCase()))
   const e = row?.entry || {}
   const rate = type === 'Rate'
@@ -32,10 +32,72 @@ export function edit(replica, changed, base, type, row) {
       '.pair',
       {},
       field('Currency', currency),
-      field(rate ? 'CHF per unit' : stock ? 'Unit price' : payment ? 'Amount' : 'Cash balance', amount),
+      field(
+        rate
+          ? 'CHF per unit'
+          : stock
+            ? 'Unit price'
+            : payment
+              ? 'Amount'
+              : type === 'Loan'
+                ? 'Outstanding balance'
+                : 'Cash balance',
+        amount,
+      ),
     ),
   )
   if (payment) form.append(h('.pair', {}, field('First date', date), field('Frequency', repeat)))
+  let readLoan
+  if (type === 'Loan') {
+    const terms = e.loan || {}
+    const kind = select(['Lombard', 'Mortgage', 'Personal'], terms.kind || 'Lombard', 'Loan type')
+    const rate = number(terms.rate)
+    const variable = select(['Variable', 'Fixed'], terms.variable === false ? 'Fixed' : 'Variable', 'Rate type')
+    const frequency = select(['Monthly', 'Quarterly', 'Yearly'], terms.frequency || 'Monthly', 'Interest frequency')
+    const capitalise = h('input', { type: 'checkbox', checked: terms.capitalise })
+    const repayment = number(terms.repayment ?? 0)
+    const maturity = input(terms.maturity, { type: 'date', required: false })
+    const limit = number(terms.limit)
+    const maxLtv = number(terms.maxLtv ?? 50)
+    const holdings = records.filter((r) => r.entry.kind === 'Investment')
+    const checks = holdings.map(({ id }) => h('input', { type: 'checkbox', checked: terms.collateral?.includes(id) }))
+    const secured = h(
+      'fieldset.pledge',
+      {},
+      h('.pair', {}, field('Credit limit', limit), field('Maximum LTV (%)', maxLtv)),
+      h('strong', {}, 'Pledged investments'),
+      holdings.length
+        ? holdings.map(({ entry }, i) => h('label.check', {}, checks[i], entry.name))
+        : h('p.hint', {}, 'Add an investment before opening a Lombard loan.'),
+      h('small', {}, 'Loan-to-value (LTV) compares the balance with the full market value of these holdings.'),
+    )
+    kind.onchange = () => {
+      secured.hidden = secured.disabled = kind.value !== 'Lombard'
+    }
+    kind.onchange()
+    form.append(
+      field('Loan type', kind),
+      secured,
+      h('.pair', {}, field('Annual rate (%)', rate), field('Rate type', variable)),
+      field('Interest frequency', frequency),
+      h('label.check', {}, capitalise, 'Capitalise interest when due'),
+      field('Monthly principal repayment', repayment),
+      field('Maturity (optional)', maturity),
+      h('small', {}, 'Record any cash still held in Accounts. Do not duplicate loan payments under Payments.'),
+    )
+    readLoan = () => ({
+      kind: kind.value,
+      rate: +rate.value,
+      variable: variable.value === 'Variable',
+      frequency: frequency.value,
+      capitalise: capitalise.checked,
+      repayment: +repayment.value,
+      maturity: maturity.value,
+      limit: secured.disabled ? 0 : +limit.value,
+      maxLtv: secured.disabled ? 0 : +maxLtv.value,
+      collateral: secured.disabled ? [] : holdings.filter((_, i) => checks[i].checked).map((r) => r.id),
+    })
+  }
   if (stock || rate) {
     const key = input('', { type: 'password', autocomplete: 'off', required: false })
     const hint = h(
@@ -117,6 +179,7 @@ export function edit(replica, changed, base, type, row) {
       amount: +amount.value,
       currency: currency.value,
     }
+    if (readLoan) entry.loan = readLoan()
     if (payment) Object.assign(entry, { date: date.value, repeat: repeat.value })
     if (stock) Object.assign(entry, { symbol: symbol.value.trim().toUpperCase(), units: +units.value })
     try {

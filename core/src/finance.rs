@@ -2,9 +2,12 @@
 //! a payment and its schedule, must survive a conflict as a single unit.
 use crate::{Error, Replica, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use time::{Date, Duration, Month};
+
+mod loans;
+use loans::{Loan, Portfolio, Terms};
 
 const KIND: &str = "finance";
 
@@ -22,6 +25,8 @@ struct Entry {
     date: String,
     #[serde(default)]
     repeat: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loan: Option<Terms>,
 }
 
 fn refused(message: &str) -> Error {
@@ -59,11 +64,17 @@ impl Entry {
         if self.name.trim().is_empty() || self.name.len() > 300 {
             return Err(refused("Enter a short name."));
         }
-        if !(0.0..=1e15).contains(&self.amount) || (self.kind != "Account" && self.amount < 1e-15) {
+        if !(0.0..=1e15).contains(&self.amount)
+            || (!matches!(self.kind.as_str(), "Account" | "Loan") && self.amount < 1e-15)
+        {
             return Err(refused("Enter a positive amount."));
+        }
+        if self.kind != "Loan" && self.loan.is_some() {
+            return Err(refused("Loan terms require a loan record."));
         }
         match self.kind.as_str() {
             "Account" => (),
+            "Loan" => self.loan.as_ref().ok_or_else(|| refused("Enter the loan terms."))?.validate()?,
             "Investment" if self.units > 0. && self.units <= 1e12 && self.symbol.len() <= 50 => (),
             "Investment" => return Err(refused("Check the units and ticker.")),
             "Rate" if self.currency != "CHF" => (),
@@ -109,6 +120,17 @@ struct Plan {
     inflation: f64,
     spending: f64,
     excluded: BTreeSet<String>,
+    #[serde(default)]
+    funding: String,
+    #[serde(default)]
+    draw: f64,
+    capitalise: Option<bool>,
+    #[serde(default)]
+    shock: f64,
+    #[serde(default, rename = "shockMonth")]
+    shock_month: usize,
+    #[serde(default, rename = "rateShift")]
+    rate_shift: f64,
 }
 
 #[derive(Default, Clone)]
@@ -116,30 +138,6 @@ struct MonthFlow {
     income: f64,
     expense: f64,
     once: f64,
-}
-
-fn project(plan: &Plan, flows: &[MonthFlow], mut cash: f64, mut stocks: f64, baseline: bool) -> Value {
-    let mut points = vec![cash + stocks];
-    let mut shortfall = None;
-    let spending = if baseline { 1. } else { plan.spending / 100. };
-    let growth = (1. + plan.growth / 100.).powf(1. / 12.);
-    for (i, flow) in flows.iter().enumerate() {
-        let inflation = (1. + plan.inflation / 100.).powf(i as f64 / 12.);
-
-        cash += flow.income - flow.once - flow.expense * inflation * spending;
-        stocks *= growth;
-        if cash < 0. {
-            stocks += cash;
-            cash = 0.;
-        }
-        if stocks < -0.000001 {
-            shortfall = Some(i + 1);
-            break;
-        }
-        stocks = stocks.max(0.);
-        points.push(cash + stocks);
-    }
-    json!({"points":points,"shortfall":shortfall})
 }
 
 // Two devices can independently reach the same version with different edits.
@@ -161,6 +159,16 @@ impl Replica {
     pub fn save_finance(&mut self, id: &str, expected: &str, input: &str, now: i64) -> Result<String> {
         let entry: Entry = serde_json::from_str(input).map_err(|_| refused("Check the values."))?;
         entry.validate()?;
+        if let Some(terms) = &entry.loan {
+            for holding in &terms.collateral {
+                if !self.get(holding).is_some_and(|i| {
+                    i.content.kind == KIND && i.content.fields.get("entry").is_some_and(|e| e["kind"] == "Investment")
+                }) {
+                    return Err(refused("Select an existing investment as collateral."));
+                }
+                self.check_pledge(holding, id)?;
+            }
+        }
         let fields = [("entry".to_owned(), json!(entry))].into_iter().collect();
         if id.is_empty() {
             self.create(KIND, fields, now)
@@ -171,8 +179,24 @@ impl Replica {
         }
     }
 
+    fn check_pledge(&self, holding: &str, except: &str) -> Result<()> {
+        for (id, content, _) in self.live_items().filter(|(_, c, _)| c.kind == KIND) {
+            if id != except
+                && content
+                    .fields
+                    .get("entry")
+                    .and_then(|e| e["loan"]["collateral"].as_array())
+                    .is_some_and(|ids| ids.iter().any(|v| v == holding))
+            {
+                return Err(refused("This investment is already pledged. Remove it from the other loan first."));
+            }
+        }
+        Ok(())
+    }
+
     pub fn delete_finance(&mut self, id: &str, expected: &str, now: i64) -> Result<()> {
         self.check_finance(id, expected)?;
+        self.check_pledge(id, "")?;
         self.delete(id, now)
     }
 
@@ -183,6 +207,9 @@ impl Replica {
             || !(-90.0..=50.).contains(&plan.growth)
             || !(0.0..=30.).contains(&plan.inflation)
             || !(0.0..=300.).contains(&plan.spending)
+            || !(0.0..=1e15).contains(&plan.draw)
+            || !(0.0..=100.).contains(&plan.shock)
+            || !(-100.0..=100.).contains(&plan.rate_shift)
         {
             return Err(refused("Check the assumptions."));
         }
@@ -191,7 +218,8 @@ impl Replica {
         // A month runs from today to the same day next month, exclusive.
         let mut flows = vec![MonthFlow::default(); months as usize];
         let mut selected = flows.clone();
-        let (mut selected_cash, mut selected_stocks) = (0., 0.);
+        let mut baseline = Portfolio::default();
+        let mut scenario = Portfolio::default();
         let mut rates = BTreeMap::from([("CHF".to_string(), 1.)]);
         let mut entries = vec![];
         let mut issues = BTreeSet::new();
@@ -209,32 +237,41 @@ impl Replica {
             entries.push((id, revision(content), conflict, entry));
         }
         let mut rows = vec![];
-        let (mut cash, mut stocks) = (0., 0.);
+        let mut stocks = 0.;
         for (id, revision, conflict, e) in entries {
             let included = !plan.excluded.contains(id);
             let mut next = None;
-            let mut value = e.amount;
+            let mut fx = 1.;
             if e.kind != "Rate" && e.currency != plan.currency {
                 for code in [&e.currency, &plan.currency] {
                     if !rates.contains_key(code) {
                         issues.insert(format!("Add a {code} exchange rate."));
                     }
                 }
-                value *= rates.get(&e.currency).unwrap_or(&1.) / rates.get(&plan.currency).unwrap_or(&1.);
+                fx = rates.get(&e.currency).unwrap_or(&1.) / rates.get(&plan.currency).unwrap_or(&1.);
             }
+            let mut value = e.amount * fx;
             match e.kind.as_str() {
                 "Rate" => (),
                 "Account" => {
-                    cash += value;
+                    baseline.cash += value;
                     if included {
-                        selected_cash += value;
+                        scenario.cash += value;
                     }
                 }
                 "Investment" => {
                     value *= e.units;
                     stocks += value;
+                    baseline.investments.insert(id.to_owned(), value);
                     if included {
-                        selected_stocks += value;
+                        scenario.investments.insert(id.to_owned(), value);
+                    }
+                }
+                "Loan" => {
+                    let terms = e.loan.as_ref().expect("validated");
+                    baseline.loans.push(Loan::new(id, &e.name, terms, value, fx)?);
+                    if included {
+                        scenario.loans.push(Loan::new(id, &e.name, terms, value, fx)?);
                     }
                 }
                 _ => {
@@ -258,10 +295,22 @@ impl Replica {
             rows.push(json!({"id": id, "revision": revision, "conflict": conflict,
                 "entry":e,"next":next.map(|d|d.to_string()),"value":value}));
         }
+        baseline.allocate(&mut issues, false);
+        scenario.allocate(&mut issues, true);
+        for row in &mut rows {
+            if row["entry"]["kind"] == "Loan" {
+                row["security"] = json!(baseline.snapshot(row["id"].as_str().unwrap(), today));
+            }
+        }
         let f = &flows[0];
         let totals = issues.is_empty().then(|| {
-            json!({"cash":cash,"stocks":stocks,"income":f.income,"expenses":f.expense+f.once,
-            "baseline":project(&plan,&flows,cash,stocks,true),"scenario":project(&plan,&selected,selected_cash,selected_stocks,false)})
+            let cash = baseline.cash;
+            let debt = baseline.debt();
+            let available = baseline.available(today);
+            let current = baseline.project(&plan, &dates, &flows, false);
+            json!({"cash":cash,"stocks":stocks,"debt":debt,"available":available,
+                "income":f.income,"expenses":f.expense+f.once+current.service,
+                "baseline":current,"scenario":scenario.project(&plan, &dates, &selected, true)})
         });
         Ok(json!({"rows":rows,"issues":issues,"totals":totals}).to_string())
     }
@@ -270,12 +319,141 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     fn report(r: &Replica, excluded: Vec<String>) -> Value {
         let plan = json!({"today":"2028-01-31","years":1,"currency":"CHF","growth":0,"inflation":0,"spending":100,"excluded":excluded});
         serde_json::from_str(&r.finance_report(&plan.to_string()).unwrap()).unwrap()
     }
     fn add(r: &mut Replica, e: Value) -> String {
         r.save_finance("", "", &e.to_string(), 123).unwrap()
+    }
+
+    fn secured(holding: &str, amount: f64) -> Value {
+        json!({"kind":"Loan","name":"Credit","amount":amount,"currency":"CHF",
+            "loan":{"kind":"Lombard","rate":0,"variable":true,"frequency":"Monthly","capitalise":false,
+            "repayment":0,"maturity":"","limit":1000,"maxLtv":50,"collateral":[holding]}})
+    }
+
+    fn simulate(r: &Replica, changes: Value) -> Value {
+        let mut plan = json!({"today":"2028-01-31","years":1,"currency":"CHF","growth":0,"inflation":0,"spending":100,"excluded":[]});
+        plan.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+        serde_json::from_str::<Value>(&r.finance_report(&plan.to_string()).unwrap()).unwrap()["totals"].take()
+    }
+
+    #[test]
+    fn draws_cover_living_costs_without_creating_wealth() {
+        let mut r = Replica::new([1; 32]);
+        let fund = add(&mut r, json!({"kind":"Investment","name":"Fund","amount":100,"units":100,"currency":"CHF"}));
+        let id = add(&mut r, secured(&fund, 0.));
+        let pay = add(
+            &mut r,
+            json!({"kind":"Income","name":"Pay","amount":75,"currency":"CHF","date":"2028-01-31","repeat":"Monthly"}),
+        );
+        add(
+            &mut r,
+            json!({"kind":"Expense","name":"Rent","amount":75,"currency":"CHF","date":"2028-01-31","repeat":"Monthly"}),
+        );
+        let t = simulate(&r, json!({"funding":id,"excluded":[pay],"rateShift":12,"capitalise":true}));
+        assert_eq!(t["baseline"]["points"][12], 10000.);
+        let s = &t["scenario"];
+        assert_eq!(s["drawn"], 900.);
+        let balance = (0..12).fold(0., |balance, _| (balance + 75.) * 1.01);
+        assert!((s["debt"].as_f64().unwrap() - balance).abs() < 1e-6);
+        assert!((s["points"][12].as_f64().unwrap() - (10000. - balance)).abs() < 1e-6);
+        assert_eq!(s["capitalised"], s["interest"]);
+        let paid = simulate(&r, json!({"funding":id,"excluded":[pay],"rateShift":12}));
+        assert_eq!(paid["scenario"]["debt"], 900.);
+        assert_eq!(paid["scenario"]["interest"], 58.5);
+        let fixed = simulate(&r, json!({"funding":id,"draw":200}));
+        assert_eq!(fixed["scenario"]["drawn"], 1000.);
+        assert_eq!(fixed["scenario"]["limited"], 6);
+        assert_eq!(fixed["scenario"]["points"][12], 10000.);
+        assert_eq!(report(&r, vec![])["totals"]["debt"], 0.);
+    }
+
+    #[test]
+    fn crash_forces_sale_and_excluded_collateral_can_leave_a_shortfall() {
+        let mut r = Replica::new([1; 32]);
+        let fund = add(&mut r, json!({"kind":"Investment","name":"Fund","amount":100,"units":10,"currency":"CHF"}));
+        let id = add(&mut r, secured(&fund, 400.));
+        let t = simulate(&r, json!({"shock":30,"funding":id}));
+        assert_eq!(t["available"], 100.);
+        assert_eq!(t["baseline"]["points"][12], 600.);
+        let s = &t["scenario"];
+        assert_eq!(s["firstCall"]["month"], 1);
+        assert_eq!(s["firstCall"]["repayment"], 50.);
+        assert_eq!(s["calls"], 1);
+        assert_eq!(s["forcedSales"], 100.);
+        assert_eq!(s["debt"], 300.);
+        assert_eq!(s["ltv"], 50.);
+        assert_eq!(s["points"][12], 300.);
+        let no_fund = simulate(&r, json!({"excluded":[fund]}));
+        assert_eq!(no_fund["scenario"]["shortfall"], 1);
+        assert_eq!(no_fund["scenario"]["points"][0], -400.);
+        let no_loan = simulate(&r, json!({"excluded":[id],"funding":id,"draw":20}));
+        assert_eq!(no_loan["scenario"]["points"][12], 1000.);
+        assert_eq!(no_loan["scenario"]["drawn"], 0.);
+        add(&mut r, json!({"kind":"Account","name":"Savings","currency":"CHF","amount":50}));
+        let cash = simulate(&r, json!({"shock":30}));
+        assert_eq!(cash["scenario"]["forcedSales"], 0.);
+        assert_eq!(cash["scenario"]["debt"], 350.);
+    }
+
+    #[test]
+    fn later_shock_hits_drawn_balance_and_capitalised_interest_can_trigger_a_call() {
+        let mut r = Replica::new([1; 32]);
+        let fund = add(&mut r, json!({"kind":"Investment","name":"Fund","amount":100,"units":10,"currency":"CHF"}));
+        let id = add(&mut r, secured(&fund, 0.));
+        let t = simulate(&r, json!({"shock":30,"shockMonth":5,"funding":id,"draw":100}));
+        let s = &t["scenario"];
+        assert_eq!(s["firstCall"]["month"], 5);
+        assert_eq!(s["firstCall"]["repayment"], 50.);
+        assert_eq!(s["points"][4], 1000.);
+        assert_eq!(s["points"][5], 700.);
+        let t = simulate(&r, json!({"funding":id,"draw":500,"rateShift":12,"capitalise":true}));
+        let s = &t["scenario"];
+        assert_eq!(s["firstCall"]["month"], 1);
+        assert_eq!(s["firstCall"]["repayment"], 5.);
+        assert_eq!(s["points"][1], 995.);
+    }
+
+    #[test]
+    fn secured_borrowing_converts_currency_and_prevents_double_pledges() {
+        let mut r = Replica::new([1; 32]);
+        let fund = add(&mut r, json!({"kind":"Investment","name":"Fund","amount":100,"units":100,"currency":"CHF"}));
+        let mut loan = secured(&fund, 100.);
+        loan["currency"] = json!("USD");
+        let id = add(&mut r, loan.clone());
+        assert!(report(&r, vec![])["totals"].is_null());
+        add(&mut r, json!({"kind":"Rate","name":"USD","currency":"USD","amount":0.8}));
+        let t = simulate(&r, json!({"funding":id,"draw":10}));
+        assert_eq!(t["debt"], 80.);
+        assert_eq!(t["available"], 720.);
+        assert_eq!(t["scenario"]["drawn"], 96.);
+        assert_eq!(t["scenario"]["debt"], 176.);
+        assert!(r.save_finance("", "", &loan.to_string(), 0).is_err());
+        assert!(r.delete_finance(&fund, &revision(&r.get(&fund).unwrap().content), 0).is_err());
+        assert!(r.save_finance("", "", &secured("missing", 0.).to_string(), 0).is_err());
+    }
+
+    #[test]
+    fn repayments_and_maturity_are_transfers_and_interest_accrues_between_postings() {
+        let mut r = Replica::new([1; 32]);
+        add(&mut r, json!({"kind":"Account","name":"Cash","currency":"CHF","amount":1000}));
+        add(
+            &mut r,
+            json!({"kind":"Loan","name":"Home","currency":"CHF","amount":500,
+            "loan":{"kind":"Mortgage","rate":12,"variable":false,"frequency":"Quarterly","capitalise":true,
+            "repayment":100,"maturity":"2028-05-01","limit":0,"maxLtv":0,"collateral":[]}}),
+        );
+        let t = simulate(&r, json!({"rateShift":10}));
+        assert_eq!(t["expenses"], 100.);
+        let s = &t["scenario"];
+        assert_eq!(s["points"][1], 495.);
+        assert_eq!(s["points"][3], 488.);
+        assert_eq!(s["capitalised"], 12.);
+        assert_eq!(s["debt"], 0.);
+        assert!((s["points"][12].as_f64().unwrap() - 485.88).abs() < 1e-6);
     }
 
     #[test]
