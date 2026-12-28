@@ -75,19 +75,21 @@ struct FinanceSimulation: View {
                     ForEach(choices) { row in Text(row.entry.name).tag(row.id) }
                 }
                 if let row = choices.first(where: { $0.id == finance.plan.funding }) {
-                    TextField("Monthly draw (\(row.entry.currency))", text: $monthlyDraw)
-                        .keyboardType(.decimalPad)
-                        .onAppear {
-                            if finance.plan.draw > 0 { monthlyDraw = financeNumberText(finance.plan.draw) }
+                    LabeledContent("Monthly draw (\(row.entry.currency))") {
+                        TextField("Auto", text: $monthlyDraw)
+                            .keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                    }
+                    .onAppear {
+                        if finance.plan.draw > 0 { monthlyDraw = financeNumberText(finance.plan.draw) }
+                    }
+                    .onChange(of: monthlyDraw) { text in
+                        guard let value = text.isEmpty ? 0.0 : financeNumber(text), (0...1e15).contains(value) else {
+                            invalidDraw = true
+                            return
                         }
-                        .onChange(of: monthlyDraw) { text in
-                            guard let value = text.isEmpty ? 0.0 : financeNumber(text), (0...1e15).contains(value) else {
-                                invalidDraw = true
-                                return
-                            }
-                            invalidDraw = false
-                            finance.plan.draw = value
-                        }
+                        invalidDraw = false
+                        finance.plan.draw = value
+                    }
                     if invalidDraw {
                         Text("Enter a positive draw without grouping. Using the last valid amount.").foregroundStyle(.orange)
                     }

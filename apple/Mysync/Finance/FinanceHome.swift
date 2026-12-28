@@ -321,6 +321,11 @@ struct ProjectionChart: View {
                          series: .value("Plan", "Current"))
                     .foregroundStyle(comparison ? Color.orange : Color.mysync)
             }
+            if let call = (comparison ? totals.scenario : totals.baseline).firstCall {
+                RuleMark(x: .value("Month", call.month))
+                    .foregroundStyle(Color.red.opacity(0.75))
+                    .lineStyle(StrokeStyle(lineWidth: 2, dash: [5, 4]))
+            }
             if comparison {
                 ForEach(totals.scenario.points.indices, id: \.self) { i in
                     LineMark(x: .value("Month", i), y: .value("Balance", totals.scenario.points[i]),

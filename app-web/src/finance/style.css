@@ -52,6 +52,7 @@
 .scale { flex-direction:column; margin:-9px 0; text-align:right; }
 .dates { grid-column:2; }
 .plot { position:relative; height:188px; }
+.plot .marginMarker { position:absolute; top:0; bottom:0; border-left:2px dashed var(--danger); opacity:0.75; }
 .plot svg { width:100%; height:100%; overflow:visible; }
 .plot i { position:absolute; transform:translate(-50%,-50%); width:12px; height:12px; border:2px solid var(--paper); border-radius:50%; background:var(--accent); }
 .plot output { position:absolute; top:28%; transform:translateX(-50%); background:var(--text); color:var(--paper); padding:5px 9px; border-radius:6px; pointer-events:none; }

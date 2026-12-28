@@ -97,7 +97,10 @@ impl Loan {
     }
 
     fn ltv(&self) -> Option<f64> {
-        (self.pledged > 0.).then(|| 100. * self.balance / self.pledged)
+        if self.pledged == 0. {
+            return None;
+        }
+        Some(100. * self.balance / self.pledged)
     }
 
     pub fn snapshot(&self, today: Date) -> serde_json::Value {

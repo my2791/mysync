@@ -57,6 +57,7 @@ export function borrowing(rows, plan, update) {
     options.replaceChildren()
     const loan = choices.find((row) => row.id === plan.funding)?.entry
     if (!loan) return
+    const error = h('small.alert', { role: 'status' })
     const draw = h('input', {
       type: 'number',
       min: 0,
@@ -66,6 +67,7 @@ export function borrowing(rows, plan, update) {
       value: plan.draw || '',
       placeholder: 'Cover cash shortfalls',
       oninput: () => {
+        error.textContent = draw.validity.valid ? '' : 'Check the draw amount. Using the last valid amount.'
         if (!draw.validity.valid) return
         plan.draw = +draw.value
         update()
@@ -74,6 +76,7 @@ export function borrowing(rows, plan, update) {
     const modes = ['Pay from cash', 'Capitalise interest']
     options.append(
       h('label', {}, 'Monthly draw (' + loan.currency + ')', draw),
+      error,
       h('small', {}, 'Leave blank or enter 0 to borrow only after cash runs out. Fixed draws start in month one.'),
       h(
         'label',

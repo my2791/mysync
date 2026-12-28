@@ -202,6 +202,7 @@ try {
     .locator('.callout')
     .getByText(/First margin call · month 4/)
     .waitFor()
+  assert.match(await page.locator('.forecast .marginMarker').getAttribute('title'), /month 4/)
   await page.getByLabel('Month of drop').fill('1')
   await page
     .locator('.callout')
