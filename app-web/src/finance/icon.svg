@@ -1,5 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-<rect width="64" height="64" rx="16" fill="#155847"/>
-<path d="M12 45L25 22L32 34L42 16L54 45H47L41 30L32 46L25 34L19 45Z" fill="#fffcf2"/>
-<circle cx="17" cy="17" r="4" fill="#ffcb7e"/>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      #background { fill: #171717; }
+      #card { fill: #20b96a; }
+      #wallet { fill: #9afbb9; }
+    }
+  </style>
+  <rect id="background" width="64" height="64" rx="14" fill="#004628"/>
+  <path id="card" fill="#9afbb9" d="M15 23a3 3 0 0 1 2.1-3.5l26.4-7.4a3 3 0 0 1 3.75 2.2L49 21.5Z"/>
+  <g id="wallet" fill="#fff">
+    <path d="M15 24h34a3.5 3.5 0 0 1 3.5 3.5V33H44a5 5 0 0 0 0 10h8.5v4.5A4.5 4.5 0 0 1 48 52H16a5 5 0 0 1-5-5V28a4 4 0 0 1 4-4Z"/>
+    <rect x="42" y="36.75" width="9" height="2.5" rx="1.25"/>
+  </g>
 </svg>
