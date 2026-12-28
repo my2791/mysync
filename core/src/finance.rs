@@ -341,6 +341,109 @@ mod tests {
     }
 
     #[test]
+    fn two_lines_use_spare_collateral_regardless_of_ids() {
+        for reverse in [false, true] {
+            let mut r = Replica::new([1; 32]);
+            // Start with two identical lines, then draw against the smaller holding
+            // on either the lower or higher loan ID.
+            let mut lines = [(); 2].map(|_| {
+                let holding =
+                    add(&mut r, json!({"kind":"Investment","name":"Fund","amount":500000,"units":1,"currency":"CHF"}));
+                (add(&mut r, secured(&holding, 0.)), holding)
+            });
+            lines.sort();
+            let (id, holding) = &lines[usize::from(reverse)];
+            let mut loan = secured(holding, 4000.);
+            loan["loan"]["limit"] = json!(10000);
+            let small = json!({"kind":"Investment","name":"Fund","amount":10000,"units":1,"currency":"CHF"});
+            for (key, entry) in [(holding, small), (id, loan)] {
+                let rev = revision(&r.get(key).unwrap().content);
+                r.save_finance(key, &rev, &entry.to_string(), 124).unwrap();
+            }
+            let costs = add(
+                &mut r,
+                json!({"kind":"Expense","name":"Rent","amount":2500,"currency":"CHF","date":"2028-01-31","repeat":"Monthly"}),
+            );
+            let t = simulate(&r, json!({"excluded":[costs],"shock":70,"shockMonth":3}));
+            let base = &t["baseline"];
+            let shock = &t["scenario"];
+            assert!(base["shortfall"].is_null());
+            assert_eq!(base["calls"], 0);
+            assert!((base["points"][12].as_f64().unwrap() - 476000.).abs() < 1e-6);
+            assert!(shock["shortfall"].is_null());
+            assert_eq!(shock["firstCall"]["month"], 3);
+            assert_eq!(shock["firstCall"]["repayment"], 2500.);
+            assert_eq!(shock["forcedSales"], 2500.);
+            assert!((shock["points"][12].as_f64().unwrap() - 149000.).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn lines_at_their_limits_can_release_equity_but_not_more() {
+        let mut r = Replica::new([1; 32]);
+        for amount in [100., 500.] {
+            let fund =
+                add(&mut r, json!({"kind":"Investment","name":"Fund","currency":"CHF","amount":amount,"units":1}));
+            add(&mut r, secured(&fund, amount / 2.));
+        }
+        add(
+            &mut r,
+            json!({"kind":"Expense","name":"Rent","amount":150,"currency":"CHF","date":"2028-01-31","repeat":"Monthly"}),
+        );
+        let t = simulate(&r, json!({}));
+        let s = &t["baseline"];
+        assert_eq!(s["points"], json!([300., 150., 0.]));
+        assert_eq!(s["shortfall"], 3);
+        assert_eq!(s["forcedSales"], 300.);
+    }
+
+    #[test]
+    fn margin_roundoff_does_not_change_viability_across_reporting_currencies() {
+        let mut r = Replica::new([1; 32]);
+        let fund = add(
+            &mut r,
+            json!({"kind":"Investment","name":"Fund","currency":"VND","units":1,"amount":50_000_000_000_u64}),
+        );
+        let mut loan = secured(&fund, 0.);
+        loan["currency"] = json!("VND");
+        loan["loan"]["rate"] = json!(6);
+        loan["loan"]["capitalise"] = json!(true);
+        loan["loan"]["limit"] = json!(50_000_000_000_u64);
+        let id = add(&mut r, loan);
+        add(&mut r, json!({"kind":"Rate","name":"VND","currency":"VND","amount":0.00003}));
+        add(
+            &mut r,
+            json!({"kind":"Expense","name":"Rent","currency":"VND","amount":600_000_000,"date":"2028-01-31","repeat":"Monthly"}),
+        );
+        let run = |currency: &str| {
+            simulate(&r, json!({"years":5,"growth":3,"funding":id,"currency":currency}))["scenario"].take()
+        };
+        let vnd = run("VND");
+        let chf = run("CHF");
+        assert!(vnd["shortfall"].is_null());
+        assert!(chf["shortfall"].is_null());
+        assert_eq!(vnd["calls"], chf["calls"]);
+        assert!((vnd["points"][60].as_f64().unwrap() * 0.00003 - chf["points"][60].as_f64().unwrap()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn opening_call_does_not_hide_unrelated_debt_service() {
+        let mut r = Replica::new([1; 32]);
+        let fund = add(&mut r, json!({"kind":"Investment","name":"Fund","currency":"CHF","units":1,"amount":100}));
+        add(&mut r, secured(&fund, 150.));
+        add(
+            &mut r,
+            json!({"kind":"Loan","name":"Home","currency":"CHF","amount":5000,
+            "loan":{"kind":"Mortgage","rate":0,"variable":false,"frequency":"Monthly","capitalise":false,
+            "repayment":245,"maturity":"","limit":0,"maxLtv":0,"collateral":[]}}),
+        );
+        let t = simulate(&r, json!({}));
+        assert_eq!(t["baseline"]["shortfall"], 1);
+        assert_eq!(t["expenses"], 245.);
+        assert_eq!(t["baseline"]["service"], 245.);
+    }
+
+    #[test]
     fn draws_cover_living_costs_without_creating_wealth() {
         let mut r = Replica::new([1; 32]);
         let fund = add(&mut r, json!({"kind":"Investment","name":"Fund","amount":100,"units":100,"currency":"CHF"}));

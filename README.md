@@ -411,8 +411,11 @@ receives the currency pair, Twelve Data the ticker and key. Neither receives
 your balances. The key is not saved. Review and save a quote to use it until
 you update it again.
 
-**Loans** tracks Lombard credit lines, mortgages and personal loans. Enter
-the outstanding principal in the loan currency. Record any proceeds still
+**Loans** tracks Lombard credit lines, mortgages and personal loans.
+Update MyFinance on all devices before saving your first loan. Older
+versions cannot display the finance report once a loan syncs.
+
+Enter the outstanding principal in the loan currency. Record any proceeds still
 held as cash or investments separately. Net worth subtracts outstanding
 debt from gross assets. Loan payments are already in the forecast, so
 leave them out of Payments. A monthly repayment reduces principal. The
@@ -453,7 +456,9 @@ of a chosen month. The comparison keeps the recorded loan terms.
 
 The projection checks for margin calls at the outset, after the market
 drop and at month-end. It uses cash, then sells unpledged investments,
-then pledged holdings until the LTV is back within the limit. Selling
+then pledged holdings until the LTV is back within the limit. Across
+multiple loans, the projection sells surplus collateral proportionally
+before drawing on equity that requires a loan repayment. Selling
 pledged holdings also reduces borrowing capacity. For example, with a
 50% limit, CHF 400 of debt against CHF 700 of collateral needs CHF 50
 of cash or CHF 100 in pledged sales. A shortfall ends the projection

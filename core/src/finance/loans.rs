@@ -4,7 +4,10 @@ use super::{date, refused, Date, MonthFlow, Plan, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const EPS: f64 = 0.000001;
+// Allow a few rounding steps at the scale of the amounts being compared.
+fn tolerance(amount: f64) -> f64 {
+    0.000001_f64.max(8. * f64::EPSILON * amount.abs())
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +58,7 @@ pub(super) struct Portfolio {
     pub loans: Vec<Loan>,
 }
 
+#[derive(Clone)]
 pub(super) struct Loan {
     id: String,
     name: String,
@@ -105,8 +109,8 @@ impl Loan {
 
     pub fn snapshot(&self, today: Date) -> serde_json::Value {
         serde_json::json!({"collateral":self.pledged, "ltv":self.ltv(), "available":self.available(today),
-            "call": self.lombard() && self.balance > self.capacity() + EPS,
-            "overLimit":self.lombard() && self.balance > self.terms.limit * self.fx + EPS})
+            "call": self.gap() > 0.,
+            "overLimit":self.lombard() && self.balance > self.terms.limit * self.fx + tolerance(self.balance)})
     }
 
     // Interest accrues monthly. Only interest posted at a payment date compounds.
@@ -146,30 +150,28 @@ impl Loan {
         payment
     }
 
-    fn margin(&mut self, month: usize, cash: &mut f64, free: &mut f64, result: &mut Projection) -> bool {
+    fn gap(&self) -> f64 {
         let gap = self.balance - self.capacity();
-        if !self.lombard() || gap <= EPS {
-            return true;
+        if self.lombard() && gap > tolerance(self.balance) {
+            gap
+        } else {
+            0.
         }
-        result.calls += 1;
-        result.first_call.get_or_insert_with(|| Call {
-            month,
-            name: self.name.clone(),
-            ltv: self.ltv(),
-            repayment: gap,
-        });
-        let paid = cash.max(0.).min(gap);
-        *cash -= paid;
-        self.balance -= paid;
-        let sold = (*free).min(gap - paid);
-        *free -= sold;
-        self.balance -= sold;
-        // Selling x of pledged assets reduces borrowing capacity by maxLTV * x.
-        let sale = ((self.balance - self.capacity()).max(0.) / (1. - self.terms.max_ltv / 100.)).min(self.pledged);
-        self.pledged -= sale;
-        self.balance -= sale;
-        result.forced_sales += sold + sale;
-        self.balance <= self.capacity() + EPS
+    }
+
+    fn spare(&self) -> f64 {
+        if !self.lombard() {
+            return 0.;
+        }
+        (self.pledged - self.balance * 100. / self.terms.max_ltv).max(0.)
+    }
+
+    fn underwater(&self) -> f64 {
+        if self.lombard() {
+            (self.balance - self.pledged).max(0.)
+        } else {
+            0.
+        }
     }
 }
 
@@ -203,7 +205,8 @@ impl Portfolio {
     // Each holding can back only one loan. Missing links after sync must not
     // silently inflate borrowing capacity or make the holding disappear.
     pub fn allocate(&mut self, issues: &mut BTreeSet<String>, scenario: bool) {
-        self.loans.sort_by(|a, b| a.id.cmp(&b.id));
+        // Use the loan name for simultaneous call reporting, never a random ID.
+        self.loans.sort_by(|a, b| a.name.cmp(&b.name));
         for loan in &mut self.loans {
             for id in &loan.terms.collateral {
                 if let Some(value) = self.investments.remove(id) {
@@ -234,6 +237,72 @@ impl Portfolio {
         self.cash + free + self.loans.iter().map(|l| l.pledged).sum::<f64>() - self.debt()
     }
 
+    // Settle all lines together, after applying the same price move to every holding.
+    fn settle(&mut self, month: usize, free: &mut f64, result: &mut Projection) -> bool {
+        let expense = (-self.cash).max(0.);
+        let calls: f64 = self.loans.iter().map(Loan::gap).sum();
+        if expense == 0. && calls == 0. {
+            return true;
+        }
+
+        let sold = (calls - self.cash).max(0.).min(*free);
+        *free -= sold;
+        self.cash += sold;
+        // Sell excess collateral proportionally before touching any required cover.
+        let spare: f64 = self.loans.iter().map(Loan::spare).sum();
+        let released = (calls - self.cash).max(0.).min(spare);
+        if released > 0. {
+            for loan in &mut self.loans {
+                loan.pledged -= loan.spare() * (released / spare);
+            }
+            self.cash += released;
+        }
+
+        // Even liquidating an underwater line in full requires outside cash.
+        // If needed, use the other lines' net equity. The resulting LTV calls
+        // below pay down the corresponding principal from the remaining holdings.
+        let outside: f64 = self.loans.iter().map(Loan::underwater).sum();
+        let need = (outside - self.cash).max(0.);
+        let mut extra = 0.;
+        if need > 0. {
+            let equity: f64 = self.loans.iter().map(|l| (l.pledged - l.balance).max(0.)).sum();
+            extra = need.min(equity);
+            if extra > 0. {
+                for loan in &mut self.loans {
+                    loan.pledged -= (loan.pledged - loan.balance).max(0.) * (extra / equity);
+                }
+                self.cash += extra;
+            }
+        }
+        result.forced_sales += (sold + released + extra - expense).max(0.);
+        // Reserve the unavoidable external payments first. Split any remaining
+        // cash in proportion to each line's gap that could also be met by sales.
+        let share = if calls > outside { ((self.cash - outside) / (calls - outside)).clamp(0., 1.) } else { 0. };
+        let mut covered = self.cash >= -tolerance(expense);
+        let first = result.first_call.is_none();
+        for loan in &mut self.loans {
+            let gap = loan.gap();
+            if gap == 0. {
+                continue;
+            }
+            result.calls += 1;
+            if first && result.first_call.as_ref().is_none_or(|c| gap > c.repayment) {
+                result.first_call = Some(Call { month, name: loan.name.clone(), ltv: loan.ltv(), repayment: gap });
+            }
+            let required = loan.underwater();
+            let paid = (required + (gap - required) * share).min(self.cash.max(0.));
+            self.cash -= paid;
+            loan.balance -= paid;
+            // Selling x of pledged assets also reduces capacity by maxLTV * x.
+            let sale = (loan.gap() / (1. - loan.terms.max_ltv / 100.)).min(loan.pledged);
+            loan.pledged -= sale;
+            loan.balance -= sale;
+            result.forced_sales += sale;
+            covered &= loan.gap() == 0.;
+        }
+        covered
+    }
+
     pub fn project(mut self, plan: &Plan, dates: &[Date], flows: &[MonthFlow], scenario: bool) -> Projection {
         let mut free: f64 = self.investments.values().sum();
         let mut result = Projection::default();
@@ -250,11 +319,22 @@ impl Portfolio {
                 free *= factor;
                 for loan in &mut self.loans {
                     loan.pledged *= factor;
-                    if !loan.margin(month, &mut self.cash, &mut free, &mut result) {
-                        result.shortfall = Some(month);
-                    }
                 }
-                if result.shortfall.is_some() {
+                if !self.settle(month, &mut free, &mut result) {
+                    result.shortfall = Some(month);
+                    // Scheduled service is also used for next month's dashboard,
+                    // even if an opening margin call stops the forecast.
+                    if i == 0 {
+                        for loan in &self.loans {
+                            result.service += loan.clone().service(
+                                1,
+                                dates[1],
+                                shift,
+                                loan.terms.capitalise,
+                                &mut Projection::default(),
+                            );
+                        }
+                    }
                     break;
                 }
             }
@@ -264,7 +344,7 @@ impl Portfolio {
                 let loan = &mut self.loans[index];
                 let request = if plan.draw > 0. { plan.draw * loan.fx } else { (-self.cash).max(0.) };
                 let draw = request.min(loan.available(dates[i]));
-                if request > draw + EPS {
+                if request > draw + tolerance(request) {
                     result.limited.get_or_insert(month);
                 }
                 self.cash += draw;
@@ -285,19 +365,7 @@ impl Portfolio {
                 }
                 self.cash -= payment;
             }
-            // Cash shortfalls sell unpledged investments first, then collateral.
-            let sold = (-self.cash).max(0.).min(free);
-            free -= sold;
-            self.cash += sold;
-            for loan in &mut self.loans {
-                let sale = (-self.cash).max(0.).min(loan.pledged);
-                self.cash += sale;
-                loan.pledged -= sale;
-                if !loan.margin(month, &mut self.cash, &mut free, &mut result) {
-                    result.shortfall = Some(month);
-                }
-            }
-            if self.cash < -EPS || result.shortfall.is_some() {
+            if !self.settle(month, &mut free, &mut result) {
                 result.shortfall = Some(month);
                 break;
             }

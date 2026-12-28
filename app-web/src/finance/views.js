@@ -360,7 +360,7 @@ export function dashboard(replica, changed, status, demo) {
     const results = h('section.card.forecast')
     const loans = rows.filter((r) => r.entry.loan)
     const refresh = () => update(report().totals)
-    const funding = borrowing(rows, plan, refresh)
+    const funding = h('div', {}, borrowing(rows, plan, refresh))
     function update(data) {
       const { baseline, scenario } = data
       const end = (s) => (s.shortfall ? 'Shortfall in month ' + s.shortfall : money(s.points.at(-1)))
@@ -463,8 +463,8 @@ export function dashboard(replica, changed, status, demo) {
               checked: !plan.excluded.includes(id),
               onchange: (event) => {
                 plan.excluded = event.target.checked ? plan.excluded.filter((x) => x !== id) : [...plan.excluded, id]
-                if (kind === 'Loan') render()
-                else refresh()
+                if (kind === 'Loan') funding.replaceChildren(borrowing(rows, plan, refresh))
+                refresh()
               },
             }),
             e.name,
