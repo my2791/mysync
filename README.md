@@ -405,11 +405,17 @@ These schedules drive forecasts. They never move money or change balances.
 Choose a reporting currency on each device (CHF by default). Each entry
 keeps its own currency. For mixed currencies, add the requested rates in
 Accounts as CHF per unit. Enter rates manually or fetch them from Frankfurter.
-For investments, enter units and a price or look up a ticker with your own
-Twelve Data API key. Only a requested lookup contacts a provider. Frankfurter
-receives the currency pair, Twelve Data the ticker and key. Neither receives
-your balances. The key is not saved. Review and save a quote to use it until
-you update it again.
+Frankfurter receives only the currency pair when you request a rate.
+
+For investments, enter a name or ticker, the number of units and the price
+per unit. Set **Price as of** to the date of the price you used. Set
+**Balance as of** for cash accounts and outstanding loan balances. New
+entries default to today. Older entries without a date remain undated
+until you enter one. When updating a value, check the date too.
+
+These are manual snapshots. Changing the date alone leaves the amount
+unchanged. Projections start today using the values you entered, without
+reconstructing market moves, transactions or interest since the capture date.
 
 **Loans** tracks Lombard credit lines, mortgages and personal loans.
 Update MyFinance on all devices before saving your first loan. Older
@@ -498,7 +504,7 @@ node app-web/test/contacts-e2e.mjs    # the contacts, beside the notes app
 node app-web/test/books-e2e.mjs       # the books, with Open Library played by the test
 node app-web/test/recipes-e2e.mjs     # recipes with simulated Claude and OpenAI responses
 node app-web/test/repos-e2e.mjs       # the repositories, with GitHub and GitLab played by the test
-node app-web/test/finance-e2e.mjs     # finance with simulated quotes and a second browser session
+node app-web/test/finance-e2e.mjs     # finance with a simulated exchange rate and a second browser session
 node app-web/test/account-e2e.mjs     # the account page, and the apps as one site
 ```
 

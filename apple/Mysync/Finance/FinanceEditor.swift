@@ -30,7 +30,8 @@ struct FinanceEditor: View {
     @State private var maxLtv: String
     @State private var hasMaturity: Bool
     @State private var maturity: Date
-    @State private var key = ""
+    @State private var investmentLabel: String
+    @State private var hasDate: Bool
     @State private var busy = false
     @State private var message = ""
     @State private var confirm = false
@@ -38,6 +39,8 @@ struct FinanceEditor: View {
     init(finance: FinanceModel, row: FinanceRow) {
         self.finance = finance
         _row = State(initialValue: row)
+        _investmentLabel = State(initialValue: row.entry.investmentLabel)
+        _hasDate = State(initialValue: row.id.isEmpty || !row.entry.date.isEmpty)
         let loan = row.entry.loan ?? FinanceLoan()
         _terms = State(initialValue: loan)
         _interest = State(initialValue: row.id.isEmpty ? "" : financeNumberText(loan.rate))
@@ -54,6 +57,13 @@ struct FinanceEditor: View {
     private var loan: Bool { row.entry.kind == "Loan" }
     private var rate: Bool { row.entry.kind == "Rate" }
     private var stock: Bool { row.entry.kind == "Investment" }
+    private var amountLabel: String {
+        if rate { return "CHF per unit" }
+        if stock { return "Unit price" }
+        if loan { return "Outstanding balance" }
+        return row.entry.payment ? "Amount" : "Cash balance"
+    }
+
     private var title: String {
         let kind = rate ? "exchange rate" : row.entry.payment ? "payment" : row.entry.kind.lowercased()
         return (row.id.isEmpty ? "Add " : "Edit ") + kind
@@ -69,15 +79,22 @@ struct FinanceEditor: View {
                             Text("Income").tag("Income")
                         }.pickerStyle(.segmented)
                     }
-                    if !rate { TextField("Name", text: $row.entry.name) }
                     if stock {
-                        TextField("Ticker (optional)", text: $row.entry.symbol)
-                            .textInputAutocapitalization(.characters).autocorrectionDisabled()
-                        TextField("Units", text: $units).keyboardType(.decimalPad)
+                        TextField("Name or ticker", text: $investmentLabel).autocorrectionDisabled()
+                        decimal("Units", $units)
+                    } else if !rate {
+                        TextField("Name", text: $row.entry.name)
                     }
                     CurrencyPicker(code: $row.entry.currency, title: "Currency", rate: rate)
-                    TextField(rate ? "CHF per unit" : stock ? "Unit price" : loan ? "Outstanding balance" : "Amount", text: $amount)
-                        .keyboardType(.decimalPad)
+                    decimal(amountLabel, $amount)
+                    if row.entry.snapshot {
+                        if hasDate {
+                            DatePicker(stock ? "Price as of" : "Balance as of", selection: $start,
+                                       in: ...Date(), displayedComponents: .date)
+                        } else {
+                            Button(stock ? "Set price date" : "Set balance date") { hasDate = true }
+                        }
+                    }
                     if row.entry.payment {
                         DatePicker("First date", selection: $start, displayedComponents: .date)
                         Picker("Frequency", selection: $row.entry.frequency) {
@@ -86,13 +103,11 @@ struct FinanceEditor: View {
                     }
                 }
                 if loan { loanFields }
-                if rate || stock {
+                if rate {
                     Section {
-                        if stock { SecureField("Twelve Data API key", text: $key) }
-                        Button(rate ? "Fetch exchange rate" : "Fetch price") { Task { await lookup() } }
-                            .disabled(busy || (stock && (key.isEmpty || row.entry.symbol.isEmpty)))
+                        Button("Fetch exchange rate") { Task { await lookup() } }.disabled(busy)
                     } footer: {
-                        Text(rate ? "Frankfurter receives the currency pair." : "Twelve Data receives the ticker and API key. The key is discarded when this form closes. You can also enter a price manually.")
+                        Text("Frankfurter receives the currency pair.")
                     }
                 }
                 if !message.isEmpty { Text(message) }
@@ -110,7 +125,7 @@ struct FinanceEditor: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(busy) }
+                ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(busy || (row.entry.snapshot && !hasDate)) }
             }
         }
     }
@@ -194,33 +209,33 @@ struct FinanceEditor: View {
         if stock {
             guard let count = financeNumber(units) else { message = "Enter units without thousands separators."; return }
             row.entry.units = count
-            row.entry.symbol = ticker
+            // Keep both fields when editing only the price of an older holding.
+            if investmentLabel != row.entry.investmentLabel {
+                row.entry.name = investmentLabel
+                row.entry.symbol = ""
+            }
         }
         if rate { row.entry.name = row.entry.currency }
-        if row.entry.payment { row.entry.date = FinancePlan.calendarDay.string(from: start) }
+        if row.entry.payment || row.entry.snapshot { row.entry.date = FinancePlan.calendarDay.string(from: start) }
         do { try finance.save(row); dismiss() }
         catch { message = words(error) }
     }
 
-    private var ticker: String { row.entry.symbol.trimmingCharacters(in: .whitespaces).uppercased() }
-
-    private struct Quote: Decodable {
-        let currency, symbol, close, datetime, base, quote, date: String?
-        let rate: Double?
+    private struct ExchangeRate: Decodable {
+        let base, quote: String
+        let date: String?
+        let rate: Double
     }
 
     @MainActor private func lookup() async {
         let code = row.entry.currency
-        let symbol = ticker
         let original = amount
         var parts = URLComponents()
         parts.scheme = "https"
-        parts.host = rate ? "api.frankfurter.dev" : "api.twelvedata.com"
-        parts.path = rate ? "/v2/rate/\(code)/CHF" : "/quote"
-        if stock { parts.queryItems = [URLQueryItem(name: "symbol", value: symbol)] }
+        parts.host = "api.frankfurter.dev"
+        parts.path = "/v2/rate/\(code)/CHF"
         guard let url = parts.url else { return }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
-        if stock { request.setValue("apikey " + key, forHTTPHeaderField: "Authorization") }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         busy = true
         message = "Looking up…"
         defer { busy = false }
@@ -228,16 +243,14 @@ struct FinanceEditor: View {
         defer { session.invalidateAndCancel() }
         do {
             let (data, response) = try await session.data(for: request)
-            let result = try JSONDecoder().decode(Quote.self, from: data)
-            let matches = rate ? result.base == code && result.quote == "CHF" : result.symbol == symbol && result.currency == code
-            guard (response as? HTTPURLResponse)?.statusCode == 200, matches,
-                  code == row.entry.currency, symbol == ticker, original == amount,
-                  let price = rate ? result.rate : Double(result.close ?? ""), price.isFinite, price > 0
-            else { throw URLError(.badServerResponse) }
-            amount = financeNumberText(price)
-            message = "Retrieved \(result.date ?? result.datetime ?? ""). Review before saving."
+            let result = try JSONDecoder().decode(ExchangeRate.self, from: data)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  result.base == code, result.quote == "CHF", code == row.entry.currency, original == amount,
+                  result.rate.isFinite, result.rate > 0 else { throw URLError(.badServerResponse) }
+            amount = financeNumberText(result.rate)
+            message = "Retrieved \(result.date ?? ""). Review before saving."
         } catch {
-            message = "No matching quote. Check the currency and provider details or enter a value manually."
+            message = "No matching rate. Check the currency or enter a value manually."
         }
     }
 }

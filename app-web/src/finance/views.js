@@ -228,7 +228,13 @@ export function dashboard(replica, changed, status, demo) {
     return button(
       [
         h('span.tile', { 'data-kind': e.kind }, icon(payment(e) || e.kind === 'Rate' ? e.kind : e.kind + 's')),
-        h('span.desc', {}, h('strong', {}, conflict ? 'Conflict copy · ' : '', e.name), h('small', {}, detail)),
+        h(
+          'span.desc',
+          {},
+          h('strong', {}, conflict ? 'Conflict copy · ' : '', e.name),
+          h('small', {}, detail),
+          !payment(e) && e.kind !== 'Rate' && h('small', {}, e.date ? 'As of ' + pretty(e.date) : 'Date not recorded'),
+        ),
         h('strong.amount', { 'data-kind': e.kind }, amount),
         h('span.arrow', {}, '›'),
       ],
