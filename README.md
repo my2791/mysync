@@ -417,6 +417,37 @@ These are manual snapshots. Changing the date alone leaves the amount
 unchanged. Projections start today using the values you entered, without
 reconstructing market moves, transactions or interest since the capture date.
 
+**Apple Pay on iPhone.** Sign in to MyFinance, then set up a personal
+automation on the iPhone you pay with (iOS 17 or later).
+
+1. In Shortcuts, open **Automation**, add **Transaction**, choose the
+   Wallet card to watch and select **Run Immediately**.
+2. Add the MyFinance action **Log Apple Pay Purchase**. Select the
+   transaction input for **Amount** and choose its amount property.
+   Map **Merchant** the same way if available.
+3. Supply the three-letter currency code when available. Leaving it
+   blank uses the iPhone's reporting currency, which can be wrong abroad.
+   The purchase date defaults to the time the action runs.
+4. Optionally set a **Card nickname** (never a card number) and a **Label**
+   such as Groceries, or map the transaction category to the label.
+   Add **Show Notification** with the action's result to see whether a
+   purchase was saved or skipped.
+
+Use **Unique transaction reference** only if the input provides a stable,
+unique ID per purchase. Otherwise leave it blank. When both records have
+IDs, matching IDs indicate a duplicate. Otherwise MyFinance skips purchases
+with the same merchant, card nickname, amount and currency within two
+minutes. Two genuine identical taps can match. Missing merchant or card
+details make that more likely. The check includes imports already saved on
+this device and those synced to it.
+
+Open **Payments → Apple Pay purchases** on iOS or web to review, relabel
+or delete purchases. Search by merchant, Apple Pay, card nickname or label.
+Imports save locally and sync with the rest of your records. They leave
+balances and forecasts unchanged. Only events sent by this iPhone's
+automation are captured. Check your statement for missed taps, reversals
+and final amounts. MyFinance cannot read past Wallet transactions.
+
 **Accounts and loans.** Update MyFinance on all devices before saving a
 negative balance. Older clients cannot read accounts with borrowing terms.
 

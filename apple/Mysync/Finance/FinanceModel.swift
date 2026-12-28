@@ -13,6 +13,16 @@ struct FinanceLoan: Codable {
     var maturity = ""
 }
 
+struct ApplePayPurchase: Codable {
+    let at: Int64
+    let card: String
+    var label: String
+    let reference: String
+
+    var date: Date { Date(timeIntervalSince1970: Double(at) / 1000) }
+    var details: String { ["Apple Pay", label, card].filter { !$0.isEmpty }.joined(separator: " · ") }
+}
+
 struct FinanceEntry: Codable {
     var kind: String
     var name = ""
@@ -25,9 +35,10 @@ struct FinanceEntry: Codable {
     var date = ""
     var frequency = "Once"
     var loan: FinanceLoan?
+    var applePay: ApplePayPurchase?
 
     enum CodingKeys: String, CodingKey {
-        case kind, name, currency, amount, units, symbol, date, account, creditRate, loan
+        case kind, name, currency, amount, units, symbol, date, account, creditRate, loan, applePay
         case frequency = "repeat"
     }
 

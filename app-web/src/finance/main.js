@@ -93,6 +93,10 @@ function demo(last) {
       maturity: '',
     },
   })
+  add('Purchase', 'Market Square Café', 8.5, {
+    date: day(),
+    applePay: { at: Date.now(), card: 'Everyday', label: 'Dining' },
+  })
   add('Expense', 'Apartment rent', 2150, { date: day(2), repeat: 'Monthly' })
   add('Expense', 'Health insurance', 380, { date: day(5), repeat: 'Monthly' })
   add('Income', 'Salary', 7200, { date: day(8), repeat: 'Monthly' })

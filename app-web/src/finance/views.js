@@ -8,11 +8,13 @@ import { chart, landscape } from './art.js'
 import { button, currencies, day, dialog, select } from './controls.js'
 
 const payment = (e) => ['Expense', 'Income'].includes(e.kind)
+const purchaseDetails = ({ applePay }) => ['Apple Pay', applePay.label, applePay.card].filter(Boolean).join(' · ')
 const tabs = ['Overview', 'Accounts', 'Investments', 'Loans', 'Payments', 'Simulations']
 const icons = {
   Accounts: 'M2 9l10-6 10 6H2 M5 12v6m5-6v6m4-6v6m5-6v6M2 21h20',
   Investments: 'M2 18l7-8 5 4 8-10m-7 0h7v7',
   Loans: 'M3 5h18v14H3zM3 10h18M7 15h4',
+  Purchases: 'M2 5h20v14H2zM2 10h20M6 15h4',
   Payments: 'M3 8h18l-5-5m5 13H3l5 5',
   Simulations: 'M8 3h8m-6 0v7L4 19q-1 2 2 2h12q3 0 2-2l-6-9V3M8 14h8',
   Income: 'M19 5L5 19M5 7v12h12',
@@ -170,13 +172,15 @@ export function dashboard(replica, changed, status, demo) {
     section.textContent = query ? 'Search results' : 'Accounts'
     const matches = records.filter(({ entry: e }) =>
       query
-        ? [e.name, e.kind, e.symbol, e.currency].some((field) => field.toLowerCase().includes(query))
+        ? [e.name, e.kind, e.symbol, e.currency, e.applePay ? purchaseDetails(e) : ''].some((field) =>
+            field.toLowerCase().includes(query),
+          )
         : e.kind === 'Account',
     )
     shortcuts.replaceChildren(
       ...matches.map((row) => {
         const e = row.entry
-        const detail = payment(e) ? e.kind + ' · ' + e.repeat : e.symbol || e.kind
+        const detail = e.applePay ? purchaseDetails(e) : payment(e) ? e.kind + ' · ' + e.repeat : e.symbol || e.kind
         return h(
           'li',
           {},
@@ -203,20 +207,26 @@ export function dashboard(replica, changed, status, demo) {
 
   function line(row) {
     const { entry: e, next, conflict } = row
-    const detail = payment(e)
-      ? e.repeat + ' · ' + (next ? pretty(next) : 'Past')
-      : e.kind === 'Investment'
-        ? [e.symbol, e.units + ' × ' + e.currency + ' ' + e.amount].filter(Boolean).join(' · ')
-        : e.kind === 'Rate'
-          ? 'CHF per ' + e.currency
-          : e.loan
-            ? e.loan.kind + ' · ' + e.loan.rate + '% · ' + e.loan.frequency.toLowerCase()
-            : 'Cash balance'
+    const detail = e.applePay
+      ? purchaseDetails(e)
+      : payment(e)
+        ? e.repeat + ' · ' + (next ? pretty(next) : 'Past')
+        : e.kind === 'Investment'
+          ? [e.symbol, e.units + ' × ' + e.currency + ' ' + e.amount].filter(Boolean).join(' · ')
+          : e.kind === 'Rate'
+            ? 'CHF per ' + e.currency
+            : e.loan
+              ? e.loan.kind + ' · ' + e.loan.rate + '% · ' + e.loan.frequency.toLowerCase()
+              : 'Cash balance'
     const accountDebt = tab === 'Loans' && e.kind === 'Account'
     const amount =
       e.kind === 'Rate'
         ? 'CHF ' + e.amount
-        : (e.kind === 'Expense' || e.kind === 'Loan' || accountDebt ? '− ' : e.kind === 'Income' ? '+ ' : '') +
+        : (e.applePay || e.kind === 'Expense' || e.kind === 'Loan' || accountDebt
+            ? '− '
+            : e.kind === 'Income'
+              ? '+ '
+              : '') +
           e.currency +
           ' ' +
           fmt(accountDebt ? Math.max(0, -e.amount) : e.amount * (e.units || 1), 2)
@@ -229,7 +239,16 @@ export function dashboard(replica, changed, status, demo) {
           h('strong', {}, conflict ? 'Conflict copy · ' : '', e.name),
           h('small', {}, detail),
           e.account && h('small', {}, records.find((r) => r.id === e.account)?.entry.name || 'Missing account'),
-          !payment(e) && e.kind !== 'Rate' && h('small', {}, e.date ? 'As of ' + pretty(e.date) : 'Date not recorded'),
+          e.applePay &&
+            h(
+              'small',
+              {},
+              new Date(e.applePay.at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }),
+            ),
+          !e.applePay &&
+            !payment(e) &&
+            e.kind !== 'Rate' &&
+            h('small', {}, e.date ? 'As of ' + pretty(e.date) : 'Date not recorded'),
           e.loan?.accruedDate &&
             h(
               'small',
@@ -512,6 +531,7 @@ export function dashboard(replica, changed, status, demo) {
   function render() {
     const { rows, issues, totals: t } = report()
     rows.sort((a, b) => a.entry.name.localeCompare(b.entry.name))
+    const purchases = rows.filter((r) => r.entry.applePay).sort((a, b) => b.entry.applePay.at - a.entry.applePay.at)
     const payments = rows.filter((r) => payment(r.entry)).sort((a, b) => (a.next || 'z').localeCompare(b.next || 'z'))
     const rates = rows.filter((r) => r.entry.kind === 'Rate')
     records = rows
@@ -520,7 +540,7 @@ export function dashboard(replica, changed, status, demo) {
       Accounts: rows.filter((r) => r.entry.kind === 'Account').length,
       Loans: rows.filter((r) => r.entry.loan).length,
       Investments: rows.filter((r) => r.entry.kind === 'Investment').length,
-      Payments: payments.length,
+      Payments: payments.length + purchases.length,
     }
     nav.replaceChildren(
       ...tabs.map((name) =>
@@ -611,6 +631,22 @@ export function dashboard(replica, changed, status, demo) {
           tab === 'Loans' && button('Run a simulation →', () => go('Simulations'), 'text'),
         ),
       )
+      if (tab === 'Payments')
+        main.append(
+          h(
+            'section.card.ledger',
+            {},
+            heading('Apple Pay purchases', String(purchases.length)),
+            h(
+              'p.hint',
+              {},
+              purchases.length
+                ? 'Purchase history leaves balances and forecasts unchanged. Select a purchase to edit its label.'
+                : 'Add Log Apple Pay Purchase to a Transaction automation in Shortcuts on your iPhone.',
+            ),
+            purchases.map(line),
+          ),
+        )
       if (tab === 'Accounts')
         main.append(
           h(
