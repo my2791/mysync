@@ -27,30 +27,44 @@ export function edit(replica, changed, base, type, row, records) {
   // The originating device may offer currencies this browser doesn't list.
   if (!codes.includes(current)) codes.push(current)
   const currency = select(codes, current, 'Currency')
-  if (payment) form.append(field('Direction', kind))
-  if (!rate) form.append(field(stock ? 'Name or ticker' : 'Name', name))
-  form.append(
-    h(
-      '.pair',
-      {},
-      field('Currency', currency),
-      field(
-        rate
-          ? 'CHF per unit'
-          : stock
-            ? 'Unit price'
-            : payment
-              ? 'Amount'
-              : type === 'Loan'
-                ? 'Outstanding balance'
-                : 'Cash balance',
-        amount,
+  const purchaseLabel = input(e.applePay?.label, { required: false, maxlength: 100 })
+  if (e.applePay) {
+    form.append(
+      h('strong', {}, e.name),
+      h(
+        'small',
+        {},
+        ['Apple Pay', e.applePay.card, new Date(e.applePay.at).toLocaleString()].filter(Boolean).join(' · '),
       ),
-    ),
-  )
-  if (stock) form.append(h('.pair', {}, field('Units', units), field('Price as of', date)))
-  else if (payment) form.append(h('.pair', {}, field('First date', date), field('Frequency', repeat)))
-  else if (!rate) form.append(field('Balance as of', date))
+      h('span', {}, e.currency + ' ' + e.amount),
+      field('Label', purchaseLabel),
+    )
+  } else {
+    if (payment) form.append(field('Direction', kind))
+    if (!rate) form.append(field(stock ? 'Name or ticker' : 'Name', name))
+    form.append(
+      h(
+        '.pair',
+        {},
+        field('Currency', currency),
+        field(
+          rate
+            ? 'CHF per unit'
+            : stock
+              ? 'Unit price'
+              : payment
+                ? 'Amount'
+                : type === 'Loan'
+                  ? 'Outstanding balance'
+                  : 'Cash balance',
+          amount,
+        ),
+      ),
+    )
+    if (stock) form.append(h('.pair', {}, field('Units', units), field('Price as of', date)))
+    else if (payment) form.append(h('.pair', {}, field('First date', date), field('Frequency', repeat)))
+    else if (!rate) form.append(field('Balance as of', date))
+  }
   const accounts = records.filter((r) => r.entry.kind === 'Account')
   let account
   if (stock) {
@@ -181,15 +195,17 @@ export function edit(replica, changed, base, type, row, records) {
   form.append(error, h('.lineup', {}, row ? remove : button('Cancel', () => d.close()), save))
   form.onsubmit = (event) => {
     event.preventDefault()
-    const entry = {
-      name: rate ? currency.value : name.value.trim(),
-      kind: payment ? kind.value : type,
-      amount: +amount.value,
-      currency: currency.value,
-    }
+    const entry = e.applePay
+      ? { ...e, applePay: { ...e.applePay, label: purchaseLabel.value.trim() } }
+      : {
+          name: rate ? currency.value : name.value.trim(),
+          kind: payment ? kind.value : type,
+          amount: +amount.value,
+          currency: currency.value,
+        }
     if (readLoan) entry.loan = readLoan()
     if (bank) entry.creditRate = +creditRate.value
-    if (!rate) entry.date = date.value
+    if (!rate && !e.applePay) entry.date = date.value
     if (payment) entry.repeat = repeat.value
     if (stock) {
       entry.units = +units.value
@@ -205,5 +221,6 @@ export function edit(replica, changed, base, type, row, records) {
     }
   }
   d.append(form)
-  if (!rate) name.focus()
+  if (e.applePay) purchaseLabel.focus()
+  else if (!rate) name.focus()
 }

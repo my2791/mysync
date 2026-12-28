@@ -10,6 +10,23 @@ mod loans;
 use loans::{Loan, Portfolio, Terms};
 
 const KIND: &str = "finance";
+// Older clients must skip historical purchases instead of treating them as scheduled flows.
+const PURCHASE: &str = "finance-purchase";
+
+#[derive(Serialize, Deserialize, Clone)]
+struct ApplePay {
+    at: i64, // Unix milliseconds, independent of the device's current time zone.
+    #[serde(default)]
+    card: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    reference: String,
+}
+
+fn normalized(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Entry {
@@ -32,6 +49,8 @@ struct Entry {
     repeat: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     loan: Option<Terms>,
+    #[serde(default, rename = "applePay", skip_serializing_if = "Option::is_none")]
+    apple_pay: Option<ApplePay>,
 }
 
 fn refused(message: &str) -> Error {
@@ -62,6 +81,26 @@ fn shifted(start: Date, months: i32) -> Date {
 }
 
 impl Entry {
+    fn storage_kind(&self) -> &'static str {
+        if self.apple_pay.is_some() {
+            PURCHASE
+        } else {
+            KIND
+        }
+    }
+
+    fn duplicate(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (&self.apple_pay, &other.apple_pay) else { return false };
+        if !a.reference.trim().is_empty() && !b.reference.trim().is_empty() {
+            return a.reference.trim() == b.reference.trim();
+        }
+        a.at.abs_diff(b.at) <= 120_000
+            && self.amount == other.amount
+            && self.currency == other.currency
+            && normalized(&self.name) == normalized(&other.name)
+            && normalized(&a.card) == normalized(&b.card)
+    }
+
     fn validate(&self) -> Result<()> {
         if self.currency.len() != 3 || !self.currency.bytes().all(|c| c.is_ascii_uppercase()) {
             return Err(refused("Use a three-letter currency code."));
@@ -93,6 +132,9 @@ impl Entry {
         if self.kind != "Investment" && !self.account.is_empty() {
             return Err(refused("Only investments can link to an account."));
         }
+        if self.apple_pay.is_some() != (self.kind == "Purchase") {
+            return Err(refused("Check the purchase source."));
+        }
         // Older balances and prices were saved without a capture date.
         if matches!(self.kind.as_str(), "Account" | "Investment" | "Loan") && !self.date.is_empty() {
             date(&self.date)?;
@@ -102,6 +144,16 @@ impl Entry {
             "Loan" => self.loan.as_ref().ok_or_else(|| refused("Enter the loan terms."))?.validate()?,
             "Investment" if self.units > 0. && self.units <= 1e12 && self.symbol.len() <= 50 => (),
             "Investment" => return Err(refused("Check the units and ticker.")),
+            "Purchase" => {
+                date(&self.date)?;
+                let pay = self.apple_pay.as_ref().unwrap();
+                if !(1..=253402300799999).contains(&pay.at)
+                    || !matches!(self.repeat.as_str(), "" | "Once")
+                    || [&pay.card, &pay.label, &pay.reference].iter().any(|s| s.len() > 300)
+                {
+                    return Err(refused("Check the purchase time, card, label and reference."));
+                }
+            }
             "Rate" if self.currency != "CHF" => (),
             "Income" | "Expense" => {
                 date(&self.date)?;
@@ -173,14 +225,18 @@ fn revision(content: &crate::Content) -> String {
 
 impl Replica {
     // Reject stale forms, including a deletion while the form was open.
-    fn check_finance(&self, id: &str, expected: &str) -> Result<()> {
-        if self.get(id).is_some_and(|i| i.content.kind == KIND && revision(&i.content) == expected) {
-            Ok(())
+    fn check_finance(&self, id: &str, expected: &str) -> Result<String> {
+        if let Some(i) = self
+            .get(id)
+            .filter(|i| matches!(i.content.kind.as_str(), KIND | PURCHASE) && revision(&i.content) == expected)
+        {
+            Ok(i.content.kind)
         } else {
             Err(refused("This record changed. Close and reopen it before trying again."))
         }
     }
 
+    /// An empty ID on return means a duplicate purchase was skipped.
     pub fn save_finance(&mut self, id: &str, expected: &str, input: &str, now: i64) -> Result<String> {
         let entry: Entry = serde_json::from_str(input).map_err(|_| refused("Check the values."))?;
         entry.validate()?;
@@ -193,9 +249,23 @@ impl Replica {
         }
         let fields = [("entry".to_owned(), json!(entry))].into_iter().collect();
         if id.is_empty() {
-            self.create(KIND, fields, now)
+            // Check and insert under the same replica lock, including unsynced imports.
+            if entry.apple_pay.is_some()
+                && self.live_items().any(|(_, c, _)| {
+                    c.kind == PURCHASE
+                        && c.fields
+                            .get("entry")
+                            .and_then(|v| serde_json::from_value::<Entry>(v.clone()).ok())
+                            .is_some_and(|old| entry.duplicate(&old))
+                })
+            {
+                return Ok(String::new());
+            }
+            self.create(entry.storage_kind(), fields, now)
         } else {
-            self.check_finance(id, expected)?;
+            if self.check_finance(id, expected)? != entry.storage_kind() {
+                return Err(refused("Cannot change the record source."));
+            }
             self.update(id, fields, now)?;
             Ok(id.into())
         }
@@ -235,12 +305,15 @@ impl Replica {
         let mut rates = BTreeMap::from([("CHF".to_string(), 1.)]);
         let mut entries = vec![];
         let mut issues = BTreeSet::new();
-        for (id, content, _) in self.live_items().filter(|(_, c, _)| c.kind == KIND) {
+        for (id, content, _) in self.live_items().filter(|(_, c, _)| matches!(c.kind.as_str(), KIND | PURCHASE)) {
             let entry: Entry = serde_json::from_value(content.fields.get("entry").cloned().unwrap_or_default())
                 .map_err(|_| refused("Unknown finance record."))?;
             entry.validate()?;
             let conflict = content.conflict_of.as_ref().is_some_and(|original| self.get(original).is_some());
-            if conflict {
+            if entry.storage_kind() != content.kind {
+                return Err(refused("Unknown finance record source."));
+            }
+            if conflict && entry.apple_pay.is_none() {
                 issues.insert("Resolve conflict copies before using totals.".to_string());
             }
             if entry.kind == "Rate" && rates.insert(entry.currency.clone(), entry.amount).is_some() {
@@ -256,7 +329,7 @@ impl Replica {
             let included = !plan.excluded.contains(id);
             let mut next = None;
             let mut fx = 1.;
-            if e.kind != "Rate" && e.currency != plan.currency {
+            if e.apple_pay.is_none() && e.kind != "Rate" && e.currency != plan.currency {
                 for code in [&e.currency, &plan.currency] {
                     if !rates.contains_key(code) {
                         issues.insert(format!("Add a {code} exchange rate."));
@@ -275,7 +348,7 @@ impl Replica {
                 baseline.loans.push(loan);
             }
             match e.kind.as_str() {
-                "Rate" | "Loan" => (),
+                "Rate" | "Loan" | "Purchase" => (),
                 "Account" => {
                     liquidity += value;
                     baseline.deposit(value.max(0.), e.credit_rate);
@@ -350,6 +423,83 @@ mod tests {
         let mut plan = json!({"today":"2028-01-31","years":1,"currency":"CHF","growth":0,"inflation":0,"spending":100,"excluded":[]});
         plan.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
         serde_json::from_str::<Value>(&r.finance_report(&plan.to_string()).unwrap()).unwrap()["totals"].take()
+    }
+
+    #[test]
+    fn apple_pay_history_syncs_without_changing_plans_or_requiring_fx() {
+        let mut r = Replica::new([1; 32]);
+        add(
+            &mut r,
+            json!({"kind":"Expense","name":"Coffee","amount":4.5,"currency":"CHF","date":"2028-01-31","repeat":"Once"}),
+        );
+        let before = report(&r, vec![]);
+        let mut purchase = json!({"kind":"Purchase","name":"Coffee","amount":4.5,"currency":"EUR","date":"2028-01-31",
+            "applePay":{"card":"Travel","label":"Food","at":1832889600000_i64}});
+        let id = add(&mut r, purchase.clone());
+        assert!(!id.is_empty());
+        let after = report(&r, vec![]);
+        assert_eq!(before["totals"], after["totals"]);
+        assert_eq!(after["issues"], json!([]));
+        let row = after["rows"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap();
+        assert!(row["next"].is_null());
+        let rev = row["revision"].as_str().unwrap();
+        purchase["applePay"]["label"] = json!("Breakfast");
+        r.save_finance(&id, rev, &purchase.to_string(), 456).unwrap();
+        assert!(r.delete_finance(&id, rev, 789).is_err());
+        let mut server = crate::replica::testing::MemoryServer::default();
+        let mut other = Replica::new([1; 32]);
+        for device in [&mut r, &mut other] {
+            let response = server.sync(&device.begin_sync().unwrap());
+            device.finish_sync(&response).unwrap();
+        }
+        let item = other.get(&id).unwrap().content;
+        assert_eq!(item.fields["entry"]["applePay"]["label"], "Breakfast");
+        assert!(add(&mut other, purchase.clone()).is_empty());
+        other.delete_finance(&id, &revision(&item), 789).unwrap();
+        assert!(!add(&mut other, purchase).is_empty());
+    }
+
+    #[test]
+    fn apple_pay_retries_use_reference_or_short_time_window() {
+        let mut r = Replica::new([1; 32]);
+        let p = json!({"kind":"Purchase","name":"Corner Shop","amount":12.45,"currency":"CHF","date":"2028-01-31",
+            "applePay":{"card":"Daily","at":1832889600000_i64}});
+        add(&mut r, p.clone());
+        let mut retry = p.clone();
+        retry["name"] = json!("  corner   SHOP");
+        retry["date"] = json!("2028-01-30");
+        retry["applePay"] = json!({"card":"daily ","at":1832889480000_i64,"label":"Lunch"});
+        assert!(add(&mut r, retry.clone()).is_empty());
+        retry["applePay"]["at"] = json!(1832889479999_i64);
+        assert!(!add(&mut r, retry).is_empty());
+        for (path, value) in [
+            ("/amount", json!(12.46)),
+            ("/currency", json!("EUR")),
+            ("/name", json!("Cafe")),
+            ("/applePay/card", json!("Work")),
+        ] {
+            let mut different = p.clone();
+            *different.pointer_mut(path).unwrap() = value;
+            assert!(!add(&mut r, different).is_empty());
+        }
+        let mut r = Replica::new([1; 32]);
+        let mut tagged = p.clone();
+        for reference in ["a", "b"] {
+            tagged["applePay"]["reference"] = json!(reference);
+            assert!(!add(&mut r, tagged.clone()).is_empty());
+        }
+        tagged["applePay"]["at"] = json!(1832889900000_i64);
+        assert!(add(&mut r, tagged).is_empty());
+        for (path, value) in [
+            ("/kind", json!("Account")),
+            ("/applePay", Value::Null),
+            ("/amount", json!(-1)),
+            ("/applePay/at", json!(0)),
+        ] {
+            let mut invalid = p.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(r.save_finance("", "", &invalid.to_string(), 123).is_err());
+        }
     }
 
     #[test]

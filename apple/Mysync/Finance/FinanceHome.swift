@@ -41,6 +41,10 @@ struct FinanceHome: View {
         report.rows.filter { $0.entry.payment }.sorted { ($0.next ?? "z") < ($1.next ?? "z") }
     }
 
+    private var purchases: [FinanceRow] {
+        report.rows.filter { $0.entry.applePay != nil }.sorted { ($0.entry.applePay?.at ?? 0) > ($1.entry.applePay?.at ?? 0) }
+    }
+
     var body: some View {
         Group {
             if sideBySide {
@@ -65,7 +69,7 @@ struct FinanceHome: View {
         case .accounts: report.rows.filter { $0.entry.kind == "Account" }.count
         case .investments: report.rows.filter { $0.entry.kind == "Investment" }.count
         case .loans: report.rows.filter { $0.entry.loan != nil }.count
-        case .payments: payments.count
+        case .payments: payments.count + purchases.count
         default: nil
         }
     }
@@ -90,7 +94,7 @@ struct FinanceHome: View {
         return report.rows.filter { row in
             let e = row.entry
             if query.isEmpty { return e.kind == "Account" }
-            return [e.name, e.kind, e.currency, e.symbol].contains { $0.localizedCaseInsensitiveContains(query) }
+            return [e.name, e.kind, e.currency, e.symbol, e.applePay?.details ?? ""].contains { $0.localizedCaseInsensitiveContains(query) }
         }
     }
 
@@ -177,6 +181,15 @@ struct FinanceHome: View {
                 Section("Planned payments") { ForEach(payments) { row in record(row) } }
                 add("Expense", "Add payment")
                 Text("Schedules affect forecasts only. Update balances separately.").font(.footnote).foregroundStyle(.secondary)
+                Section("Apple Pay purchases") {
+                    DisclosureGroup("Set up iPhone imports") {
+                        Text("In Shortcuts on iOS 17 or later, create a Transaction automation for your card. Choose Run Immediately and add Log Apple Pay Purchase.")
+                        Text("Use the transaction’s Amount and Merchant. Set a currency code or leave it blank for your reporting currency. Optionally add a card nickname and a label.")
+                        Text("Add Show Notification with the action result to see if a possible duplicate was skipped.")
+                    }.font(.subheadline)
+                    ForEach(purchases) { row in record(row) }
+                    Text("Purchase history leaves balances and forecasts unchanged.").font(.footnote).foregroundStyle(.secondary)
+                }
             case .simulations:
                 if let totals = report.totals { FinanceSimulation(finance: finance, totals: totals) }
             }
@@ -269,7 +282,11 @@ struct FinanceHome: View {
                 VStack(alignment: .leading, spacing: 4) {
                     if row.conflict { Text("Conflict copy").foregroundStyle(.orange) }
                     Text(e.name).font(.headline)
-                    if e.payment {
+                    if let purchase = e.applePay {
+                        Label(purchase.details, systemImage: "creditcard.fill").font(.caption).foregroundStyle(Color.mysync)
+                        Text(purchase.date.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if e.payment {
                         Text("\(e.kind) · \(e.frequency) · \(row.next ?? "Past")")
                             .font(.caption).foregroundStyle(.secondary)
                     } else if let loan = e.loan {
@@ -300,6 +317,8 @@ struct FinanceHome: View {
                 Spacer()
                 if e.kind == "Rate" {
                     Text("CHF " + String(e.amount))
+                } else if e.applePay != nil {
+                    Text(-e.amount, format: .currency(code: e.currency)).monospacedDigit()
                 } else {
                     Text(asLoan && e.kind == "Account" ? max(0, -e.amount) : e.total, format: .currency(code: e.currency)).monospacedDigit()
                 }

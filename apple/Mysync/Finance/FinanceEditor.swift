@@ -32,6 +32,7 @@ struct FinanceEditor: View {
     @State private var borrowing: Bool
     @State private var hasMaturity: Bool
     @State private var maturity: Date
+    @State private var purchaseLabel: String
     @State private var investmentLabel: String
     @State private var hasDate: Bool
     @State private var busy = false
@@ -41,6 +42,7 @@ struct FinanceEditor: View {
     init(finance: FinanceModel, row: FinanceRow) {
         self.finance = finance
         _row = State(initialValue: row)
+        _purchaseLabel = State(initialValue: row.entry.applePay?.label ?? "")
         _investmentLabel = State(initialValue: row.entry.investmentLabel)
         _hasDate = State(initialValue: row.id.isEmpty || !row.entry.date.isEmpty)
         let loan = row.entry.loan ?? FinanceLoan()
@@ -79,41 +81,51 @@ struct FinanceEditor: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    if row.entry.payment {
-                        Picker("Direction", selection: $row.entry.kind) {
-                            Text("Expense").tag("Expense")
-                            Text("Income").tag("Income")
-                        }.pickerStyle(.segmented)
+                if let purchase = row.entry.applePay {
+                    Section("Apple Pay") {
+                        LabeledContent("Merchant", value: row.entry.name)
+                        LabeledContent("Amount", value: row.entry.amount.formatted(.currency(code: row.entry.currency)))
+                        LabeledContent("Purchased", value: purchase.date.formatted(date: .abbreviated, time: .shortened))
+                        if !purchase.card.isEmpty { LabeledContent("Card", value: purchase.card) }
+                        TextField("Label", text: $purchaseLabel)
                     }
-                    if stock {
-                        TextField("Name or ticker", text: $investmentLabel).autocorrectionDisabled()
-                        decimal("Units", $units)
-                    } else if !rate {
-                        TextField("Name", text: $row.entry.name)
-                    }
-                    CurrencyPicker(code: $row.entry.currency, title: "Currency", rate: rate)
-                    if bank {
-                        LabeledContent("Cash balance") {
-                            TextField("Cash balance", text: $amount).keyboardType(.numbersAndPunctuation)
-                                .multilineTextAlignment(.trailing)
-                                .onChange(of: negative) { value in if value { borrowing = true } }
+                } else {
+                    Section {
+                        if row.entry.payment {
+                            Picker("Direction", selection: $row.entry.kind) {
+                                Text("Expense").tag("Expense")
+                                Text("Income").tag("Income")
+                            }.pickerStyle(.segmented)
                         }
-                    } else {
-                        decimal(amountLabel, $amount)
-                    }
-                    if row.entry.snapshot {
-                        if hasDate {
-                            DatePicker(stock ? "Price as of" : "Balance as of", selection: $start,
-                                       in: ...Date(), displayedComponents: .date)
+                        if stock {
+                            TextField("Name or ticker", text: $investmentLabel).autocorrectionDisabled()
+                            decimal("Units", $units)
+                        } else if !rate {
+                            TextField("Name", text: $row.entry.name)
+                        }
+                        CurrencyPicker(code: $row.entry.currency, title: "Currency", rate: rate)
+                        if bank {
+                            LabeledContent("Cash balance") {
+                                TextField("Cash balance", text: $amount).keyboardType(.numbersAndPunctuation)
+                                    .multilineTextAlignment(.trailing)
+                                    .onChange(of: negative) { value in if value { borrowing = true } }
+                            }
                         } else {
-                            Button(stock ? "Set price date" : "Set balance date") { hasDate = true }
+                            decimal(amountLabel, $amount)
                         }
-                    }
-                    if row.entry.payment {
-                        DatePicker("First date", selection: $start, displayedComponents: .date)
-                        Picker("Frequency", selection: $row.entry.frequency) {
-                            ForEach(["Once", "Weekly", "Monthly", "Quarterly", "Yearly"], id: \.self) { Text($0) }
+                        if row.entry.snapshot {
+                            if hasDate {
+                                DatePicker(stock ? "Price as of" : "Balance as of", selection: $start,
+                                           in: ...Date(), displayedComponents: .date)
+                            } else {
+                                Button(stock ? "Set price date" : "Set balance date") { hasDate = true }
+                            }
+                        }
+                        if row.entry.payment {
+                            DatePicker("First date", selection: $start, displayedComponents: .date)
+                            Picker("Frequency", selection: $row.entry.frequency) {
+                                ForEach(["Once", "Weekly", "Monthly", "Quarterly", "Yearly"], id: \.self) { Text($0) }
+                            }
                         }
                     }
                 }
@@ -227,6 +239,11 @@ struct FinanceEditor: View {
     }
 
     private func save() {
+        if row.entry.applePay != nil {
+            row.entry.applePay?.label = purchaseLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            persist()
+            return
+        }
         guard let value = financeNumber(amount) else { message = "Enter the amount without thousands separators."; return }
         row.entry.amount = value
         if bank {
@@ -251,6 +268,10 @@ struct FinanceEditor: View {
         }
         if rate { row.entry.name = row.entry.currency }
         if row.entry.payment || row.entry.snapshot { row.entry.date = FinancePlan.calendarDay.string(from: start) }
+        persist()
+    }
+
+    private func persist() {
         do { try finance.save(row); dismiss() }
         catch { message = words(error) }
     }

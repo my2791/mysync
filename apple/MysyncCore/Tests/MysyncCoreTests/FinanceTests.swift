@@ -16,6 +16,26 @@ final class FinanceTests: XCTestCase {
         }
     }
 
+    func testShortcutPurchaseRetry() throws {
+        let replica = try Replica(masterKey: String(repeating: "A", count: 43), records: [])
+        let input = """
+        {"kind":"Purchase","name":"Cafe","currency":"EUR","amount":4.5,"date":"2027-01-01","repeat":"Once",
+         "applePay":{"at":1798761600000,"label":"Coffee","card":"Everyday","reference":""}}
+        """
+        XCTAssertFalse(try replica.saveFinance(id: "", revision: "", input: input, now: 100).isEmpty)
+        XCTAssertTrue(try replica.saveFinance(id: "", revision: "", input: input, now: 101).isEmpty)
+        let plan = """
+        {"today":"2027-01-01","currency":"CHF","years":1,"growth":0,"inflation":0,"spending":100,"excluded":[]}
+        """
+        let answer = try replica.financeReport(plan: plan)
+        let report = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(answer.utf8)) as? [String: Any])
+        let rows = try XCTUnwrap(report["rows"] as? [[String: Any]])
+        XCTAssertEqual(rows.count, 1)
+        let entry = try XCTUnwrap(rows.first?["entry"] as? [String: Any])
+        XCTAssertEqual((entry["applePay"] as? [String: Any])?["label"] as? String, "Coffee")
+        XCTAssertEqual((report["totals"] as? [String: Any])?["expenses"] as? Double, 0)
+    }
+
     func testLombardLoanInSwiftReport() throws {
         let replica = try Replica(masterKey: String(repeating: "A", count: 43), records: [])
         let fund = #"{"kind":"Investment","name":"VT","currency":"CHF","amount":100,"units":10,"date":"2026-12-30"}"#
