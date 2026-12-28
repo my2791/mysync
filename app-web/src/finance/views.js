@@ -407,11 +407,11 @@ export function dashboard(replica, changed, status, demo) {
         ),
         chart(baseline, scenario, plan, money),
         h('.lineup.keys', {}, h('b', {}, 'Simulation'), h('span', {}, 'Current plan · ' + end(baseline))),
-        loans.some((r) => !plan.excluded.includes(r.id)) && loanResult(scenario, money),
+        loans.some((r) => !plan.excluded.includes(r.id)) && loanResult(scenario, money, loans),
         h(
           'p.hint',
           {},
-          'Both plans use the same constant annual return and inflation. Income stays flat. Recurring expenses rise with inflation. Surplus stays in cash. Unfunded costs draw on cash, then investments. Market drops and rate changes apply only to the simulation. One-time expenses stay fixed.',
+          'Both plans use the same constant annual return and inflation. Income stays flat. Recurring expenses rise with inflation. Income pays down the selected account’s borrowing before earning credit interest. Expenses can take it below zero if borrowing is enabled. Market drops and rate changes apply only to the simulation. One-time expenses stay fixed.',
         ),
         h(
           'p.hint',
@@ -499,7 +499,7 @@ export function dashboard(replica, changed, status, demo) {
       h(
         'p.hint',
         {},
-        'Uncheck any item to leave it out. Accounts include their own borrowing. Linked investments have their own switches.',
+        'Accounts include their own borrowing. Payments on excluded accounts use shared cash unless you also uncheck the payment.',
       ),
     )
     for (const kind of ['Income', 'Expense', 'Account', 'Investment', 'Loan']) {

@@ -129,11 +129,18 @@ struct FinanceEditor: View {
                         }
                     }
                 }
-                if stock {
+                if stock || row.entry.payment {
                     Section {
                         Picker("Account (optional)", selection: $row.entry.account) {
-                            Text("None").tag("")
+                            if row.entry.payment {
+                                Text(accounts.count == 1 ? "Automatic · " + accounts[0].entry.name : "Automatic · Shared cash").tag("")
+                            } else {
+                                Text("None").tag("")
+                            }
                             ForEach(accounts) { account in Text(account.entry.name).tag(account.id) }
+                        }
+                        if row.entry.payment {
+                            hint("Automatic uses your only account, or shared cash if you have several. Income reduces borrowing on the selected account first.")
                         }
                     }
                 }
@@ -201,7 +208,8 @@ struct FinanceEditor: View {
                 hint("Otherwise, interest is paid from cash.")
             }
             decimal("Monthly principal repayment", $repayment)
-            hint("Amount paid towards the borrowed sum each month, excluding interest. Enter 0 for interest-only loans.")
+            hint(bank ? "Enter 0 if deposits are your only repayments. An extra repayment uses other cash or investments."
+                      : "Amount paid towards the borrowed sum each month, excluding interest. Enter 0 for interest-only loans.")
             Toggle("Set maturity", isOn: $hasMaturity)
             if hasMaturity { DatePicker("Maturity", selection: $maturity, displayedComponents: .date) }
         }

@@ -67,6 +67,7 @@ struct FinanceRow: Decodable, Identifiable {
 
 struct Projection: Decodable {
     let points: [Double]
+    let balances: [String: Double]
     let shortfall: Int?
     let drawn, interest, capitalised, debt, service: Double
 
