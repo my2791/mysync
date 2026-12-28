@@ -18,7 +18,8 @@ export function edit(replica, changed, base, type, row, records) {
   const name = input(label, { maxlength: stock ? 300 : 100 })
   const kind = select(['Expense', 'Income'], e.kind, 'Direction')
   const units = number(e.units)
-  const amount = number(e.amount)
+  const bank = type === 'Account'
+  const amount = bank ? input(e.amount, { type: 'number', step: 'any' }) : number(e.amount)
   const date = input(row ? e.date : day(), { type: 'date', max: payment ? undefined : day() })
   const repeat = select(['Once', 'Weekly', 'Monthly', 'Quarterly', 'Yearly'], e.repeat, 'Frequency')
   const current = e.currency || (rate ? 'USD' : base)
@@ -50,56 +51,88 @@ export function edit(replica, changed, base, type, row, records) {
   if (stock) form.append(h('.pair', {}, field('Units', units), field('Price as of', date)))
   else if (payment) form.append(h('.pair', {}, field('First date', date), field('Frequency', repeat)))
   else if (!rate) form.append(field('Balance as of', date))
-  let readLoan
-  if (type === 'Loan') {
+  const accounts = records.filter((r) => r.entry.kind === 'Account')
+  let account
+  if (stock) {
+    account = h(
+      'select',
+      {},
+      h('option', { value: '' }, 'None'),
+      accounts.map(({ id, entry }) => h('option', { value: id, selected: e.account === id }, entry.name)),
+    )
+    form.append(field('Account (optional)', account))
+  }
+  let readLoan, creditRate
+  if (bank || type === 'Loan') {
     const terms = e.loan || {}
     const kind = select(['Lombard', 'Mortgage', 'Personal'], terms.kind || 'Lombard', 'Loan type')
-    const rate = number(terms.rate)
-    const variable = select(['Variable', 'Fixed'], terms.variable === false ? 'Fixed' : 'Variable', 'Rate type')
+    const rate = number(terms.rate ?? (bank ? 0 : undefined))
     const frequency = select(['Monthly', 'Quarterly', 'Yearly'], terms.frequency || 'Monthly', 'Interest frequency')
     const capitalise = h('input', { type: 'checkbox', checked: terms.capitalise })
+    const accrued = number(terms.accruedDate ? terms.accrued : '')
+    accrued.required = false
+    accrued.placeholder = 'Optional'
+    const accruedDate = input(terms.accruedDate || day(), { type: 'date', max: day() })
+    accrued.oninput = () => {
+      accruedDate.disabled = accrued.value === ''
+    }
+    accrued.oninput()
     const repayment = number(terms.repayment ?? 0)
     const maturity = input(terms.maturity, { type: 'date', required: false })
-    const limit = number(terms.limit)
-    const maxLtv = number(terms.maxLtv ?? 50)
-    const holdings = records.filter((r) => r.entry.kind === 'Investment')
-    const checks = holdings.map(({ id }) => h('input', { type: 'checkbox', checked: terms.collateral?.includes(id) }))
-    const secured = h(
-      'fieldset.pledge',
+    const loanFields = h(
+      'fieldset.loanFields',
       {},
-      h('.pair', {}, field('Credit limit', limit), field('Maximum LTV (%)', maxLtv)),
-      h('strong', {}, 'Pledged investments'),
-      holdings.length
-        ? holdings.map(({ entry }, i) => h('label.check', {}, checks[i], entry.name))
-        : h('p.hint', {}, 'Add an investment before opening a Lombard loan.'),
-      h('small', {}, 'Loan-to-value (LTV) compares the balance with the full market value of these holdings.'),
-    )
-    kind.onchange = () => {
-      secured.hidden = secured.disabled = kind.value !== 'Lombard'
-    }
-    kind.onchange()
-    form.append(
-      field('Loan type', kind),
-      secured,
-      h('.pair', {}, field('Annual rate (%)', rate), field('Rate type', variable)),
+      field(bank ? 'Debit interest rate (%)' : 'Annual rate (%)', rate),
+      bank && h('small', {}, 'Annual interest charged on negative cash. When posted, it increases the amount owed.'),
+      h('.pair', {}, field('Accrued interest', accrued), field('Interest as of', accruedDate)),
+      h('small', {}, 'Enter unpaid interest separately. Leave blank if already included in the outstanding balance.'),
       field('Interest frequency', frequency),
-      h('label.check', {}, capitalise, 'Capitalise interest when due'),
+      !bank && h('label.check', {}, capitalise, 'Add interest to the loan when due'),
+      !bank && h('small', {}, 'Otherwise, interest is paid from cash.'),
       field('Monthly principal repayment', repayment),
+      h(
+        'small',
+        {},
+        'Amount paid towards the borrowed sum each month, excluding interest. Enter 0 for interest-only loans.',
+      ),
       field('Maturity (optional)', maturity),
-      h('small', {}, 'Record any cash still held in Accounts. Do not duplicate loan payments under Payments.'),
+      h('small', {}, 'Do not duplicate scheduled repayments under Payments.'),
     )
-    readLoan = () => ({
-      kind: kind.value,
-      rate: +rate.value,
-      variable: variable.value === 'Variable',
-      frequency: frequency.value,
-      capitalise: capitalise.checked,
-      repayment: +repayment.value,
-      maturity: maturity.value,
-      limit: secured.disabled ? 0 : +limit.value,
-      maxLtv: secured.disabled ? 0 : +maxLtv.value,
-      collateral: secured.disabled ? [] : holdings.filter((_, i) => checks[i].checked).map((r) => r.id),
-    })
+    if (bank) {
+      creditRate = number(e.creditRate || '')
+      creditRate.required = false
+      creditRate.placeholder = 'Optional'
+      const borrowing = h('input', { type: 'checkbox', checked: !!e.loan })
+      const refresh = () => {
+        borrowing.disabled = +amount.value < 0
+        if (borrowing.disabled) borrowing.checked = true
+        loanFields.hidden = loanFields.disabled = !borrowing.checked
+      }
+      borrowing.onchange = amount.oninput = refresh
+      refresh()
+      form.append(
+        h('small', {}, 'Enter cash only. A negative balance is already debt. Do not enter it again under Loans.'),
+        field('Credit interest rate (%)', creditRate),
+        h('small', {}, 'Annual interest earned on positive cash.'),
+        h('label.check', {}, borrowing, 'Lombard borrowing'),
+      )
+    } else {
+      form.append(field('Loan type', kind))
+    }
+    form.append(loanFields)
+    readLoan = () =>
+      loanFields.disabled
+        ? undefined
+        : {
+            kind: kind.value,
+            rate: +rate.value,
+            frequency: frequency.value,
+            capitalise: bank || capitalise.checked,
+            accrued: +accrued.value,
+            accruedDate: accrued.value !== '' ? accruedDate.value : '',
+            repayment: +repayment.value,
+            maturity: maturity.value,
+          }
   }
   if (rate) {
     const hint = h('p.hint', {}, 'Frankfurter receives the currency pair.')
@@ -130,7 +163,6 @@ export function edit(replica, changed, base, type, row, records) {
     })
     form.append(h('.lookup', {}, lookup, hint))
   }
-  if (type === 'Account') form.append(h('p.hint', {}, 'Exclude investments recorded separately.'))
   const save = h('button.primary', { type: 'submit' }, row ? 'Save changes' : 'Save')
   const remove = button(
     'Delete',
@@ -156,10 +188,12 @@ export function edit(replica, changed, base, type, row, records) {
       currency: currency.value,
     }
     if (readLoan) entry.loan = readLoan()
+    if (bank) entry.creditRate = +creditRate.value
     if (!rate) entry.date = date.value
     if (payment) entry.repeat = repeat.value
     if (stock) {
       entry.units = +units.value
+      entry.account = account.value
       if (e.symbol && name.value === label) Object.assign(entry, { name: e.name, symbol: e.symbol })
     }
     try {

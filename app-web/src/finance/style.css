@@ -52,7 +52,6 @@
 .scale { flex-direction:column; margin:-9px 0; text-align:right; }
 .dates { grid-column:2; }
 .plot { position:relative; height:188px; }
-.plot .marginMarker { position:absolute; top:0; bottom:0; border-left:2px dashed var(--danger); opacity:0.75; }
 .plot svg { width:100%; height:100%; overflow:visible; }
 .plot i { position:absolute; transform:translate(-50%,-50%); width:12px; height:12px; border:2px solid var(--paper); border-radius:50%; background:var(--accent); }
 .plot output { position:absolute; top:28%; transform:translateX(-50%); background:var(--text); color:var(--paper); padding:5px 9px; border-radius:6px; pointer-events:none; }
@@ -149,16 +148,15 @@
 .loanSummary { margin:18px 0; padding-top:14px; border-top:1px solid var(--line); overflow-wrap:anywhere; }
 .loanMetrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(130px,100%),1fr)); gap:12px 16px; margin-bottom:14px; }
 .loanMetrics strong { display:block; margin-top:3px; }
-.creditLine { margin-top:14px; }
-.creditLine progress { display:block; width:100%; height:9px; margin:5px 0; accent-color:var(--accent); }
-.creditLine .lineup { flex-wrap:wrap; gap:4px; }
-.creditLine span { font-size:13px; }
 .alert { color:var(--danger); margin-top:8px; display:block; }
-.callout { padding:12px 14px; background:var(--warn-bg); color:var(--warn-text); border-radius:10px; line-height:1.55; }
 .borrowing label { display:grid; gap:6px; margin:12px 0 6px; }
 .borrowing input,.borrowing select { width:100%; min-width:0; }
-.financeDialog .pledge { margin:0; padding:12px; border-radius:10px; border:1px solid var(--line); min-width:0; }
-.pledge strong { display:block; margin-top:14px; }
+.financeDialog .loanFields { min-width:0; margin:0; padding:0; border:none; }
+.financeDialog .loanFields:not([hidden]) { display:grid; gap:14px; }
+.finance .simRate { display:grid; gap:6px; margin-top:12px; }
+.finance .simRate input { width:100%; min-width:0; }
+.financeDialog .loanFields > small, .financeDialog form > small { margin-top:-9px; }
+.financeDialog small { line-height:1.4; }
 .financeDialog .check { display:flex; gap:9px; align-items:center; }
 .financeDialog .check input { width:18px; height:18px; padding:0; accent-color:var(--accent); }
 .financeDialog small { color:var(--muted); font-size:13px; }
