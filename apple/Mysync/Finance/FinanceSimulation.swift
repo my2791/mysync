@@ -36,8 +36,19 @@ struct FinanceSimulation: View {
                 Stepper("Month of drop: \(finance.plan.shockMonth)", value: $finance.plan.shockMonth,
                         in: 1...(finance.plan.years * 12))
             }
-            if loans.contains(where: { $0.entry.loan?.variable == true }) {
-                assumption("Variable rate change", $finance.plan.rateShift, -5...15, step: 0.25, unit: " pp")
+            ForEach(loans) { row in
+                if let loan = row.entry.loan {
+                    LabeledContent(row.entry.name + " · simulated annual rate (%)") {
+                        TextField(financeNumberText(loan.rate), value: Binding<Double?>(
+                            get: { finance.plan.loanRates[row.id] },
+                            set: { value in
+                                if let value { finance.plan.loanRates[row.id] = min(100, max(0, value)) }
+                                else { finance.plan.loanRates[row.id] = nil }
+                            }
+                        ), format: .number)
+                        .keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                    }
+                }
             }
             Button("Reset simulation") {
                 monthlyDraw = ""
@@ -45,7 +56,7 @@ struct FinanceSimulation: View {
                 finance.plan = FinancePlan(currency: currency)
             }
         }
-        Text("Turn off any item to leave it out. Accounts control cash only. Linked investments have their own switches.")
+        Text("Turn off any item to leave it out. Accounts include their own borrowing. Linked investments have their own switches.")
             .font(.footnote).foregroundStyle(.secondary)
         ForEach(["Income", "Expense", "Account", "Investment", "Loan"], id: \.self) { kind in
             let rows = finance.report.rows.filter { $0.entry.kind == kind }
@@ -95,9 +106,13 @@ struct FinanceSimulation: View {
                     }
                     Text("Leave blank or enter 0 to borrow only after cash runs out. Fixed draws start in month one.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Toggle("Capitalise interest when due", isOn: Binding(get: {
-                        finance.plan.capitalise ?? row.entry.loan?.capitalise ?? false
-                    }, set: { finance.plan.capitalise = $0 }))
+                    Text("This projection assumes the bank allows the requested borrowing.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if row.entry.kind == "Loan" {
+                        Toggle("Add interest to debt when due", isOn: Binding(get: {
+                            finance.plan.capitalise ?? row.entry.loan?.capitalise ?? false
+                        }, set: { finance.plan.capitalise = $0 }))
+                    }
                 }
             }
         }
@@ -120,25 +135,7 @@ struct FinanceSimulation: View {
             metric("Debt at end", p.debt)
             metric("Total drawn", p.drawn)
             metric("New interest", p.interest)
-            metric("Capitalised", p.capitalised)
-            metric("Available credit", p.available)
-            if let ltv = p.ltv {
-                LabeledContent("Selected loan LTV", value: ltv.formatted(.number.precision(.fractionLength(1))) + "%")
-            }
-            if let limited = p.limited { Text("Draw limited in month \(limited)").foregroundStyle(.orange) }
-            if let call = p.firstCall {
-                Text("First margin call in month \(call.month) · \(call.name)").foregroundStyle(.orange)
-                if let ltv = call.ltv {
-                    LabeledContent("LTV at call", value: ltv.formatted(.number.precision(.fractionLength(1))) + "%")
-                }
-                metric("Required cash repayment", call.repayment)
-                LabeledContent("Margin calls", value: String(p.calls))
-                metric("Total forced sales", p.forcedSales)
-            } else {
-                Text("No margin calls projected")
-            }
-            Text("Draws stop at the credit or LTV limit. Interest above the credit limit is paid in cash. A margin call uses available cash first, then sells unpledged and finally pledged investments to restore the limit.")
-                .font(.footnote).foregroundStyle(.secondary)
+            metric("Interest added to debt", p.capitalised)
         }
     }
 

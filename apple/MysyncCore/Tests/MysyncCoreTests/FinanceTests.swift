@@ -37,43 +37,40 @@ final class FinanceTests: XCTestCase {
         let dates = rows.compactMap { ($0["entry"] as? [String: Any])?["date"] as? String }
         XCTAssertEqual(dates.sorted(), ["2026-12-30", "2026-12-31"])
         XCTAssertEqual(totals["debt"] as? Double, 400)
-        XCTAssertEqual(totals["available"] as? Double, 100)
         let scenario = try XCTUnwrap(totals["scenario"] as? [String: Any])
-        let call = try XCTUnwrap(scenario["firstCall"] as? [String: Any])
-        XCTAssertEqual(call["month"] as? Int, 1)
-        XCTAssertEqual(call["repayment"] as? Double, 50)
+        XCTAssertEqual((scenario["points"] as? [Double])?.first, 600)
         XCTAssertGreaterThan(try XCTUnwrap(scenario["capitalised"] as? Double), 0)
-        XCTAssertGreaterThan(try XCTUnwrap(scenario["forcedSales"] as? Double), 100)
+        XCTAssertNil(scenario["firstCall"])
     }
 
-    func testPledgedAccountAndAccruedInterest() throws {
+    func testNegativeLiquidityAndAccruedInterest() throws {
         let replica = try Replica(masterKey: String(repeating: "A", count: 43), records: [])
-        let account = #"{"kind":"Account","name":"Broker","currency":"CHF","amount":200}"#
+        let account = """
+        {"kind":"Account","name":"Broker","currency":"CHF","amount":-400,"creditRate":0.5,
+         "loan":{"kind":"Lombard","rate":0,"frequency":"Monthly","capitalise":true,
+         "accrued":12,"accruedDate":"2026-12-30","repayment":0,"maturity":""}}
+        """
         let bank = try replica.saveFinance(id: "", revision: "", input: account, now: 100)
         let fund = """
-        {"kind":"Investment","name":"Fund","currency":"CHF","amount":80,"units":10,"account":"\(bank)"}
+        {"kind":"Investment","name":"Fund","currency":"CHF","amount":100,"units":10,"account":"\(bank)"}
         """
         _ = try replica.saveFinance(id: "", revision: "", input: fund, now: 101)
-        let loan = """
-        {"kind":"Loan","name":"Portfolio","currency":"CHF","amount":400,
-         "loan":{"kind":"Lombard","rate":0,"variable":true,"frequency":"Monthly","capitalise":false,
-         "accrued":12,"accruedDate":"2026-12-30","repayment":0,"maturity":"","limit":800,
-         "maxLtv":50,"collateral":["\(bank)"]}}
-        """
-        let id = try replica.saveFinance(id: "", revision: "", input: loan, now: 102)
         let plan = """
         {"today":"2027-01-01","currency":"CHF","years":1,"growth":0,"inflation":0,
-         "spending":100,"excluded":[],"funding":"\(id)","capitalise":true}
+         "spending":100,"excluded":[],"funding":"\(bank)","loanRates":{"\(bank)":3}}
         """
         let answer = try replica.financeReport(plan: plan)
         let report = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(answer.utf8)) as? [String: Any])
         let totals = try XCTUnwrap(report["totals"] as? [String: Any])
+        XCTAssertEqual(totals["liquidity"] as? Double, -400)
+        XCTAssertEqual(totals["cash"] as? Double, 0)
         XCTAssertEqual(totals["debt"] as? Double, 412)
-        XCTAssertEqual(totals["available"] as? Double, 100)
-        XCTAssertEqual(totals["expenses"] as? Double, 12)
+        XCTAssertEqual(totals["expenses"] as? Double, 0)
+        let baseline = try XCTUnwrap(totals["baseline"] as? [String: Any])
+        XCTAssertEqual(baseline["capitalised"] as? Double, 12)
+        XCTAssertEqual((baseline["points"] as? [Double])?.last, 588)
         let scenario = try XCTUnwrap(totals["scenario"] as? [String: Any])
-        XCTAssertEqual(scenario["capitalised"] as? Double, 12)
-        XCTAssertEqual((scenario["points"] as? [Double])?.last, 588)
+        XCTAssertEqual((scenario["points"] as? [Double])?[1], 587)
     }
 
     func testExcludingAnAccountLeavesTheBaselineIntact() throws {

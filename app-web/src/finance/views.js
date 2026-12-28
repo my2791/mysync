@@ -41,7 +41,7 @@ const defaults = () => ({
   capitalise: null,
   shock: 0,
   shockMonth: 1,
-  rateShift: 0,
+  loanRates: {},
   excluded: [],
 })
 const palette = ['#176555', '#64a594', '#f0b463', '#9399c8', '#ce8166', '#8da4b2']
@@ -210,21 +210,16 @@ export function dashboard(replica, changed, status, demo) {
         : e.kind === 'Rate'
           ? 'CHF per ' + e.currency
           : e.loan
-            ? e.loan.kind +
-              ' · ' +
-              e.loan.rate +
-              '% ' +
-              (e.loan.variable ? 'variable' : 'fixed') +
-              ' · ' +
-              e.loan.frequency.toLowerCase()
+            ? e.loan.kind + ' · ' + e.loan.rate + '% · ' + e.loan.frequency.toLowerCase()
             : 'Cash balance'
+    const accountDebt = tab === 'Loans' && e.kind === 'Account'
     const amount =
       e.kind === 'Rate'
         ? 'CHF ' + e.amount
-        : (e.kind === 'Expense' || e.loan ? '− ' : e.kind === 'Income' ? '+ ' : '') +
+        : (e.kind === 'Expense' || e.kind === 'Loan' || accountDebt ? '− ' : e.kind === 'Income' ? '+ ' : '') +
           e.currency +
           ' ' +
-          fmt(e.amount * (e.units || 1), 2)
+          fmt(accountDebt ? Math.max(0, -e.amount) : e.amount * (e.units || 1), 2)
     return button(
       [
         h('span.tile', { 'data-kind': e.kind }, icon(payment(e) || e.kind === 'Rate' ? e.kind : e.kind + 's')),
@@ -339,7 +334,6 @@ export function dashboard(replica, changed, status, demo) {
         ),
         debtSummary(rows, t, money),
         chart(t.baseline, null, plan, money),
-        t.baseline.firstCall && h('b.alert', {}, 'First projected margin call in month ' + t.baseline.firstCall.month),
         h(
           '.caption',
           {},
@@ -389,7 +383,7 @@ export function dashboard(replica, changed, status, demo) {
           'small',
           {},
           scenario.shortfall
-            ? 'First month with an uncovered cost or margin call'
+            ? 'First month with an uncovered cost'
             : 'After ' + plan.years + ' years with your changes',
         ),
         chart(baseline, scenario, plan, money),
@@ -424,6 +418,25 @@ export function dashboard(replica, changed, status, demo) {
       ),
     )
     if (loans.length) inputs.append(funding)
+    for (const { id, entry } of loans) {
+      const rate = h('input', {
+        type: 'number',
+        step: 'any',
+        min: 0,
+        max: 100,
+        inputmode: 'decimal',
+        placeholder: String(entry.loan.rate),
+        value: plan.loanRates[id] ?? '',
+        oninput: () => {
+          if (!rate.validity.valid || rate.value === '') delete plan.loanRates[id]
+          else plan.loanRates[id] = +rate.value
+          error.textContent = rate.validity.valid ? '' : 'Use 0–100%. Using the saved rate.'
+          refresh()
+        },
+      })
+      const error = h('small.alert', { role: 'status' })
+      inputs.append(h('label.simRate', {}, entry.name + ' · simulated annual rate (%)', rate), error)
+    }
     let timing
     for (const [key, title, min, max, step] of [
       ['years', 'Years', 1, 60, 1],
@@ -432,10 +445,9 @@ export function dashboard(replica, changed, status, demo) {
       ['spending', 'Recurring spending', 0, 200, 5],
       ['shock', 'Market drop', 0, 100, 5],
       ['shockMonth', 'Month of drop', 1, plan.years * 12, 1],
-      ...(loans.some((r) => r.entry.loan.variable) ? [['rateShift', 'Variable rate change', -5, 15, 0.25]] : []),
     ]) {
       const output = h('span.sliderValue')
-      const unit = key === 'years' || key === 'shockMonth' ? '' : key === 'rateShift' ? ' pp' : '%'
+      const unit = key === 'years' || key === 'shockMonth' ? '' : '%'
       const slider = h('input', {
         type: 'range',
         'aria-label': title,
@@ -468,7 +480,7 @@ export function dashboard(replica, changed, status, demo) {
       h(
         'p.hint',
         {},
-        'Uncheck any item to leave it out. Accounts control cash only. Linked investments have their own switches.',
+        'Uncheck any item to leave it out. Accounts include their own borrowing. Linked investments have their own switches.',
       ),
     )
     for (const kind of ['Income', 'Expense', 'Account', 'Investment', 'Loan']) {
@@ -485,7 +497,7 @@ export function dashboard(replica, changed, status, demo) {
               checked: !plan.excluded.includes(id),
               onchange: (event) => {
                 plan.excluded = event.target.checked ? plan.excluded.filter((x) => x !== id) : [...plan.excluded, id]
-                if (kind === 'Loan') funding.replaceChildren(borrowing(rows, plan, refresh))
+                if (e.loan) funding.replaceChildren(borrowing(rows, plan, refresh))
                 refresh()
               },
             }),
@@ -506,7 +518,7 @@ export function dashboard(replica, changed, status, demo) {
     showShortcuts()
     const counts = {
       Accounts: rows.filter((r) => r.entry.kind === 'Account').length,
-      Loans: rows.filter((r) => r.entry.kind === 'Loan').length,
+      Loans: rows.filter((r) => r.entry.loan).length,
       Investments: rows.filter((r) => r.entry.kind === 'Investment').length,
       Payments: payments.length,
     }
@@ -547,14 +559,15 @@ export function dashboard(replica, changed, status, demo) {
     if (tab === 'Overview' && t) main.append(overview(rows, t, payments))
     else if (tab === 'Simulations' && t) main.append(simulations(rows, t))
     else if (specific) {
-      const here = tab === 'Payments' ? payments : rows.filter((r) => r.entry.kind === type)
+      const here =
+        tab === 'Payments' ? payments : rows.filter((r) => (type === 'Loan' ? r.entry.loan : r.entry.kind === type))
       const sub =
         tab === 'Loans'
           ? 'Outstanding debt'
           : tab === 'Payments'
             ? 'Next month’s cash flow'
             : tab === 'Accounts'
-              ? 'Total cash'
+              ? 'Net liquidity'
               : 'Market value'
       main.append(
         h(
@@ -572,7 +585,7 @@ export function dashboard(replica, changed, status, demo) {
                     : tab === 'Payments'
                       ? t.income - t.expenses
                       : tab === 'Accounts'
-                        ? t.cash
+                        ? t.liquidity
                         : t.stocks,
                   2,
                 ),
@@ -582,11 +595,11 @@ export function dashboard(replica, changed, status, demo) {
             'p.hint',
             {},
             tab === 'Loans'
-              ? 'Add a Lombard loan, mortgage or personal loan. Model borrowing and market drops in Simulations.'
+              ? 'Includes borrowing on cash accounts. Only add loans that are separate from those balances.'
               : tab === 'Payments'
                 ? 'Planned payments affect projections only. Update account balances separately.'
                 : tab === 'Accounts'
-                  ? 'Enter cash balances only. List securities separately under Investments.'
+                  ? 'Enter cash as shown by your bank. A negative balance also appears in Loans and counts once.'
                   : 'Prices are snapshots. Open a holding to update its price.',
           ),
           list(here, type),

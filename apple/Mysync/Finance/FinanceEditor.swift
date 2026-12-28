@@ -28,8 +28,8 @@ struct FinanceEditor: View {
     @State private var accrued: String
     @State private var accruedDate: Date
     @State private var repayment: String
-    @State private var limit: String
-    @State private var maxLtv: String
+    @State private var creditRate: String
+    @State private var borrowing: Bool
     @State private var hasMaturity: Bool
     @State private var maturity: Date
     @State private var investmentLabel: String
@@ -45,12 +45,12 @@ struct FinanceEditor: View {
         _hasDate = State(initialValue: row.id.isEmpty || !row.entry.date.isEmpty)
         let loan = row.entry.loan ?? FinanceLoan()
         _terms = State(initialValue: loan)
-        _interest = State(initialValue: row.id.isEmpty ? "" : financeNumberText(loan.rate))
+        _interest = State(initialValue: row.id.isEmpty && row.entry.kind == "Loan" ? "" : financeNumberText(loan.rate))
         _accrued = State(initialValue: loan.accruedDate.isEmpty ? "" : financeNumberText(loan.accrued))
         _accruedDate = State(initialValue: FinancePlan.calendarDay.date(from: loan.accruedDate) ?? Date())
         _repayment = State(initialValue: financeNumberText(loan.repayment))
-        _limit = State(initialValue: row.id.isEmpty ? "" : financeNumberText(loan.limit))
-        _maxLtv = State(initialValue: financeNumberText(loan.maxLtv))
+        _creditRate = State(initialValue: row.entry.creditRate == 0 ? "" : financeNumberText(row.entry.creditRate))
+        _borrowing = State(initialValue: row.entry.loan != nil)
         _hasMaturity = State(initialValue: !loan.maturity.isEmpty)
         _maturity = State(initialValue: FinancePlan.calendarDay.date(from: loan.maturity) ?? Date())
         _start = State(initialValue: FinancePlan.calendarDay.date(from: row.entry.date) ?? Date())
@@ -62,7 +62,8 @@ struct FinanceEditor: View {
     private var rate: Bool { row.entry.kind == "Rate" }
     private var stock: Bool { row.entry.kind == "Investment" }
     private var accounts: [FinanceRow] { finance.report.rows.filter { $0.entry.kind == "Account" } }
-    private var investments: [FinanceRow] { finance.report.rows.filter { $0.entry.kind == "Investment" } }
+    private var bank: Bool { row.entry.kind == "Account" }
+    private var negative: Bool { (financeNumber(amount) ?? 0) < 0 }
     private var amountLabel: String {
         if rate { return "CHF per unit" }
         if stock { return "Unit price" }
@@ -92,7 +93,15 @@ struct FinanceEditor: View {
                         TextField("Name", text: $row.entry.name)
                     }
                     CurrencyPicker(code: $row.entry.currency, title: "Currency", rate: rate)
-                    decimal(amountLabel, $amount)
+                    if bank {
+                        LabeledContent("Cash balance") {
+                            TextField("Cash balance", text: $amount).keyboardType(.numbersAndPunctuation)
+                                .multilineTextAlignment(.trailing)
+                                .onChange(of: negative) { value in if value { borrowing = true } }
+                        }
+                    } else {
+                        decimal(amountLabel, $amount)
+                    }
                     if row.entry.snapshot {
                         if hasDate {
                             DatePicker(stock ? "Price as of" : "Balance as of", selection: $start,
@@ -114,14 +123,19 @@ struct FinanceEditor: View {
                             Text("None").tag("")
                             ForEach(accounts) { account in Text(account.entry.name).tag(account.id) }
                         }
-                    } footer: {
-                        Text("Link this investment to include it when the whole account is pledged.")
                     }
                 }
-                if row.entry.kind == "Account" {
-                    hint("Enter cash only. Exclude investments recorded separately.")
+                if bank {
+                    Section {
+                        hint("Enter cash only. A negative balance is already debt. Do not enter it again under Loans.")
+                        LabeledContent("Credit interest rate (%)") {
+                            TextField("Optional", text: $creditRate).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                        }
+                        hint("Annual interest earned on positive cash.")
+                        Toggle("Lombard borrowing", isOn: $borrowing).disabled(negative)
+                    }
                 }
-                if loan { loanFields }
+                if loan || (bank && (negative || borrowing)) { loanFields }
                 if rate {
                     Section {
                         Button("Fetch exchange rate") { Task { await lookup() } }.disabled(busy)
@@ -159,70 +173,31 @@ struct FinanceEditor: View {
         } footer: {
             Text("Enter unpaid interest separately. Leave blank if already included in the outstanding balance.")
         }
-        Section("Loan terms") {
-            Picker("Loan type", selection: $terms.kind) {
-                ForEach(["Lombard", "Mortgage", "Personal"], id: \.self) { Text($0) }
+        Section("Interest and repayment") {
+            if loan {
+                Picker("Loan type", selection: $terms.kind) {
+                    ForEach(["Lombard", "Mortgage", "Personal"], id: \.self) { Text($0) }
+                }
             }
-            decimal("Annual rate (%)", $interest)
-            Toggle("Variable rate", isOn: $terms.variable)
-            hint("A variable rate can change. Simulated rate changes apply only to variable loans.")
+            decimal(bank ? "Debit interest rate (%)" : "Annual rate (%)", $interest)
+            if bank { hint("Annual interest charged on negative cash. When posted, it increases the amount owed.") }
             Picker("Interest frequency", selection: $terms.frequency) {
                 ForEach(["Monthly", "Quarterly", "Yearly"], id: \.self) { Text($0) }
             }
-            Toggle("Capitalise interest when due", isOn: $terms.capitalise)
-            hint("Add unpaid interest to the loan. Future interest applies to the higher balance. Otherwise, pay from cash.")
+            if loan {
+                Toggle("Add interest to the loan when due", isOn: $terms.capitalise)
+                hint("Otherwise, interest is paid from cash.")
+            }
             decimal("Monthly principal repayment", $repayment)
             hint("Amount paid towards the borrowed sum each month, excluding interest. Enter 0 for interest-only loans.")
             Toggle("Set maturity", isOn: $hasMaturity)
             if hasMaturity { DatePicker("Maturity", selection: $maturity, displayedComponents: .date) }
         }
-        if terms.kind == "Lombard" {
-            Section("Credit line") {
-                decimal("Credit limit", $limit)
-                decimal("Maximum LTV (%)", $maxLtv)
-                hint("Loan-to-value is principal divided by pledged assets. Above this percentage, the lender may require repayment or more collateral.")
-            }
-            if !accounts.isEmpty {
-                Section("Whole accounts") {
-                    ForEach(accounts) { account in pledge(account) }
-                    hint("Includes cash and all linked investments, including future additions.")
-                }
-            }
-            if !investments.isEmpty {
-                Section("Investments") {
-                    ForEach(investments) { holding in pledge(holding) }
-                }
-            }
-            if accounts.isEmpty && investments.isEmpty {
-                Text("Add an account or investment to pledge.")
-            } else {
-                hint("Select only assets your lender accepts. All count at full value here.")
-            }
-        }
-        hint("Record any cash still held in Accounts. Do not duplicate loan payments under Payments.")
+        hint("Do not duplicate scheduled repayments under Payments.")
     }
 
     private func hint(_ text: String) -> some View {
         Text(text).font(.footnote).foregroundStyle(.secondary)
-    }
-
-    private func pledge(_ asset: FinanceRow) -> some View {
-        let included = terms.collateral.contains(asset.entry.account)
-        return Toggle(isOn: Binding(get: {
-            included || terms.collateral.contains(asset.id)
-        }, set: { selected in
-            if selected { terms.collateral.insert(asset.id) }
-            else { terms.collateral.remove(asset.id) }
-        })) {
-            VStack(alignment: .leading) {
-                Text(asset.entry.name)
-                if asset.entry.kind == "Account" {
-                    hint(asset.entry.amount.formatted(.currency(code: asset.entry.currency)) + " cash")
-                } else if let account = accounts.first(where: { $0.id == asset.entry.account }) {
-                    hint(account.entry.name)
-                }
-            }
-        }.disabled(included)
     }
 
     private func decimal(_ label: String, _ text: Binding<String>) -> some View {
@@ -246,20 +221,7 @@ struct FinanceEditor: View {
         saved.rate = annual
         saved.repayment = principal
         saved.maturity = hasMaturity ? FinancePlan.calendarDay.string(from: maturity) : ""
-        if terms.kind == "Lombard" {
-            guard let credit = financeNumber(limit), let maximum = financeNumber(maxLtv) else {
-                message = "Check the credit limit and maximum LTV."
-                return false
-            }
-            saved.limit = credit
-            saved.maxLtv = maximum
-            let ids = (accounts + investments).map(\.id)
-            saved.collateral.formIntersection(ids)
-        } else {
-            saved.limit = 0
-            saved.maxLtv = 0
-            saved.collateral = []
-        }
+        if bank { saved.capitalise = true }
         row.entry.loan = saved
         return true
     }
@@ -267,7 +229,17 @@ struct FinanceEditor: View {
     private func save() {
         guard let value = financeNumber(amount) else { message = "Enter the amount without thousands separators."; return }
         row.entry.amount = value
-        if loan && !saveLoan() { return }
+        if bank {
+            guard let credit = financeNumber(creditRate.isEmpty ? "0" : creditRate) else {
+                message = "Check the credit interest rate."
+                return
+            }
+            row.entry.creditRate = credit
+            if !borrowing && value >= 0 { row.entry.loan = nil }
+        }
+        if loan || (bank && (borrowing || value < 0)) {
+            if !saveLoan() { return }
+        }
         if stock {
             guard let count = financeNumber(units) else { message = "Enter units without thousands separators."; return }
             row.entry.units = count

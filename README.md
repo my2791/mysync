@@ -417,75 +417,49 @@ These are manual snapshots. Changing the date alone leaves the amount
 unchanged. Projections start today using the values you entered, without
 reconstructing market moves, transactions or interest since the capture date.
 
-**Loans** tracks Lombard credit lines, mortgages and personal loans.
-Update MyFinance on all devices before using account pledges or accrued
-interest. Older versions can omit those details when editing records.
+**Accounts and loans.** Update MyFinance on all devices before saving a
+negative balance. Older clients cannot read accounts with borrowing terms.
 
-Enter the outstanding principal in the loan currency. If your statement
-lists accrued interest separately, enter the unpaid amount and **Interest
-as of** date. Leave it blank if it is already included in principal.
-This interest counts towards debt immediately and is paid or capitalised
-at the first scheduled posting. **New interest** counts only interest
-accruing during the forecast. Only principal counts towards the LTV and
-credit limit until interest is capitalised.
+Enter the signed cash balance shown by your bank. For example, CHF −40,000
+of liquidity and CHF 100,000 of investments give CHF 60,000 of net worth.
+Record the investments separately and optionally link them to the account.
+Negative liquidity appears as debt in **Loans** automatically. Both views
+edit the same record. If you already entered the debt separately, keep
+only one copy.
 
-Record any proceeds still held as cash or investments separately.
-Net worth subtracts outstanding debt from gross assets. Loan payments are already in the forecast, so
-leave them out of Payments. A monthly repayment reduces principal. The
-remaining balance falls due in the month containing the maturity date.
+Enter the annual debit rate charged on borrowing and, optionally, the annual
+credit rate earned on positive cash. Interest posted to an overdrawn account
+increases the amount owed. Add **Accrued interest** and **Interest as of**
+only for interest still owed separately. It reduces net worth immediately
+and posts once at the next interest payment. **New interest** counts only
+interest accruing on debt during the forecast.
 
-For a Lombard loan, set **Account** on each investment held at the broker.
-Enter only cash in the account balance. In the loan editor, choose the
-account under **Whole accounts** to pledge its cash and all linked holdings,
-including future additions. You can also pledge individual investments.
-Only select assets the lender accepts. Each asset can back one loan.
+For a separate Lombard line, mortgage or personal loan, enter the positive
+outstanding principal under **Loans**. Set how the bank collects interest.
+Enter zero for monthly principal repayment if no repayment is scheduled.
+Any remaining balance falls due in the month containing maturity. Leave
+scheduled loan payments out of **Payments** to avoid counting them twice.
 
-Enter the credit limit and maximum loan-to-value ratio (LTV).
-Available credit is the lower of the limit and the collateral value times
-maximum LTV, less the amount drawn, floored at zero. The model values
-pledged holdings at their full market prices and uses a single LTV limit.
+In **Simulations**, turn off individual items to leave them out. An account
+switch controls its cash and borrowing together. Linked investments have
+their own switches. Choose a Lombard line under **Fund living costs** and
+leave monthly draw blank to borrow for cash shortfalls, or specify an
+amount to draw every month in the loan currency. The projection assumes
+the bank permits all requested draws until maturity. It does not estimate
+lending capacity, collateral requirements or margin calls.
 
-In **Simulations**, uncheck any income, expense, cash account, investment or loan.
-Turning off an account removes its cash. Linked investments have their own
-switches. For example, turn off one paycheck and leave a second one on. To draw on
-investments alone, turn off all income and cash accounts. The comparison
-uses all records and the same investment return and inflation. Simulation
-switches and assumptions last for the session and never change the records.
-Monthly periods start today. Expenses and income in a period are netted,
-cash earns no interest and investments compound monthly before withdrawals.
-Recurring costs inflate, one-time costs and income stay fixed. The chart ends
-at the first uncovered month or the selected horizon. These are nominal
-estimates without taxes, fees or exchange-rate changes.
+Enter a simulated annual rate for any loan to test a change without editing
+the recorded terms. A market drop changes investment values. Both plans use
+the same annual return and inflation. Periods start today. Interest accrues
+monthly at the annual rate divided by twelve and posts monthly, quarterly
+or yearly. Only posted interest compounds. Positive deposits earn their
+credit rates monthly. Net withdrawals reduce those deposits proportionally.
+Surplus income and draws stay in unassigned cash earning no interest.
 
-To simulate living on a Lombard loan, deselect income as needed and choose
-the line under **Fund living costs**. Leave the monthly draw blank to fund
-living expenses after income and cash run out, or enter a fixed monthly
-draw in the loan currency. Draws start before interest accrues and cannot
-exceed available credit. Surplus draws stay in cash. When borrowing is
-limited, the forecast uses cash and then sells investments for any gap.
-Borrowing adds equal amounts to cash and debt, leaving net worth unchanged.
-
-Interest accrues monthly at the annual rate divided by twelve. Choose cash
-payment or capitalisation at monthly, quarterly or yearly intervals counted
-from today. Accrued interest reduces projected net worth straight away.
-Only posted interest compounds. Interest above the credit limit is due in
-cash. The simulation can change variable rates by a number of percentage
-points, with a zero floor, and apply a one-time market drop at the start
-of a chosen month. The comparison keeps the recorded loan terms.
-
-The projection checks for margin calls at the outset, after the market
-drop and at month-end. It uses available cash, then sells unpledged
-investments before drawing on required collateral. Pledged cash above
-required cover can be spent. Withdrawals reduce the collateral value.
-When liquidating collateral, cash in that line is used before securities.
-Only securities are affected by market moves and count as forced sales. Across
-multiple loans, the projection sells surplus collateral proportionally
-before drawing on equity that requires a loan repayment. Selling
-pledged holdings also reduces borrowing capacity. For example, with a
-50% limit, CHF 400 of debt against CHF 700 of collateral needs CHF 50
-of cash or CHF 100 in pledged sales. A shortfall ends the projection
-if it cannot cover a call or payment. These estimates omit intramonth
-price moves and lender-specific haircuts, notice periods and sale rules.
+Recurring expenses rise with inflation. Income and one-time expenses stay
+fixed. Investments compound monthly before sales to cover unfunded costs.
+The chart ends at the first uncovered cost or the selected horizon.
+Estimates omit taxes, fees and exchange-rate changes.
 
 **Account page.** `account/` is the place to create an account (where the server takes new ones), change its
 password, turn two-step sign-in on or off, sign out, and sign out every

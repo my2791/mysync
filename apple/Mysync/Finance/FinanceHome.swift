@@ -64,7 +64,7 @@ struct FinanceHome: View {
         switch page {
         case .accounts: report.rows.filter { $0.entry.kind == "Account" }.count
         case .investments: report.rows.filter { $0.entry.kind == "Investment" }.count
-        case .loans: report.rows.filter { $0.entry.kind == "Loan" }.count
+        case .loans: report.rows.filter { $0.entry.loan != nil }.count
         case .payments: payments.count
         default: nil
         }
@@ -148,7 +148,7 @@ struct FinanceHome: View {
             case .overview:
                 overview
             case .accounts:
-                if let totals = report.totals { balance("Total cash", totals.cash) }
+                if let totals = report.totals { balance("Net liquidity", totals.liquidity) }
                 records("Account", "Cash balances")
                 records("Rate", "Exchange rates")
                 Text("Enter cash separately from investments. Rates are Swiss francs per unit of each currency.")
@@ -219,7 +219,7 @@ struct FinanceHome: View {
                 if t.cash + t.stocks > 0 {
                     allocation(t)
                 }
-                if report.rows.contains(where: { $0.entry.kind == "Loan" }) { debtSummary(t) }
+                if report.rows.contains(where: { $0.entry.loan != nil }) { debtSummary(t) }
                 balance("Next month’s cash flow", t.income - t.expenses)
             }
             Button { path = [.simulations] } label: {
@@ -235,25 +235,6 @@ struct FinanceHome: View {
     @ViewBuilder private func debtSummary(_ t: FinanceTotals) -> some View {
         balance("Gross assets", t.cash + t.stocks)
         balance("Outstanding debt", t.debt)
-        let loans = report.rows.filter { $0.entry.loan?.kind == "Lombard" }
-        if !loans.isEmpty { balance("Available credit", t.available) }
-        ForEach(loans) { row in
-            if let loan = row.entry.loan, let security = row.security {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(row.entry.name).font(.headline)
-                    let ltv = security.ltv?.formatted(.number.precision(.fractionLength(1))) ?? "—"
-                    Text("\(ltv)% LTV · \(loan.maxLtv.formatted())% maximum").font(.subheadline)
-                    ProgressView(value: min(security.ltv ?? 0, loan.maxLtv), total: loan.maxLtv)
-                    balance("Collateral", security.collateral)
-                    balance("Available", security.available)
-                    if security.call { Text("Margin call · above the maximum LTV").foregroundStyle(.orange) }
-                    if security.overLimit { Text("Above the credit limit").foregroundStyle(.orange) }
-                }.font(.footnote).padding(.vertical, 4)
-            }
-        }
-        if let call = t.baseline.firstCall {
-            Text("First projected margin call in month \(call.month) · \(call.name)").foregroundStyle(.orange)
-        }
     }
 
     private func allocation(_ totals: FinanceTotals) -> some View {
@@ -276,12 +257,12 @@ struct FinanceHome: View {
 
     private func records(_ kind: String, _ title: String) -> some View {
         Section(title) {
-            ForEach(report.rows.filter { $0.entry.kind == kind }) { row in record(row) }
+            ForEach(report.rows.filter { kind == "Loan" ? $0.entry.loan != nil : $0.entry.kind == kind }) { row in record(row, asLoan: kind == "Loan") }
             add(kind, kind == "Rate" ? "Add exchange rate" : "Add " + kind.lowercased())
         }
     }
 
-    private func record(_ row: FinanceRow) -> some View {
+    private func record(_ row: FinanceRow, asLoan: Bool = false) -> some View {
         let e = row.entry
         return Button { editing = row } label: {
             HStack {
@@ -320,7 +301,7 @@ struct FinanceHome: View {
                 if e.kind == "Rate" {
                     Text("CHF " + String(e.amount))
                 } else {
-                    Text(e.total, format: .currency(code: e.currency)).monospacedDigit()
+                    Text(asLoan && e.kind == "Account" ? max(0, -e.amount) : e.total, format: .currency(code: e.currency)).monospacedDigit()
                 }
             }.contentShape(Rectangle())
         }.buttonStyle(.plain)
@@ -338,11 +319,6 @@ struct ProjectionChart: View {
                 LineMark(x: .value("Month", i), y: .value("Balance", totals.baseline.points[i]),
                          series: .value("Plan", "Current"))
                     .foregroundStyle(comparison ? Color.orange : Color.mysync)
-            }
-            if let call = (comparison ? totals.scenario : totals.baseline).firstCall {
-                RuleMark(x: .value("Month", call.month))
-                    .foregroundStyle(Color.red.opacity(0.75))
-                    .lineStyle(StrokeStyle(lineWidth: 2, dash: [5, 4]))
             }
             if comparison {
                 ForEach(totals.scenario.points.indices, id: \.self) { i in
