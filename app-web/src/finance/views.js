@@ -2,12 +2,14 @@ import { h } from '../dom.js'
 import { accountSetting, appMenu } from '../menu.js'
 import { FINANCE_CURRENCY } from '../storage.js'
 import { borrowing, debtSummary, loanResult } from './loans.js'
+import { periodic, oneTime, formatted } from './history.js'
 import { edit } from './editor.js'
 import { chart, landscape } from './art.js'
 
 import { button, currencies, day, dialog, select } from './controls.js'
 
-const payment = (e) => ['Expense', 'Income'].includes(e.kind)
+const payment = (e) => periodic(e) || oneTime(e)
+const editorType = (e) => (oneTime(e) ? 'Event' : periodic(e) ? 'Payment' : e.kind)
 const purchaseDetails = ({ applePay }) => ['Apple Pay', applePay.label, applePay.card].filter(Boolean).join(' · ')
 const tabs = ['Overview', 'Accounts', 'Investments', 'Loans', 'Payments', 'Simulations']
 const icons = {
@@ -34,6 +36,7 @@ const fmt = (n, digits = 0) =>
 const pretty = (date) =>
   new Date(date + 'T12:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
 const defaults = () => ({
+  basis: 'Planned',
   years: 5,
   growth: 5,
   inflation: 2,
@@ -68,7 +71,7 @@ export function dashboard(replica, changed, status, demo) {
     title.focus({ preventScroll: true })
   }
   function editor(type, row) {
-    edit(replica, changed, plan.currency, type, row, records)
+    edit(replica, changed, plan.currency, type, row, () => records)
   }
   function add() {
     const popup = dialog('Add to MyFinance')
@@ -189,7 +192,7 @@ export function dashboard(replica, changed, status, demo) {
             {
               type: 'button',
               'aria-label': 'Edit ' + e.name,
-              onclick: () => editor(payment(e) ? 'Payment' : e.kind, row),
+              onclick: () => editor(editorType(e), row),
             },
             h('span.title', {}, e.name),
             h(
@@ -206,11 +209,13 @@ export function dashboard(replica, changed, status, demo) {
   }
 
   function line(row) {
-    const { entry: e, next, conflict } = row
+    const { entry: e, history, conflict } = row
     const detail = e.applePay
       ? purchaseDetails(e)
       : payment(e)
-        ? e.repeat + ' · ' + (next ? pretty(next) : 'Past')
+        ? oneTime(e)
+          ? e.kind + ' · ' + pretty(e.date) + (e.date < day() ? ' · Past' : '')
+          : e.repeat + ' · ' + e.currency + ' ' + formatted(history.monthly) + ' / month'
         : e.kind === 'Investment'
           ? [e.symbol, e.units + ' × ' + e.currency + ' ' + e.amount].filter(Boolean).join(' · ')
           : e.kind === 'Rate'
@@ -238,6 +243,15 @@ export function dashboard(replica, changed, status, demo) {
           {},
           h('strong', {}, conflict ? 'Conflict copy · ' : '', e.name),
           h('small', {}, detail),
+          history &&
+            h(
+              'small',
+              {},
+              history.average == null
+                ? 'No completed history'
+                : e.repeat + ' average · ' + e.currency + ' ' + formatted(history.average),
+            ),
+          e.paymentId && h('small', {}, records.find((r) => r.id === e.paymentId)?.entry.name || 'Missing payment'),
           e.account && h('small', {}, records.find((r) => r.id === e.account)?.entry.name || 'Missing account'),
           e.applePay &&
             h(
@@ -264,7 +278,7 @@ export function dashboard(replica, changed, status, demo) {
         h('strong.amount', { 'data-kind': e.kind }, amount),
         h('span.arrow', {}, '›'),
       ],
-      () => editor(payment(e) ? 'Payment' : e.kind, row),
+      () => editor(editorType(e), row),
       'record',
     )
   }
@@ -349,7 +363,7 @@ export function dashboard(replica, changed, status, demo) {
           '.flow',
           {},
           h('b', { 'data-negative': flow < 0 }, (flow >= 0 ? '+' : '−') + money(Math.abs(flow), 2)),
-          'net cash flow over the next month',
+          'planned monthly cash flow',
         ),
         debtSummary(rows, t, money),
         chart(t.baseline, null, plan, money),
@@ -366,10 +380,10 @@ export function dashboard(replica, changed, status, demo) {
         'section.card.upcoming',
         {},
         heading(
-          'Upcoming payments',
+          'Periodic payments',
           button('View all →', () => go('Payments'), 'text'),
         ),
-        list(payments.filter((r) => r.next).slice(0, 4), 'Payment'),
+        list(payments.slice(0, 4), 'Payment'),
       ),
       h(
         'section.card.explore',
@@ -390,7 +404,11 @@ export function dashboard(replica, changed, status, demo) {
   function simulations(rows, t) {
     const results = h('section.card.forecast')
     const loans = rows.filter((r) => r.entry.loan)
-    const refresh = () => update(report().totals)
+    const refresh = () => {
+      const { totals: t, eventIssues } = report()
+      if (t && !eventIssues.length) update(t)
+      else render()
+    }
     const funding = h('div', {}, borrowing(rows, plan, refresh))
     function update(data) {
       const { baseline, scenario } = data
@@ -436,6 +454,39 @@ export function dashboard(replica, changed, status, demo) {
         ),
       ),
     )
+    const bases = { Planned: 'Planned amounts', Average: 'Historical averages', Last12: 'Last 12 months' }
+    inputs.append(
+      h(
+        'label.basis',
+        {},
+        'Payment amounts',
+        h(
+          'select',
+          {
+            onchange: (e) => {
+              plan.basis = e.target.value
+              render()
+            },
+          },
+          Object.entries(bases).map(([id, title]) => h('option', { value: id, selected: plan.basis === id }, title)),
+        ),
+      ),
+    )
+    if (plan.basis !== 'Planned') {
+      const fallback = rows.filter(
+        (r) => r.history && r.history[plan.basis === 'Average' ? 'average' : 'last12'] == null,
+      )
+      inputs.append(
+        h(
+          'p.hint',
+          {},
+          plan.basis === 'Last12'
+            ? 'Previous 12 full calendar months. Incomplete coverage uses the plan.'
+            : 'Only completed periods with entries count.',
+          fallback.length ? ' Using plan for ' + fallback.map((r) => r.entry.name).join(', ') + '.' : '',
+        ),
+      )
+    }
     if (loans.length) inputs.append(funding)
     for (const { id, entry } of loans) {
       const rate = h('input', {
@@ -503,10 +554,10 @@ export function dashboard(replica, changed, status, demo) {
       ),
     )
     for (const kind of ['Income', 'Expense', 'Account', 'Investment', 'Loan']) {
-      const group = rows.filter((r) => r.entry.kind === kind)
+      const group = rows.filter((r) => r.entry.kind === kind && !oneTime(r.entry))
       if (!group.length) continue
       inputs.append(h('h3', {}, kind))
-      for (const { id, entry: e } of group)
+      for (const { id, entry: e, history } of group)
         inputs.append(
           h(
             'label.check',
@@ -521,18 +572,57 @@ export function dashboard(replica, changed, status, demo) {
               },
             }),
             e.name,
-            h('small', {}, e.currency + ' ' + fmt(e.amount * (e.units || 1)) + (payment(e) ? ' · ' + e.repeat : '')),
+            h(
+              'small',
+              {},
+              e.currency + ' ' + (history ? formatted(history.simulated) + ' / month' : fmt(e.amount * (e.units || 1))),
+            ),
           ),
         )
     }
     return h('.simulation', {}, inputs, results)
   }
 
+  function events(rows) {
+    const items = rows.filter((r) => oneTime(r.entry)).sort((a, b) => a.entry.date.localeCompare(b.entry.date))
+    return h(
+      'section.card.ledger',
+      {},
+      heading(
+        'One-time events',
+        button('＋ Add event', () => editor('Event'), 'text'),
+      ),
+      h(
+        'p.hint',
+        {},
+        'Only included in the simulation. Past events and events outside the selected years have no effect.',
+      ),
+      items.map((row) =>
+        h(
+          '.eventRow',
+          {},
+          h('input', {
+            type: 'checkbox',
+            'aria-label': 'Include ' + row.entry.name,
+            checked: !plan.excluded.includes(row.id),
+            disabled: row.entry.date < day(),
+            onchange: (e) => {
+              plan.excluded = e.target.checked ? plan.excluded.filter((x) => x !== row.id) : [...plan.excluded, row.id]
+              render()
+            },
+          }),
+          line(row),
+        ),
+      ),
+    )
+  }
+
   function render() {
-    const { rows, issues, totals: t } = report()
+    const { rows, issues, eventIssues, totals: t } = report()
+    if (tab === 'Simulations') issues.push(...eventIssues)
     rows.sort((a, b) => a.entry.name.localeCompare(b.entry.name))
     const purchases = rows.filter((r) => r.entry.applePay).sort((a, b) => b.entry.applePay.at - a.entry.applePay.at)
-    const payments = rows.filter((r) => payment(r.entry)).sort((a, b) => (a.next || 'z').localeCompare(b.next || 'z'))
+    const payments = rows.filter((r) => periodic(r.entry))
     const rates = rows.filter((r) => r.entry.kind === 'Rate')
     records = rows
     showShortcuts()
@@ -577,15 +667,17 @@ export function dashboard(replica, changed, status, demo) {
         ),
       )
     if (tab === 'Overview' && t) main.append(overview(rows, t, payments))
-    else if (tab === 'Simulations' && t) main.append(simulations(rows, t))
-    else if (specific) {
+    else if (tab === 'Simulations') {
+      main.append(events(rows))
+      if (t && !eventIssues.length) main.append(simulations(rows, t))
+    } else if (specific) {
       const here =
         tab === 'Payments' ? payments : rows.filter((r) => (type === 'Loan' ? r.entry.loan : r.entry.kind === type))
       const sub =
         tab === 'Loans'
           ? 'Outstanding debt'
           : tab === 'Payments'
-            ? 'Next month’s cash flow'
+            ? 'Planned monthly cash flow'
             : tab === 'Accounts'
               ? 'Net liquidity'
               : 'Market value'
@@ -617,7 +709,7 @@ export function dashboard(replica, changed, status, demo) {
             tab === 'Loans'
               ? 'Includes borrowing on cash accounts. Only add loans that are separate from those balances.'
               : tab === 'Payments'
-                ? 'Planned payments affect projections only. Update account balances separately.'
+                ? 'Open a payment to record history and compare it with your plan. Set one-time events in Simulations.'
                 : tab === 'Accounts'
                   ? 'Enter cash as shown by your bank. A negative balance also appears in Loans and counts once.'
                   : 'Prices are snapshots. Open a holding to update its price.',
@@ -641,7 +733,7 @@ export function dashboard(replica, changed, status, demo) {
               'p.hint',
               {},
               purchases.length
-                ? 'Purchase history leaves balances and forecasts unchanged. Select a purchase to edit its label.'
+                ? 'Open a purchase to assign it to an expense or change its label.'
                 : 'Add Log Apple Pay Purchase to a Transaction automation in Shortcuts on your iPhone.',
             ),
             purchases.map(line),

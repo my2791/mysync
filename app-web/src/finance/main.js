@@ -97,11 +97,16 @@ function demo(last) {
     date: day(),
     applePay: { at: Date.now(), card: 'Everyday', label: 'Dining' },
   })
-  add('Expense', 'Apartment rent', 2150, { date: day(2), repeat: 'Monthly' })
-  add('Expense', 'Health insurance', 380, { date: day(5), repeat: 'Monthly' })
-  add('Income', 'Salary', 7200, { date: day(8), repeat: 'Monthly' })
-  add('Expense', 'Living expenses', 470, { date: day(10), repeat: 'Weekly' })
-  add('Expense', 'Travel', 3200, { date: day(85), repeat: 'Yearly' })
+  add('Expense', 'Apartment rent', 2150, { repeat: 'Monthly' })
+  const insurance = add('Expense', 'Health insurance', 380, { repeat: 'Monthly' })
+  for (const [i, amount] of [355, 355, 360, 360, 370, 370].entries()) {
+    const date = new Date()
+    date.setMonth(date.getMonth() - 6 + i, 10)
+    add('History', 'Premium', amount, { paymentId: insurance, date: date.toISOString().slice(0, 10) })
+  }
+  add('Income', 'Salary', 7200, { repeat: 'Monthly' })
+  add('Expense', 'Living expenses', 470, { repeat: 'Weekly' })
+  add('Expense', 'Travel', 3200, { repeat: 'Yearly' })
   add('Expense', 'New kitchen', 12400, { date: day(430), repeat: 'Once' })
   const render = dashboard(
     replica,

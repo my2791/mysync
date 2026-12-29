@@ -399,13 +399,38 @@ temporary sample data until you sign in. Signed-in records sync encrypted
 with your other mysync data. Choose a section in the sidebar, or search for a
 record by name, ticker, type or currency. On a phone, use the Finance back
 button to open the list. Enter cash balances separately from securities.
-Schedule income or expenses once, weekly, monthly, quarterly or yearly.
-These schedules drive forecasts. They never move money or change saved balances.
+Plan income and expenses weekly, monthly, quarterly or yearly without
+entering a date. Forecasts spread the annual total evenly over 12 months
+(52 weeks or four quarters per year). For example, CHF 12,000 of annual
+taxes costs CHF 1,000 per month in the model. Forecasts never move money
+or change saved balances.
 Choose an account on each payment to direct income and expenses. **Automatic**
 uses your only account, or shared cash if you have several or none. Choose
 an account explicitly to keep that link when you add another account.
-Update all clients before editing linked payments. Older versions ignore
-the link and can remove it when saving.
+Update all clients before editing payments. Existing recurring payments
+keep their amounts and frequencies. The forecast ignores their old start
+dates, including future ones. Existing one-time payments appear as events
+in Simulations. Older clients can miss new records or drop links on save.
+
+**Payment history.** Open a saved payment to add dated amounts with optional
+descriptions. You can edit, reassign or delete individual entries. Multiple
+entries in one calendar period are added together. Weeks start on Monday.
+The historical average uses completed periods with entries. Missing periods
+are unknown. Record an explicit zero for a period with no income or spending.
+The chart compares up to six recent totals with the saved plan. **Use
+historical average** fills in the amount for review before you save.
+
+**Simulation amounts and events.** Choose planned amounts, historical
+averages or actuals from the previous 12 full calendar months. Each payment
+falls back to its plan if an average is unavailable or the 12-month window
+has fewer than 52 recorded weeks, 12 months, four quarters or one year
+at the chosen frequency. The current plan always uses the saved amounts.
+
+Add dated income or expenses under **Simulations → One-time events**.
+An included event affects the simulation once at its full value in the
+month containing its date. Past events and events outside the horizon
+stay editable. Events sync across devices. Inclusion switches and other
+simulation assumptions are temporary.
 
 Choose a reporting currency on each device (CHF by default). Each entry
 keeps its own currency. For mixed currencies, add the requested rates in
@@ -448,8 +473,13 @@ this device and those synced to it.
 
 Open **Payments → Apple Pay purchases** on iOS or web to review, relabel
 or delete purchases. Search by merchant, Apple Pay, card nickname or label.
+Assign a purchase to an expense in the same currency to include it in
+that expense's history. Each purchase is counted once. **Remember this
+merchant** applies the assignment to future imports from that merchant
+in that currency. Turn it off on the original purchase to stop matching.
+Conflicting assignments leave new purchases unassigned.
 Imports save locally and sync with the rest of your records. They leave
-balances and forecasts unchanged. Only events sent by this iPhone's
+balances and planned amounts unchanged. Only events sent by this iPhone's
 automation are captured. Check your statement for missed taps, reversals
 and final amounts. MyFinance cannot read past Wallet transactions.
 

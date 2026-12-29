@@ -18,6 +18,7 @@ struct ApplePayPurchase: Codable {
     let card: String
     var label: String
     let reference: String
+    var remember = false
 
     var date: Date { Date(timeIntervalSince1970: Double(at) / 1000) }
     var details: String { ["Apple Pay", label, card].filter { !$0.isEmpty }.joined(separator: " · ") }
@@ -36,14 +37,17 @@ struct FinanceEntry: Codable {
     var frequency = "Once"
     var loan: FinanceLoan?
     var applePay: ApplePayPurchase?
+    var paymentId: String?
 
     enum CodingKeys: String, CodingKey {
-        case kind, name, currency, amount, units, symbol, date, account, creditRate, loan, applePay
+        case kind, name, currency, amount, units, symbol, date, account, creditRate, loan, applePay, paymentId
         case frequency = "repeat"
     }
 
     var total: Double { kind == "Investment" ? units * amount : amount }
     var payment: Bool { kind == "Expense" || kind == "Income" }
+    var event: Bool { payment && frequency == "Once" }
+    var periodic: Bool { payment && !event }
     var snapshot: Bool { kind == "Account" || kind == "Investment" || kind == "Loan" }
 
     var investmentLabel: String {
@@ -51,17 +55,29 @@ struct FinanceEntry: Codable {
     }
 }
 
+struct HistorySummary: Decodable {
+    struct Period: Decodable {
+        let start: String
+        let amount: Double
+        let complete: Bool
+    }
+    let periods: [Period]
+    let monthly, simulated: Double
+    let average, last12: Double?
+}
+
 struct FinanceRow: Decodable, Identifiable {
     let id: String
     let revision: String
     var entry: FinanceEntry
     let conflict: Bool
-    let next: String?
+    let history: HistorySummary?
     let value: Double
 
     static func draft(_ kind: String, currency: String) -> Self {
-        let entry = FinanceEntry(kind: kind, currency: kind == "Rate" ? "USD" : currency)
-        return Self(id: "", revision: "", entry: entry, conflict: false, next: nil, value: 0)
+        var entry = FinanceEntry(kind: kind == "Event" ? "Expense" : kind, currency: kind == "Rate" ? "USD" : currency)
+        if entry.payment && kind != "Event" { entry.frequency = "Monthly" }
+        return Self(id: "", revision: "", entry: entry, conflict: false, history: nil, value: 0)
     }
 }
 
@@ -85,11 +101,13 @@ struct FinanceTotals: Decodable {
 struct FinanceReport: Decodable {
     var rows: [FinanceRow] = []
     var issues: [String] = []
+    var eventIssues: [String] = []
     var totals: FinanceTotals?
 }
 
 struct FinancePlan: Encodable {
     var currency = "CHF"
+    var basis = "Planned"
     var years = 5
     var growth = 5.0
     var inflation = 2.0

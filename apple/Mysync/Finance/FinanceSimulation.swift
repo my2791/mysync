@@ -13,6 +13,13 @@ struct FinanceSimulation: View {
 
     private var currency: String { finance.plan.currency }
 
+    private var fallback: String {
+        finance.report.rows.filter { row in
+            guard let history = row.history, !finance.plan.excluded.contains(row.id) else { return false }
+            return finance.plan.basis == "Average" ? history.average == nil : history.last12 == nil
+        }.map { $0.entry.name }.joined(separator: ", ")
+    }
+
     var body: some View {
         Section("Projected net worth") {
             Text(totals.scenario.result(currency)).font(.title2.bold()).foregroundStyle(Color.mysync)
@@ -24,6 +31,16 @@ struct FinanceSimulation: View {
             borrowing
         }
         Section("Assumptions") {
+            Picker("Payment amounts", selection: $finance.plan.basis) {
+                Text("Planned amounts").tag("Planned")
+                Text("Historical averages").tag("Average")
+                Text("Last 12 months").tag("Last12")
+            }
+            if finance.plan.basis != "Planned" {
+                Text(finance.plan.basis == "Average" ? "Only completed periods with entries count." : "Previous 12 full calendar months. Incomplete coverage uses the plan.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if !fallback.isEmpty { Text("Using plan for " + fallback).font(.footnote).foregroundStyle(.secondary) }
+            }
             Stepper("Years: \(finance.plan.years)", value: $finance.plan.years, in: 1...60)
                 .onChange(of: finance.plan.years) { years in
                     finance.plan.shockMonth = min(finance.plan.shockMonth, years * 12)
@@ -59,21 +76,21 @@ struct FinanceSimulation: View {
         Text("Accounts include their own borrowing. Payments on excluded accounts use shared cash unless you also turn off the payment.")
             .font(.footnote).foregroundStyle(.secondary)
         ForEach(["Income", "Expense", "Account", "Investment", "Loan"], id: \.self) { kind in
-            let rows = finance.report.rows.filter { $0.entry.kind == kind }
+            let rows = finance.report.rows.filter { $0.entry.kind == kind && !$0.entry.event }
             if !rows.isEmpty {
                 Section(kind) {
                     ForEach(rows) { row in
                         Toggle(isOn: included(row.id)) {
                             Text(row.entry.name)
-                            let value = row.entry.total.formatted(.currency(code: row.entry.currency))
-                            Text(row.entry.payment ? value + " · " + row.entry.frequency : value)
+                            let value = (row.history?.simulated ?? row.entry.total).formatted(.currency(code: row.entry.currency))
+                            Text(row.entry.payment ? value + " / month" : value)
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
             }
         }
-        Text("Both plans use the same annual return and inflation. Market drops and rate changes apply only to the simulation. Income and one-time costs stay fixed. Recurring expenses rise with inflation. Income pays down the selected account’s borrowing before earning credit interest. Expenses can take it below zero if borrowing is enabled. No taxes, fees or currency changes are modeled.")
+        Text("Both plans use the same annual return and inflation. Market drops and rate changes apply only to the simulation. One-time events use their full amount. Recurring expenses rise with inflation. Income pays down the selected account’s borrowing before earning credit interest. Expenses can take it below zero if borrowing is enabled. No taxes, fees or currency changes are modeled.")
             .font(.footnote).foregroundStyle(.secondary)
     }
 

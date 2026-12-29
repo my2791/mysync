@@ -1,13 +1,19 @@
 import { h } from '../dom.js'
 import { button, currencies, day, dialog, select } from './controls.js'
 
-export function edit(replica, changed, base, type, row, records) {
+import { historyPanel, periodic } from './history.js'
+
+export function edit(replica, changed, base, type, row, getRows, parent) {
+  const records = getRows()
+  const event = type === 'Event'
+  const manual = type === 'History'
   const d = dialog((row ? 'Edit ' : 'Add ') + (type === 'Rate' ? 'exchange rate' : type.toLowerCase()))
   const e = row?.entry || {}
   const rate = type === 'Rate'
   const stock = type === 'Investment'
   const payment = type === 'Payment'
   const form = h('form', { autocomplete: 'off' })
+  if (payment && row) form.className = 'paymentForm'
   const error = h('p.message', { role: 'status' })
   const input = (value, props = {}) => h('input', { value, required: true, ...props })
   const field = (name, control) => h('label', {}, name, control)
@@ -15,20 +21,41 @@ export function edit(replica, changed, base, type, row, records) {
   // Keep the original fields when only updating a legacy holding's price.
   const label =
     stock && e.symbol && e.name.toUpperCase() !== e.symbol.toUpperCase() ? e.name + ' (' + e.symbol + ')' : e.name
-  const name = input(label, { maxlength: stock ? 300 : 100 })
+  const name = input(label, { required: !manual, maxlength: stock || manual ? 300 : 100 })
   const kind = select(['Expense', 'Income'], e.kind, 'Direction')
   const units = number(e.units)
   const bank = type === 'Account'
   const amount = bank ? input(e.amount, { type: 'number', step: 'any' }) : number(e.amount)
-  const date = input(row ? e.date : day(), { type: 'date', max: payment ? undefined : day() })
-  const repeat = select(['Once', 'Weekly', 'Monthly', 'Quarterly', 'Yearly'], e.repeat, 'Frequency')
-  const current = e.currency || (rate ? 'USD' : base)
+  const date = input(row ? e.date : day(), { type: 'date', max: event ? undefined : day() })
+  const repeat = select(['Weekly', 'Monthly', 'Quarterly', 'Yearly'], e.repeat || 'Monthly', 'Frequency')
+  const current = e.currency || parent?.entry.currency || (rate ? 'USD' : base)
   const codes = currencies.filter((x) => !rate || x !== 'CHF')
   // The originating device may offer currencies this browser doesn't list.
   if (!codes.includes(current)) codes.push(current)
   const currency = select(codes, current, 'Currency')
   const purchaseLabel = input(e.applePay?.label, { required: false, maxlength: 100 })
-  if (e.applePay) {
+  const assigned = h(
+    'select',
+    {},
+    !manual && h('option', { value: '' }, 'Unassigned'),
+    records
+      .filter((r) => periodic(r.entry) && r.entry.currency === current && (manual || r.entry.kind === 'Expense'))
+      .map((r) => h('option', { value: r.id, selected: r.id === (e.paymentId || parent?.id) }, r.entry.name)),
+  )
+  const remember = h('input', { type: 'checkbox', checked: e.applePay?.remember })
+  assigned.onchange = () => {
+    remember.disabled = !assigned.value || e.name === 'Apple Pay purchase'
+    if (remember.disabled) remember.checked = false
+  }
+  assigned.onchange()
+  if (manual) {
+    form.append(
+      field('Payment', assigned),
+      field('Date', date),
+      field('Amount (' + current + ')', amount),
+      field('Description (optional)', name),
+    )
+  } else if (e.applePay) {
     form.append(
       h('strong', {}, e.name),
       h(
@@ -38,9 +65,16 @@ export function edit(replica, changed, base, type, row, records) {
       ),
       h('span', {}, e.currency + ' ' + e.amount),
       field('Label', purchaseLabel),
+      field('Assign to expense', assigned),
+      h(
+        'small',
+        {},
+        'Choose a periodic expense in ' + current + '. Assigning a purchase adds it to that payment’s history.',
+      ),
+      h('label.check', {}, remember, 'Remember this merchant for future purchases'),
     )
   } else {
-    if (payment) form.append(field('Direction', kind))
+    if (payment || event) form.append(field('Direction', kind))
     if (!rate) form.append(field(stock ? 'Name or ticker' : 'Name', name))
     form.append(
       h(
@@ -52,7 +86,7 @@ export function edit(replica, changed, base, type, row, records) {
             ? 'CHF per unit'
             : stock
               ? 'Unit price'
-              : payment
+              : payment || event
                 ? 'Amount'
                 : type === 'Loan'
                   ? 'Outstanding balance'
@@ -62,19 +96,20 @@ export function edit(replica, changed, base, type, row, records) {
       ),
     )
     if (stock) form.append(h('.pair', {}, field('Units', units), field('Price as of', date)))
-    else if (payment) form.append(h('.pair', {}, field('First date', date), field('Frequency', repeat)))
+    else if (payment) form.append(field('Frequency', repeat))
+    else if (event) form.append(field('Event date', date))
     else if (!rate) form.append(field('Balance as of', date))
   }
   const accounts = records.filter((r) => r.entry.kind === 'Account')
   let account
-  if (stock || payment) {
+  if (stock || payment || event) {
     account = h(
       'select',
       {},
       h(
         'option',
         { value: '' },
-        payment
+        payment || event
           ? accounts.length === 1
             ? 'Automatic · ' + accounts[0].entry.name
             : 'Automatic · Shared cash'
@@ -195,6 +230,31 @@ export function edit(replica, changed, base, type, row, records) {
     })
     form.append(h('.lookup', {}, lookup, hint))
   }
+  if (payment && row) {
+    const history = h('div')
+    const refresh = () => {
+      const latest = getRows().find((r) => r.id === row.id)
+      if (!latest) return
+      history.replaceChildren(
+        historyPanel(latest, getRows(), amount, (item) =>
+          edit(
+            replica,
+            () => {
+              changed()
+              refresh()
+            },
+            base,
+            item?.entry.applePay ? 'Purchase' : 'History',
+            item,
+            getRows,
+            latest,
+          ),
+        ),
+      )
+    }
+    refresh()
+    form.append(history)
+  }
   const save = h('button.primary', { type: 'submit' }, row ? 'Save changes' : 'Save')
   const remove = button(
     'Delete',
@@ -211,13 +271,17 @@ export function edit(replica, changed, base, type, row, records) {
     'danger',
   )
   form.append(error, h('.lineup', {}, row ? remove : button('Cancel', () => d.close()), save))
-  form.onsubmit = (event) => {
-    event.preventDefault()
+  form.onsubmit = (submitEvent) => {
+    submitEvent.preventDefault()
     const entry = e.applePay
-      ? { ...e, applePay: { ...e.applePay, label: purchaseLabel.value.trim() } }
+      ? {
+          ...e,
+          paymentId: assigned.value,
+          applePay: { ...e.applePay, label: purchaseLabel.value.trim(), remember: remember.checked },
+        }
       : {
           name: rate ? currency.value : name.value.trim(),
-          kind: payment ? kind.value : type,
+          kind: payment || event ? kind.value : type,
           amount: +amount.value,
           currency: currency.value,
         }
@@ -225,7 +289,12 @@ export function edit(replica, changed, base, type, row, records) {
     if (bank) entry.creditRate = +creditRate.value
     if (!rate && !e.applePay) entry.date = date.value
     if (account) entry.account = account.value
-    if (payment) entry.repeat = repeat.value
+    if (payment) {
+      entry.repeat = repeat.value
+      entry.date = e.date || ''
+    }
+    if (event) entry.repeat = 'Once'
+    if (manual) entry.paymentId = assigned.value
     if (stock) {
       entry.units = +units.value
       if (e.symbol && name.value === label) Object.assign(entry, { name: e.name, symbol: e.symbol })
@@ -239,6 +308,7 @@ export function edit(replica, changed, base, type, row, records) {
     }
   }
   d.append(form)
-  if (e.applePay) purchaseLabel.focus()
+  if (manual) amount.focus()
+  else if (e.applePay) purchaseLabel.focus()
   else if (!rate) name.focus()
 }
