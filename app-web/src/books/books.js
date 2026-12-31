@@ -5,7 +5,7 @@
 
 import {
   FileUpload, book_cover_limit, book_cover_side, book_lookup_requests, book_photo_limit, book_query_depth, book_thumb_limit, book_thumb_side,
-  describe_book_query,
+  describe_book_query, read_books,
 } from '../core/mysync_core.js'
 import { core } from '../api.js'
 import { Files } from '../files/files.js'
@@ -54,6 +54,8 @@ export function coverUrl(bytes) {
   for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000))
   return `data:image/jpeg;base64,${btoa(binary)}`
 }
+
+export const readBooks = (bytes) => core(() => read_books(bytes))
 
 export class Books extends Synced {
   constructor(options) {
@@ -432,6 +434,16 @@ export class Books extends Synced {
     } catch {
       return null
     }
+  }
+
+  bookImportSummary(file) {
+    return JSON.parse(this.replica.book_import_summary(file))
+  }
+
+  importBooks(file) {
+    const added = core(() => this.replica.import_books(file, Date.now()))
+    if (added) this.changed()
+    return added
   }
 
   /** Every book that is not in the bin, as JSON. Nothing in it is encrypted. */

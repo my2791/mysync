@@ -2313,6 +2313,15 @@ pub fn read_backup(file: Vec<u8>, now: i64) -> Result<Arc<Backup>> {
     Ok(Arc::new(Backup(import::read_backup(&file, now)?)))
 }
 
+/// The books of a Goodreads CSV file, read but not yet imported.
+#[derive(uniffi::Object)]
+pub struct BookFile(books::BookFile);
+
+#[uniffi::export]
+pub fn read_books(file: Vec<u8>) -> Result<Arc<BookFile>> {
+    Ok(Arc::new(BookFile(books::read_books(&file)?)))
+}
+
 /// The contacts of a vCard file, read but not yet imported.
 #[derive(uniffi::Object)]
 pub struct ContactFile(contacts::ContactFile);
@@ -3133,6 +3142,16 @@ impl Replica {
                 known: book.known,
             })
             .collect())
+    }
+
+    /// What importing the file would do, in words.
+    pub fn book_import_summary(&self, file: &BookFile) -> ImportSummary {
+        summary(lock(&self.0).book_import_summary(&file.0))
+    }
+
+    /// Brings in the books of the file that are not here yet; says how many.
+    pub fn import_books(&self, file: &BookFile, now: i64) -> Result<u32> {
+        Ok(lock(&self.0).import_books(&file.0, now)? as u32)
     }
 
     /// Every book that is not in the bin, as JSON, each with its readings
@@ -4062,6 +4081,16 @@ mod tests {
         let settings = replica.recipe_settings();
         assert_eq!((settings.model.as_str(), settings.model_available), ("gpt-5.4", false));
         assert_eq!(replica.recipe_model_name(settings.model), "GPT-5.4");
+    }
+
+    #[test]
+    fn book_import_goes_through_the_bindings() {
+        let replica = Replica::new(crypto::encode(&[7; 32]), vec![]).unwrap();
+        let file = read_books(b"Title,Author,Exclusive Shelf\nEmma,Jane Austen,read".to_vec()).unwrap();
+        assert_eq!(replica.book_import_summary(&file).action, "Import 1 book");
+        assert_eq!(replica.import_books(&file, 1).unwrap(), 1);
+        assert_eq!(replica.book_counts().read, 1);
+        assert_eq!(replica.import_books(&file, 2).unwrap(), 0);
     }
 
     #[test]

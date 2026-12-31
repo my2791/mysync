@@ -40,9 +40,11 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
 pub mod genres;
+mod goodreads;
 mod photos;
 mod search;
 
+pub use goodreads::{read_books, BookFile};
 pub use photos::{Photo, PHOTO_LIMIT, THUMB_LIMIT, THUMB_SIDE};
 pub use search::{Field, GenreCount, Listing, Query, SavedView, Sort, TypedView, QUERY_DEPTH};
 
@@ -410,11 +412,12 @@ pub const TYPED_FIELDS: [&str; 11] =
 fn isbn_of(text: &str) -> Option<String> {
     let isbn: String = text.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_uppercase();
     let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
-    let shaped = match isbn.len() {
-        10 => digits(&isbn[..9]) && (digits(&isbn[9..]) || isbn.ends_with('X')),
-        13 => digits(&isbn),
-        _ => false,
-    };
+    let shaped = isbn.is_ascii()
+        && match isbn.len() {
+            10 => digits(&isbn[..9]) && (digits(&isbn[9..]) || isbn.ends_with('X')),
+            13 => digits(&isbn),
+            _ => false,
+        };
     shaped.then_some(isbn)
 }
 

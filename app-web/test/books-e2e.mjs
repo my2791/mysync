@@ -874,6 +874,35 @@ try {
   await shot(b.page, 'narrow')
   await b.page.setViewportSize({ width: 1100, height: 700 })
 
+  // Goodreads CSV is previewed before writing anything, then syncs once.
+  const importCsv = async () => {
+    await a.page.getByRole('button', { name: 'Settings' }).click()
+    const picker = a.page.waitForEvent('filechooser')
+    await a.page.getByRole('button', { name: 'Choose a file…' }).click()
+    await (await picker).setFiles({
+      name: 'goodreads.csv', mimeType: 'text/csv',
+      buffer: Buffer.from('Title,Author,Exclusive Shelf,Date Read,My Rating\nPersuasion,Jane Austen,read,2025/03/04,4.25\n'),
+    })
+  }
+  await importCsv()
+  const preview = a.page.locator('dialog.settings')
+  await preview.getByText('1 book in this file.').waitFor()
+  assert.match(await preview.innerText(), /0 to read · 0 reading · 1 read/)
+  assert.match(await preview.innerText(), /nearest half star/)
+  await preview.getByRole('button', { name: 'Close' }).click()
+  assert.equal((await model(a.page, 'books', '', '', '')).length, 2)
+  await importCsv()
+  await preview.getByRole('button', { name: 'Import 1 book' }).click()
+  await saved(a.page)
+  await sync(b.page)
+  await eventually(async () => {
+    const imported = (await model(b.page, 'books', 'read', '', 'Persuasion'))[0]
+    assert.deepEqual([imported?.rating, imported?.finished], [4.5, '2025-03-04'])
+  }, 'the imported book reaches the other device')
+  await importCsv()
+  await preview.getByRole('button', { name: 'Nothing new to import', disabled: true }).waitFor()
+  await preview.getByRole('button', { name: 'Close' }).click()
+
   // Signing out says first what the server has not got, and leaves nothing
   // of the account's data in the browser.
   const leaving = await b.context.newPage()

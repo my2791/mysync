@@ -232,6 +232,15 @@ fn shelf(name: &str) -> JsResult<Option<books::Status>> {
     Ok(if name.is_empty() { None } else { Some(serde_json::from_value(name.into())?) })
 }
 
+/// The books of a Goodreads CSV file, read but not yet imported.
+#[wasm_bindgen]
+pub struct BookFile(books::BookFile);
+
+#[wasm_bindgen]
+pub fn read_books(file: &[u8]) -> JsResult<BookFile> {
+    books::read_books(file).map(BookFile).map_err(|error| fail(error.into()))
+}
+
 /// The contacts of a vCard file, read but not yet imported.
 #[wasm_bindgen]
 pub struct ContactFile(contacts::ContactFile);
@@ -1108,6 +1117,16 @@ impl Replica {
     pub fn read_book_lookup(&self, responses: &str) -> JsResult<String> {
         let responses: Vec<client::Response> = serde_json::from_str(responses)?;
         sent(self.0.read_book_lookup(&responses))
+    }
+
+    /// What importing the file would do: `{ headline, facts, fresh, action }`.
+    pub fn book_import_summary(&self, file: &BookFile) -> JsResult<String> {
+        to_json(&self.0.book_import_summary(&file.0))
+    }
+
+    /// Brings in the books of the file that are not here yet; says how many.
+    pub fn import_books(&mut self, file: &BookFile, now: f64) -> JsResult<u32> {
+        Ok(self.0.import_books(&file.0, now as i64)? as u32)
     }
 
     /// Every book that is not in the bin, as JSON. Nothing in it is encrypted.

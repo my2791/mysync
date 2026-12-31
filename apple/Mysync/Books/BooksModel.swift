@@ -508,7 +508,17 @@ final class BooksModel: SyncedModel {
         return await smallCover(from: data)
     }
 
-    // ---------------------------------------------------------------- export
+    // ---------------------------------------------------------------- import and export
+
+    func importSummary(_ file: BookFile) -> ImportSummary {
+        replica.bookImportSummary(file: file)
+    }
+
+    func importBooks(_ file: BookFile) throws -> UInt32 {
+        let added = try replica.importBooks(file: file, now: now())
+        if added > 0 { stored() }
+        return added
+    }
 
     /// Every book that is not in the bin, as JSON, each with its readings
     /// and its quotes. Covers and photos are left out. Nothing in it is encrypted.
