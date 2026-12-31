@@ -62,6 +62,9 @@ export class Books extends Synced {
     super(options)
     /** The covers shown so far, by the name the core gives each (`book.cover`). */
     this.covers = new Map()
+    this.coverRun = null
+    this.coverProgress = ''
+    this.nextCoverSearch = 0
     /** The small pictures of the photos shown so far, by photo. A photo is never changed. */
     this.thumbs = new Map()
     /** What sends, fetches and removes a photo's chunks: the same as a file's. */
@@ -440,10 +443,87 @@ export class Books extends Synced {
     return JSON.parse(this.replica.book_import_summary(file))
   }
 
-  importBooks(file) {
-    const added = core(() => this.replica.import_books(file, Date.now()))
-    if (added) this.changed()
-    return added
+  missingImportedCovers() {
+    return JSON.parse(this.replica.missing_imported_covers())
+  }
+
+  /** One queue for the session. Closing Settings leaves it running. */
+  async findCovers(ids = this.missingImportedCovers()) {
+    if (this.coverRun || this.stopped || !ids.length) return
+    this.coverRun = new AbortController()
+    const { signal } = this.coverRun
+    let checked = 0
+    let saved = 0
+    let failures = 0
+    let consecutive = 0
+    let reason = ''
+    const report = () => {
+      this.coverProgress = `${checked} of ${ids.length} checked · ${saved} saved` +
+        (failures ? ` · ${failures} failed` : '') + (reason ? `. ${reason}` : '')
+      this.emit('coverprogress')
+    }
+    report()
+    for (const id of ids) {
+      try {
+        if (await this.findCover(id, signal)) saved++
+        consecutive = 0
+      } catch (error) {
+        if (signal.aborted) break
+        failures++
+        consecutive++
+        if (error.status === 429 || consecutive >= 3) {
+          reason = 'Open Library is unavailable. Try again later.'
+        }
+      }
+      if (signal.aborted) break
+      checked++
+      if (reason) break
+      report()
+    }
+    if (signal.aborted) reason = 'Stopped.'
+    this.coverRun = null
+    report()
+  }
+
+  async findCover(id, signal) {
+    const request = async (url, image = false) => {
+      const response = await fetch(url, {
+        credentials: 'omit', referrerPolicy: 'no-referrer',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+      })
+      if (image && response.status === 404) return null
+      if (!response.ok) throw Object.assign(new Error('Open Library request failed'), { status: response.status })
+      return image ? coverOf(await response.blob()) : response.text()
+    }
+    for (const byTitle of [false, true]) {
+      if (!this.replica.imported_cover_query(id, byTitle)) continue
+      // At most one search per second, including fallbacks and retries.
+      const delay = this.nextCoverSearch - Date.now()
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay))
+      if (signal.aborted || this.stopped) return false
+      const query = this.replica.imported_cover_query(id, byTitle)
+      if (!query) continue
+      this.nextCoverSearch = Date.now() + 1100
+      const body = await request(query)
+      if (signal.aborted || this.stopped) return false
+      const url = this.replica.imported_cover_url(id, query, body)
+      if (!url?.startsWith(COVERS)) continue
+      const picture = await request(url, true)
+      if (signal.aborted || this.stopped) return false
+      if (!picture) continue
+      if (this.replica.save_imported_cover(id, query, picture, Date.now())) {
+        this.changed()
+        return true
+      }
+    }
+    return false
+  }
+
+  importBooks(file, findCovers = false) {
+    const ids = JSON.parse(core(() => this.replica.import_book_ids(file, Date.now())))
+    if (ids.length) this.changed()
+    if (findCovers) this.findCovers(ids)
+    return ids.length
   }
 
   /** Every book that is not in the bin, as JSON. Nothing in it is encrypted. */

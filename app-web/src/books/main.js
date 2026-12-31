@@ -1166,6 +1166,8 @@ async function openBooks(session) {
     title.focus()
   }
 
+  const coverPrivacy = 'Open Library receives each ISBN or, if needed, the title and author. A match may show a different edition.'
+
   function showSettings() {
     const dialog = h('dialog.settings')
     const close = () => dialog.remove()
@@ -1176,7 +1178,21 @@ async function openBooks(session) {
     const halves = h('input', { type: 'checkbox', name: 'halfStars', onchange: () => attempt(() => books.setHalfStars(halves.checked)) })
     halves.checked = books.settings().halfStars
     // The setting is the account's: another device may change it while this is open.
-    settingsShown = { dialog, refresh: () => { halves.checked = books.settings().halfStars } }
+    const progress = h('p.hint', { role: 'status' })
+    const covers = h('button', { type: 'button', onclick: () => {
+      if (books.coverRun) books.coverRun.abort()
+      else books.findCovers()
+    } })
+    const refresh = () => {
+      halves.checked = books.settings().halfStars
+      const running = !!books.coverRun
+      covers.textContent = running ? 'Stop finding covers' : 'Find missing covers'
+      covers.disabled = running ? books.coverRun.signal.aborted : !books.missingImportedCovers().length
+      progress.textContent = books.coverProgress || (covers.disabled ? 'No imported books need covers.' : '')
+      progress.hidden = !progress.textContent
+    }
+    settingsShown = { dialog, refresh }
+    refresh()
     dialog.append(
       h('header.bar', {}, h('strong', {}, 'Settings'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')),
       h('div.body', {},
@@ -1185,6 +1201,9 @@ async function openBooks(session) {
         h('div.option', {}, h('span', {}, h('strong', {}, 'Import books'), h('span.hint', {}, 'Choose a Goodreads CSV export. Custom shelves become tags. Reviews and private notes go into book notes. Existing books stay unchanged.'))),
         picker,
         h('button', { type: 'button', onclick: () => picker.click() }, 'Choose a file…'),
+        h('hr'),
+        h('div.option', {}, h('span', {}, h('strong', {}, 'Covers for imported books'), h('span.hint', {}, coverPrivacy + ' Keep MyBooks open while it checks. Existing covers stay unchanged.'))),
+        covers, progress,
         h('hr'),
         h('div.option', {}, h('span', {}, h('strong', {}, 'Export all books'), h('span.hint', {}, 'A .json file with every book, its readings and its quotes, and the saved views, readable without mysync; covers and photos are left out. Keep one somewhere that is not this browser or your server.'))),
         h('button', { type: 'button', onclick: () => { close(); exportBooks() } }, 'Export…'),
@@ -1219,16 +1238,19 @@ async function openBooks(session) {
       read = readBooks(bytes)
       const summary = books.bookImportSummary(read)
       const message = h('p.message', { role: 'alert' })
+      const find = h('input', { type: 'checkbox', name: 'findCovers' })
       const go = h('button.primary', { type: 'button', disabled: !summary.fresh, onclick: () => {
         attempt(() => {
-          const added = books.importBooks(read)
+          const added = books.importBooks(read, find.checked)
           close()
-          say(`Imported ${howMany(added)}.`)
+          say(`Imported ${howMany(added)}.` + (find.checked && added ? ' Check cover progress in Settings.' : ''))
         }, message)
       } }, summary.action)
       content.replaceChildren(
         h('strong', {}, summary.headline),
         ...summary.facts.map((fact) => h('p.hint', {}, fact)),
+        ...(summary.fresh > 0 && !books.coverRun ? [h('label.option', {}, find,
+          h('span', {}, h('strong', {}, 'Find covers after import'), h('span.hint', {}, coverPrivacy)))] : []),
         go, message,
       )
     } catch (error) {
@@ -1260,12 +1282,17 @@ async function openBooks(session) {
     editing?.close()
     viewer?.close()
     clearInterval(dayTimer)
+    books.coverRun?.abort()
     books.stop()
     releaseTab()
     await books.writes
     records.close()
   }
 
+  books.addEventListener('coverprogress', () => {
+    if (settingsShown?.dialog.isConnected) settingsShown.refresh()
+    else if (!books.coverRun) say(books.coverProgress)
+  })
   books.addEventListener('change', () => { render(); tellUnsent() })
   books.addEventListener('status', () => tellUnsent())
   books.addEventListener('fetching', () => render())

@@ -1129,6 +1129,26 @@ impl Replica {
         Ok(self.0.import_books(&file.0, now as i64)? as u32)
     }
 
+    pub fn import_book_ids(&mut self, file: &BookFile, now: f64) -> JsResult<String> {
+        to_json(&self.0.import_book_ids(&file.0, now as i64)?)
+    }
+
+    pub fn missing_imported_covers(&self) -> JsResult<String> {
+        to_json(&self.0.missing_imported_covers())
+    }
+
+    pub fn imported_cover_query(&self, id: &str, by_title: bool) -> Option<String> {
+        self.0.imported_cover_query(id, by_title)
+    }
+
+    pub fn imported_cover_url(&self, id: &str, query: &str, body: &str) -> JsResult<Option<String>> {
+        Ok(self.0.imported_cover_url(id, query, body)?)
+    }
+
+    pub fn save_imported_cover(&mut self, id: &str, query: &str, picture: &[u8], now: f64) -> JsResult<bool> {
+        Ok(self.0.save_imported_cover(id, query, picture, now as i64)?)
+    }
+
     /// Every book that is not in the bin, as JSON. Nothing in it is encrypted.
     pub fn export_books_json(&self) -> String {
         self.0.export_books_json()

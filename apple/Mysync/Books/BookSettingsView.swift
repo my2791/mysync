@@ -16,6 +16,8 @@ struct BookSettingsView: View {
     @State private var importProblem: String?
     @Environment(\.dismiss) private var dismiss
 
+    private let coverPrivacy = "Open Library receives each ISBN or, if needed, the title and author. A match may show a different edition."
+
     var body: some View {
         NavigationStack {
             Form {
@@ -46,6 +48,25 @@ struct BookSettingsView: View {
                     Text("Goodreads")
                 } footer: {
                     Text("Choose a Goodreads CSV export. Custom shelves become tags. Reviews and private notes go into book notes. Existing books stay unchanged.")
+                }
+                Section {
+                    if books.findingCovers {
+                        Button("Stop finding covers") { books.stopFindingCovers() }
+                    } else {
+                        Button { books.findCovers() } label: {
+                            Label("Find missing covers", systemImage: "photo.on.rectangle")
+                        }
+                        .disabled(!books.needsCovers)
+                    }
+                    if !books.coverProgress.isEmpty {
+                        Text(books.coverProgress).font(.footnote)
+                    } else if !books.needsCovers {
+                        Text("No imported books need covers.").font(.footnote)
+                    }
+                } header: {
+                    Text("Covers for imported books")
+                } footer: {
+                    Text(coverPrivacy + " Keep MyBooks open while it checks. Existing covers stay unchanged.")
                 }
                 Section {
                     Button {
@@ -94,24 +115,30 @@ struct BookSettingsView: View {
             }
             .alert(found?.summary.headline ?? "", isPresented: Binding(get: { found != nil }, set: { if !$0 { found = nil } }), presenting: found) { found in
                 if found.summary.fresh > 0 {
-                    Button(found.summary.action) {
-                        do {
-                            let added = try books.importBooks(found.file)
-                            finished("Imported \(howManyBooks(added)).")
-                        } catch {
-                            importProblem = words(error)
-                        }
+                    Button(found.summary.action) { bringIn(found.file, withCovers: false) }
+                    if !books.findingCovers {
+                        Button("Import and find covers") { bringIn(found.file, withCovers: true) }
                     }
                 }
                 Button(found.summary.fresh > 0 ? "Cancel" : "OK", role: .cancel) {}
             } message: { found in
-                Text(found.summary.facts.joined(separator: "\n"))
+                let explain = found.summary.fresh > 0 && !books.findingCovers
+                Text((found.summary.facts + (explain ? ["If you choose to find covers, " + coverPrivacy] : [])).joined(separator: "\n"))
             }
             .alert("That did not work", isPresented: Binding(get: { importProblem != nil }, set: { if !$0 { importProblem = nil } })) {
                 Button("OK") {}
             } message: {
                 Text(importProblem ?? "")
             }
+        }
+    }
+
+    private func bringIn(_ file: BookFile, withCovers: Bool) {
+        do {
+            let added = try books.importBooks(file, withCovers: withCovers)
+            finished("Imported \(howManyBooks(added)).")
+        } catch {
+            importProblem = words(error)
         }
     }
 

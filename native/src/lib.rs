@@ -3154,6 +3154,26 @@ impl Replica {
         Ok(lock(&self.0).import_books(&file.0, now)? as u32)
     }
 
+    pub fn import_book_ids(&self, file: &BookFile, now: i64) -> Result<Vec<String>> {
+        Ok(lock(&self.0).import_book_ids(&file.0, now)?)
+    }
+
+    pub fn missing_imported_covers(&self) -> Vec<String> {
+        lock(&self.0).missing_imported_covers()
+    }
+
+    pub fn imported_cover_query(&self, id: String, by_title: bool) -> Option<String> {
+        lock(&self.0).imported_cover_query(&id, by_title)
+    }
+
+    pub fn imported_cover_url(&self, id: String, query: String, body: String) -> Result<Option<String>> {
+        Ok(lock(&self.0).imported_cover_url(&id, &query, &body)?)
+    }
+
+    pub fn save_imported_cover(&self, id: String, query: String, picture: Vec<u8>, now: i64) -> Result<bool> {
+        Ok(lock(&self.0).save_imported_cover(&id, &query, &picture, now)?)
+    }
+
     /// Every book that is not in the bin, as JSON, each with its readings
     /// and its quotes. Nothing in it is encrypted.
     pub fn export_books_json(&self) -> String {
@@ -4091,6 +4111,14 @@ mod tests {
         assert_eq!(replica.import_books(&file, 1).unwrap(), 1);
         assert_eq!(replica.book_counts().read, 1);
         assert_eq!(replica.import_books(&file, 2).unwrap(), 0);
+        let id = replica.missing_imported_covers().remove(0);
+        assert!(replica.imported_cover_query(id.clone(), false).is_none());
+        let query = replica.imported_cover_query(id.clone(), true).unwrap();
+        let body = r#"{"docs":[{"title":"Emma","author_name":["Jane Austen"],"cover_i":123}]}"#;
+        let url = replica.imported_cover_url(id.clone(), query.clone(), body.into()).unwrap();
+        assert_eq!(url.unwrap(), "https://covers.openlibrary.org/b/id/123-L.jpg?default=false");
+        assert!(replica.save_imported_cover(id, query, vec![0xff, 0xd8, 0xff, 0xe0, 1, 2, 3], 3).unwrap());
+        assert!(replica.missing_imported_covers().is_empty());
     }
 
     #[test]

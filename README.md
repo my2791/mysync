@@ -271,7 +271,7 @@ straight from your device to openlibrary.org, which is not your server: it
 is sent what you typed in the lookup field and, as with any website, sees
 your network address; a browser also names the site the request comes from.
 Nothing of your account or of your other books goes with it, and nothing is
-asked of Open Library unless you look a book up. Its cover is fetched once,
+asked of Open Library unless you look a book up or choose to find covers. A cover is fetched once,
 made small on the device (480 pixels and 120 KB at most) and kept as an
 encrypted item like the rest, so covers show without a network. As items,
 they are fetched by every mysync app on a device when it first syncs.
@@ -302,6 +302,15 @@ and primary author identify the book. Custom shelves become tags. Reviews
 and private notes go into book notes, along with exact ratings when rounded
 to half stars and previous read counts for books on To read. The file is
 read on the device. Only the imported books sync, like books added by hand.
+
+For books already imported from Goodreads, choose **Settings → Find missing
+covers**. You can also request covers for just the new books when confirming
+an import. MyBooks asks Open Library for each ISBN, falling back to the title
+and primary author if necessary. It skips the bin and books that already have
+covers. A match can be a different edition, and some books have no match.
+Keep MyBooks open while it works. You can close Settings, check progress
+there later or stop the search. Saved covers sync and stay in place on a retry.
+Older imports without a Goodreads Book Id have no import marker to identify them.
 
 **Recipes.** `recipes/` keeps cooking recipes (`core/src/recipes.rs`).
 Claude or ChatGPT can read up to eight photos of handwritten or printed
