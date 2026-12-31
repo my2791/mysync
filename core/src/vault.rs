@@ -1090,40 +1090,8 @@ fn read_bitwarden(text: &str) -> Result<LoginFile> {
     Ok(file)
 }
 
-/// The rows of a CSV file; a cell in quotes may hold commas, quotes and line ends.
-fn csv_rows(text: &str) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut cell = String::new();
-    let mut quoted = false;
-    let mut letters = text.chars().peekable();
-    while let Some(c) = letters.next() {
-        match c {
-            '"' if quoted && letters.peek() == Some(&'"') => {
-                letters.next();
-                cell.push('"');
-            }
-            '"' if quoted => quoted = false,
-            '"' if cell.is_empty() => quoted = true,
-            ',' if !quoted => row.push(std::mem::take(&mut cell)),
-            '\r' if !quoted => {}
-            '\n' if !quoted => {
-                row.push(std::mem::take(&mut cell));
-                rows.push(std::mem::take(&mut row));
-            }
-            c => cell.push(c),
-        }
-    }
-    if !cell.is_empty() || !row.is_empty() {
-        row.push(cell);
-        rows.push(row);
-    }
-    rows.retain(|row| row.iter().any(|cell| !cell.trim().is_empty()));
-    rows
-}
-
 fn read_csv(text: &str) -> Result<LoginFile> {
-    let mut rows = csv_rows(text).into_iter();
+    let mut rows = crate::import::csv_rows(text)?.into_iter();
     let names: Vec<String> =
         rows.next().ok_or_else(not_logins)?.iter().map(|name| name.trim().to_lowercase()).collect();
     let column = |wanted: &[&str]| names.iter().position(|name| wanted.contains(&name.as_str()));

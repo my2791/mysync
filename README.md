@@ -294,6 +294,15 @@ nothing else. What another device changed while the form was open stays as
 that device left it, and where both changed the same thing the form says so
 once before it writes over it. The iOS app **Mybooks** is the same on a phone.
 
+In **Settings → Import books**, choose a Goodreads library export (.csv).
+The web and iOS apps preview the shelves before importing. A UTF-8 CSV with
+Title and Author columns also works. A matching Goodreads book ID or ISBN
+is skipped, including in the bin. When either ISBN is missing, the title
+and primary author identify the book. Custom shelves become tags. Reviews
+and private notes go into book notes, along with exact ratings when rounded
+to half stars and previous read counts for books on To read. The file is
+read on the device. Only the imported books sync, like books added by hand.
+
 **Recipes.** `recipes/` keeps cooking recipes (`core/src/recipes.rs`).
 Claude or ChatGPT can read up to eight photos of handwritten or printed
 pages, pasted text or a public web page. You can also upload a photo of

@@ -8,7 +8,7 @@ import { loadBookOrders, saveBookOrders, saveSession, setUnsent } from '../stora
 import { claimTab, releaseTab } from '../tab.js'
 import { dayText, today } from '../tasks/tasks.js'
 import { updateNotice } from '../update.js'
-import { Books, SHELVES, SORTS, bookQueryDepth, coverOf, coverUrl, describeBookQuery } from './books.js'
+import { Books, SHELVES, SORTS, bookQueryDepth, coverOf, coverUrl, describeBookQuery, readBooks } from './books.js'
 
 function showSignIn(last, notice = '') {
   show(signInForm({
@@ -1169,6 +1169,10 @@ async function openBooks(session) {
   function showSettings() {
     const dialog = h('dialog.settings')
     const close = () => dialog.remove()
+    const picker = h('input', { type: 'file', hidden: true, accept: '.csv,text/csv', onchange: () => {
+      const file = picker.files[0]
+      if (file) { close(); showImport(file) }
+    } })
     const halves = h('input', { type: 'checkbox', name: 'halfStars', onchange: () => attempt(() => books.setHalfStars(halves.checked)) })
     halves.checked = books.settings().halfStars
     // The setting is the account's: another device may change it while this is open.
@@ -1177,6 +1181,10 @@ async function openBooks(session) {
       h('header.bar', {}, h('strong', {}, 'Settings'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')),
       h('div.body', {},
         h('label.option', {}, halves, h('span', {}, h('strong', {}, 'Half stars'), h('span.hint', {}, 'Let a book be given half a star: three and a half. Applies to all your devices. Turned off again, the half stars your books have stay.'))),
+        h('hr'),
+        h('div.option', {}, h('span', {}, h('strong', {}, 'Import books'), h('span.hint', {}, 'Choose a Goodreads CSV export. Custom shelves become tags. Reviews and private notes go into book notes. Existing books stay unchanged.'))),
+        picker,
+        h('button', { type: 'button', onclick: () => picker.click() }, 'Choose a file…'),
         h('hr'),
         h('div.option', {}, h('span', {}, h('strong', {}, 'Export all books'), h('span.hint', {}, 'A .json file with every book, its readings and its quotes, and the saved views, readable without mysync; covers and photos are left out. Keep one somewhere that is not this browser or your server.'))),
         h('button', { type: 'button', onclick: () => { close(); exportBooks() } }, 'Export…'),
@@ -1189,6 +1197,43 @@ async function openBooks(session) {
     shell.append(dialog)
     dialog.addEventListener('close', close)
     dialog.showModal()
+  }
+
+  async function showImport(file) {
+    const dialog = h('dialog.settings')
+    let read
+    const close = () => {
+      read?.free()
+      read = null
+      dialog.remove()
+    }
+    const content = h('div.body', { 'aria-live': 'polite' }, 'Reading the file…')
+    dialog.append(h('header.bar', {}, h('strong', {}, 'Import books'), h('span.spacer'), h('button', { type: 'button', onclick: close }, 'Close')), content)
+    shell.append(dialog)
+    dialog.addEventListener('close', close)
+    dialog.showModal()
+    try {
+      if (file.size > 16 * 1024 * 1024) throw new Error('Choose a CSV file of 16 MB or less.')
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      if (!dialog.open) return
+      read = readBooks(bytes)
+      const summary = books.bookImportSummary(read)
+      const message = h('p.message', { role: 'alert' })
+      const go = h('button.primary', { type: 'button', disabled: !summary.fresh, onclick: () => {
+        attempt(() => {
+          const added = books.importBooks(read)
+          close()
+          say(`Imported ${howMany(added)}.`)
+        }, message)
+      } }, summary.action)
+      content.replaceChildren(
+        h('strong', {}, summary.headline),
+        ...summary.facts.map((fact) => h('p.hint', {}, fact)),
+        go, message,
+      )
+    } catch (error) {
+      content.replaceChildren(h('p.message', { role: 'alert' }, error?.message || String(error)))
+    }
   }
 
   function exportBooks() {

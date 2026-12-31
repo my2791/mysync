@@ -2,7 +2,7 @@ import MysyncCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Whether half stars are given, a copy of all books, and the way to the account.
+/// Ratings, import and export, and the way to the account.
 struct BookSettingsView: View {
     @ObservedObject var books: BooksModel
     let signOut: () -> Void
@@ -11,6 +11,9 @@ struct BookSettingsView: View {
     @State private var done = ""
     /// The copy of all books about to be saved, while the system asks where.
     @State private var export: JsonFile?
+    @State private var choosingFile = false
+    @State private var found: FoundBooks?
+    @State private var importProblem: String?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -27,6 +30,22 @@ struct BookSettingsView: View {
                     Text("Rating")
                 } footer: {
                     Text("Lets a book be given half a star: three and a half. Applies to all your devices. Turned off again, the half stars your books have stay.")
+                }
+                Section {
+                    Button { choosingFile = true } label: {
+                        Label("Import books", systemImage: "square.and.arrow.down")
+                    }
+                    .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.commaSeparatedText, .plainText]) { result in
+                        switch result {
+                        case let .success(url): read(url)
+                        case let .failure(error) where (error as? CocoaError)?.code == .userCancelled: break
+                        case let .failure(error): importProblem = words(error)
+                        }
+                    }
+                } header: {
+                    Text("Goodreads")
+                } footer: {
+                    Text("Choose a Goodreads CSV export. Custom shelves become tags. Reviews and private notes go into book notes. Existing books stay unchanged.")
                 }
                 Section {
                     Button {
@@ -73,12 +92,58 @@ struct BookSettingsView: View {
                 case let .failure(error): finished("The export could not be saved (\(error.localizedDescription)).")
                 }
             }
+            .alert(found?.summary.headline ?? "", isPresented: Binding(get: { found != nil }, set: { if !$0 { found = nil } }), presenting: found) { found in
+                if found.summary.fresh > 0 {
+                    Button(found.summary.action) {
+                        do {
+                            let added = try books.importBooks(found.file)
+                            finished("Imported \(howManyBooks(added)).")
+                        } catch {
+                            importProblem = words(error)
+                        }
+                    }
+                }
+                Button(found.summary.fresh > 0 ? "Cancel" : "OK", role: .cancel) {}
+            } message: { found in
+                Text(found.summary.facts.joined(separator: "\n"))
+            }
+            .alert("That did not work", isPresented: Binding(get: { importProblem != nil }, set: { if !$0 { importProblem = nil } })) {
+                Button("OK") {}
+            } message: {
+                Text(importProblem ?? "")
+            }
+        }
+    }
+
+    /// What is in the file is the core's to say.
+    private func read(_ url: URL) {
+        Task {
+            do {
+                let file = try await Task.detached {
+                    // A file from the Files app is only readable between these two calls.
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    let data = try Data(contentsOf: url, options: .mappedIfSafe)
+                    guard data.count <= 16 * 1024 * 1024 else {
+                        throw NSError(domain: "Mybooks", code: 1, userInfo: [NSLocalizedDescriptionKey: "Choose a CSV file of 16 MB or less."])
+                    }
+                    return try readBooks(file: data)
+                }.value
+                found = FoundBooks(file: file, summary: books.importSummary(file))
+            } catch {
+                importProblem = words(error)
+            }
         }
     }
 
     private func finished(_ text: String) {
         withAnimation { done = text }
     }
+}
+
+private struct FoundBooks {
+    let file: BookFile
+    let summary: ImportSummary
 }
 
 /// The deleted books, and the quotes that were deleted on their own. They
