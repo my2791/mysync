@@ -1249,8 +1249,8 @@ async function openBooks(session) {
       content.replaceChildren(
         h('strong', {}, summary.headline),
         ...summary.facts.map((fact) => h('p.hint', {}, fact)),
-        summary.fresh > 0 && !books.coverRun && h('label.option', {}, find,
-          h('span', {}, h('strong', {}, 'Find covers after import'), h('span.hint', {}, coverPrivacy))),
+        ...(summary.fresh > 0 && !books.coverRun ? [h('label.option', {}, find,
+          h('span', {}, h('strong', {}, 'Find covers after import'), h('span.hint', {}, coverPrivacy)))] : []),
         go, message,
       )
     } catch (error) {

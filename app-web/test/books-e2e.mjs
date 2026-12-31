@@ -902,6 +902,7 @@ try {
   }, 'the imported book reaches the other device')
   await importCsv()
   await preview.getByRole('button', { name: 'Nothing new to import', disabled: true }).waitFor()
+  assert.doesNotMatch(await preview.innerText(), /false/)
   await preview.getByRole('button', { name: 'Close' }).click()
 
   // A plain import stays local. Later, on the other device, backfill the
