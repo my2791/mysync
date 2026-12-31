@@ -108,7 +108,7 @@ async function device(name, origin) {
     const request = route.request()
     asked.push({ url: request.url(), headers: request.headers() })
     const url = new URL(request.url())
-    const body = libraryDown ? null : url.pathname === '/api/books' ? byIsbn[url.searchParams.get('bibkeys')] || {} : url.pathname === '/search.json' ? { docs: byWords[url.searchParams.get('q')] || [] } : null
+    const body = libraryDown ? null : url.pathname === '/api/books' ? byIsbn[url.searchParams.get('bibkeys')] || {} : url.pathname === '/search.json' ? { docs: byWords[url.searchParams.get('q') || url.searchParams.get('title')] || [] } : null
     if (!body) return route.fulfill({ status: 503, headers: { 'access-control-allow-origin': '*' }, body: 'down' })
     return route.fulfill({ status: 200, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(body) })
   })
@@ -875,13 +875,14 @@ try {
   await b.page.setViewportSize({ width: 1100, height: 700 })
 
   // Goodreads CSV is previewed before writing anything, then syncs once.
-  const importCsv = async () => {
+  const beforeImport = asked.length
+  const importCsv = async (csv = 'Book Id,Title,Author,Exclusive Shelf,Date Read,My Rating\n42,Persuasion,Jane Austen,read,2025/03/04,4.25\n') => {
     await a.page.getByRole('button', { name: 'Settings' }).click()
     const picker = a.page.waitForEvent('filechooser')
     await a.page.getByRole('button', { name: 'Choose a file…' }).click()
     await (await picker).setFiles({
       name: 'goodreads.csv', mimeType: 'text/csv',
-      buffer: Buffer.from('Title,Author,Exclusive Shelf,Date Read,My Rating\nPersuasion,Jane Austen,read,2025/03/04,4.25\n'),
+      buffer: Buffer.from(csv),
     })
   }
   await importCsv()
@@ -902,6 +903,44 @@ try {
   await importCsv()
   await preview.getByRole('button', { name: 'Nothing new to import', disabled: true }).waitFor()
   await preview.getByRole('button', { name: 'Close' }).click()
+
+  // A plain import stays local. Later, on the other device, backfill the
+  // cover by title and author without changing the book or touching manual entries.
+  assert.equal(asked.length, beforeImport)
+  const settings = b.page.locator('dialog.settings')
+  await b.page.getByRole('button', { name: 'Settings' }).click()
+  const find = settings.getByRole('button', { name: 'Find missing covers' })
+  await find.click()
+  await settings.getByText('1 of 1 checked · 0 saved').waitFor()
+  const query = new URL(asked.at(-1).url)
+  assert.equal(query.searchParams.get('title'), 'Persuasion')
+  assert.equal(query.searchParams.get('author'), 'Jane Austen')
+  assert.equal(asked.at(-1).headers.authorization, undefined)
+  assert.equal(asked.at(-1).headers.cookie, undefined)
+  // Stop a retry before it can change the book. A new run can still find it.
+  await find.click()
+  await settings.getByRole('button', { name: 'Stop finding covers' }).click()
+  await settings.getByText(/Stopped\./).waitFor()
+  assert.equal((await model(b.page, 'books', 'read', '', 'Persuasion'))[0].cover, '')
+  byWords.Persuasion = [{ title: 'Persuasion', author_name: ['Jane Austen'], cover_i: 1742 }]
+  await find.click()
+  await settings.getByText('1 of 1 checked · 1 saved').waitFor()
+  assert.equal(await find.isDisabled(), true)
+  assert.equal(asked.at(-1).url, 'https://covers.openlibrary.org/b/id/1742-L.jpg?default=false')
+  await settings.getByRole('button', { name: 'Close' }).click()
+  await saved(b.page)
+  await sync(a.page)
+  await eventually(async () => assert.ok((await model(a.page, 'books', 'read', '', 'Persuasion'))[0]?.cover), 'a cover syncs back')
+
+  // The import dialog can start the same search for only the books just added.
+  byWords[`isbn:${pride}`] = [{ title: 'Pride and Prejudice', cover_i: 891 }]
+  await importCsv(`Title,Author,ISBN13\nPride and Prejudice,Jane Austen,${pride}\n`)
+  await preview.getByLabel('Find covers after import', { exact: false }).check()
+  await preview.getByRole('button', { name: 'Import 1 book' }).click()
+  await eventually(async () => assert.ok((await model(a.page, 'books', '', '', 'Pride and Prejudice'))[0]?.cover), 'cover fetched on import')
+  assert.equal(new URL(asked.at(-2).url).searchParams.get('q'), `isbn:${pride}`)
+  await saved(a.page)
+  await sync(b.page)
 
   // Signing out says first what the server has not got, and leaves nothing
   // of the account's data in the browser.

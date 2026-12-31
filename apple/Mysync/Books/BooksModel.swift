@@ -508,16 +508,134 @@ final class BooksModel: SyncedModel {
         return await smallCover(from: data)
     }
 
+    // ---------------------------------------------------------------- covers for imported books
+
+    private struct CoverBatch {
+        let ids: [String]
+        var checked = 0
+        var saved = 0
+        var failures = 0
+        var consecutiveFailures = 0
+
+        var progress: String {
+            "\(checked) of \(ids.count) checked · \(saved) saved" + (failures > 0 ? " · \(failures) failed" : "")
+        }
+    }
+
+    private var batch: CoverBatch?
+    private var coverTask: Task<Void, Never>?
+    private var nextSearch = Date.distantPast
+    @Published private(set) var coverProgress = ""
+    var findingCovers: Bool { batch != nil }
+    var needsCovers: Bool { !replica.missingImportedCovers().isEmpty }
+
+    func findCovers(for ids: [String]? = nil) {
+        guard batch == nil else { return }
+        let ids = ids ?? replica.missingImportedCovers()
+        guard !ids.isEmpty else { return }
+        batch = CoverBatch(ids: ids)
+        coverProgress = batch?.progress ?? ""
+        resumeCovers()
+    }
+
+    func stopFindingCovers() {
+        guard let batch else { return }
+        coverTask?.cancel()
+        coverTask = nil
+        self.batch = nil
+        coverProgress = batch.progress + ". Stopped."
+    }
+
+    // Keep our place across a trip to the background, but never run a search
+    // while another account could be taking over the session.
+    override func stop() {
+        coverTask?.cancel()
+        coverTask = nil
+        super.stop()
+    }
+
+    override func start() {
+        super.start()
+        resumeCovers()
+    }
+
+    private func resumeCovers() {
+        guard batch != nil, coverTask == nil else { return }
+        coverTask = Task {
+            while var current = batch, !Task.isCancelled {
+                var reason = ""
+                do {
+                    if try await findCover(current.ids[current.checked]) { current.saved += 1 }
+                    current.consecutiveFailures = 0
+                } catch {
+                    current.failures += 1
+                    current.consecutiveFailures += 1
+                    if error is RateLimited || current.consecutiveFailures >= 3 {
+                        reason = ". Open Library is unavailable. Try again later."
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                current.checked += 1
+                let finished = current.checked == current.ids.count || !reason.isEmpty
+                batch = finished ? nil : current
+                coverProgress = current.progress + reason
+            }
+            if !Task.isCancelled { coverTask = nil }
+        }
+    }
+
+    private struct RateLimited: Error {}
+
+    private static func libraryData(_ address: String) async throws -> Data {
+        guard let url = URL(string: address) else { throw URLError(.badURL) }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpShouldHandleCookies = false
+        let (data, response) = try await outside.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode
+        if status == 429 { throw RateLimited() }
+        if status == 404 { return Data() }
+        guard status == 200 else { throw URLError(.badServerResponse) }
+        return data
+    }
+
+    private func findCover(_ id: String) async throws -> Bool {
+        for byTitle in [false, true] {
+            guard replica.importedCoverQuery(id: id, byTitle: byTitle) != nil else { continue }
+            // At most one search per second, including fallbacks and retries.
+            let delay = nextSearch.timeIntervalSinceNow
+            if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay * 1e9)) }
+            try Task.checkCancellation()
+            guard let query = replica.importedCoverQuery(id: id, byTitle: byTitle) else { continue }
+            nextSearch = Date().addingTimeInterval(1.1)
+            let data = try await Self.libraryData(query)
+            try Task.checkCancellation()
+            guard let body = String(data: data, encoding: .utf8),
+                  let address = try replica.importedCoverUrl(id: id, query: query, body: body),
+                  address.hasPrefix("https://covers.openlibrary.org/")
+            else { continue }
+            let image = try await Self.libraryData(address)
+            guard !image.isEmpty else { continue }
+            guard let picture = await smallCover(from: image) else { throw URLError(.cannotDecodeContentData) }
+            try Task.checkCancellation()
+            if try replica.saveImportedCover(id: id, query: query, picture: picture, now: now()) {
+                stored()
+                return true
+            }
+        }
+        return false
+    }
+
     // ---------------------------------------------------------------- import and export
 
     func importSummary(_ file: BookFile) -> ImportSummary {
         replica.bookImportSummary(file: file)
     }
 
-    func importBooks(_ file: BookFile) throws -> UInt32 {
-        let added = try replica.importBooks(file: file, now: now())
-        if added > 0 { stored() }
-        return added
+    func importBooks(_ file: BookFile, withCovers: Bool) throws -> Int {
+        let ids = try replica.importBookIds(file: file, now: now())
+        if !ids.isEmpty { stored() }
+        if withCovers { findCovers(for: ids) }
+        return ids.count
     }
 
     /// Every book that is not in the bin, as JSON, each with its readings

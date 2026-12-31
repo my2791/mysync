@@ -21,7 +21,7 @@
 //!
 //! A book can be looked up by its ISBN or its title: the core writes the
 //! question for Open Library and reads the answer, and the app carries
-//! both. Nothing is looked up unless the user asks.
+//! both. Nothing is looked up unless the user asks, individually or for missing covers.
 //!
 //! A day is written `2026-03-31`. The core has no clock and no time zone:
 //! the app says what today is where the user is.
@@ -41,6 +41,7 @@ use std::collections::{BTreeMap, HashMap};
 
 pub mod genres;
 mod goodreads;
+mod import_covers;
 mod photos;
 mod search;
 

@@ -7,7 +7,7 @@ use crate::tasks::is_day;
 use crate::{Error, Replica, Result};
 use std::collections::{HashMap, HashSet};
 
-const SOURCE: &str = "goodreadsId";
+pub(super) const SOURCE: &str = "goodreadsId";
 
 #[derive(Default)]
 pub struct BookFile {
@@ -234,16 +234,20 @@ impl Replica {
     }
 
     pub fn import_books(&mut self, file: &BookFile, now: i64) -> Result<usize> {
-        let fresh = self.fresh_books(file);
-        for book in &fresh {
+        Ok(self.import_book_ids(file, now)?.len())
+    }
+
+    /// Only the books just added may be looked up by the import dialog.
+    pub fn import_book_ids(&mut self, file: &BookFile, now: i64) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for book in self.fresh_books(file) {
             let mut fields = Fields::new();
             book.typed.write(&mut fields);
-            if !book.id.is_empty() {
-                fields.insert(SOURCE.into(), book.id.clone().into());
-            }
-            self.create(BOOK, fields, book.added.unwrap_or(now))?;
+            // The presence of the key also marks imports from CSVs without a Book Id column.
+            fields.insert(SOURCE.into(), book.id.clone().into());
+            ids.push(self.create(BOOK, fields, book.added.unwrap_or(now))?);
         }
-        Ok(fresh.len())
+        Ok(ids)
     }
 }
 
