@@ -129,6 +129,14 @@ MYSYNC_LISTEN=127.0.0.1:3199 MYSYNC_DATA=/tmp/mysync-test.sqlite MYSYNC_OBJECTS=
 MYSYNC_TEST_SERVER=http://127.0.0.1:3199 swift test
 ```
 
+With the same server, this shows the notes app's editor in an iPhone and an
+iPad simulator and checks that the end of a note stays in sight. It needs the
+built package. From the root of the repository:
+
+```sh
+MYSYNC_TEST_SERVER=http://127.0.0.1:3199 sh scripts/test-note-editor.sh
+```
+
 ## The iOS apps
 
 `Mysync/` holds nine apps in one Xcode project: **Mysync**, the notes,

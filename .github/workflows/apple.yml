@@ -4,10 +4,10 @@ name: Apple
 
 on:
   pull_request:
-    paths: ['core/**', 'native/**', 'apple/**', 'scripts/ci_scope.py', 'scripts/build-apple.sh', 'scripts/test-file-provider.sh', 'Cargo.*', '.github/workflows/apple.yml']
+    paths: ['core/**', 'native/**', 'apple/**', 'scripts/ci_scope.py', 'scripts/build-apple.sh', 'scripts/test-file-provider.sh', 'scripts/test-note-editor.sh', 'Cargo.*', '.github/workflows/apple.yml']
   push:
     branches: [main]
-    paths: ['core/**', 'native/**', 'apple/**', 'scripts/ci_scope.py', 'scripts/build-apple.sh', 'scripts/test-file-provider.sh', 'Cargo.*', '.github/workflows/apple.yml']
+    paths: ['core/**', 'native/**', 'apple/**', 'scripts/ci_scope.py', 'scripts/build-apple.sh', 'scripts/test-file-provider.sh', 'scripts/test-note-editor.sh', 'Cargo.*', '.github/workflows/apple.yml']
   workflow_dispatch:
 
 permissions:
@@ -56,6 +56,14 @@ jobs:
           export MYSYNC_TEST_SERVER=http://127.0.0.1:3199
           (cd apple/MysyncCore && swift test)
           sh scripts/test-file-provider.sh
+
+      - name: Test the note editor in the iPhone simulator
+        if: contains(steps.scope.outputs.schemes, 'Mysync')
+        run: |
+          cargo build -p mysync-server
+          MYSYNC_LISTEN=127.0.0.1:3198 MYSYNC_DATA="$RUNNER_TEMP/note-editor.sqlite" MYSYNC_REGISTRATION=open target/debug/mysync &
+          for _ in $(seq 30); do curl -sf http://127.0.0.1:3198/v1/health > /dev/null && break; sleep 1; done
+          MYSYNC_TEST_SERVER=http://127.0.0.1:3198 sh scripts/test-note-editor.sh iPhone
 
       - name: Build affected iOS apps for the simulator
         env:
