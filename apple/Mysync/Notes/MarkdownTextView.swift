@@ -21,6 +21,8 @@ struct MarkdownTextView: UIViewRepresentable {
     var assistance = true
     /// Lets the screen around the editor open the search within the note.
     var find: NoteFind?
+    /// How much of the foot of the editor something else is shown over.
+    var covered: CGFloat = 0
     /// Called at once for every change the user makes.
     let changed: (String, String) -> String
 
@@ -74,6 +76,7 @@ struct MarkdownTextView: UIViewRepresentable {
         if let latest = text() { context.coordinator.show(latest) }
         // The other notes' titles may have changed, and so may the pictures.
         context.coordinator.drawLinks()
+        pane.cover(covered)
     }
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, NSTextStorageDelegate {
@@ -812,6 +815,8 @@ final class EditorPane: UIView {
     /// Whether the helpers go under the text rather than on the keyboard.
     let barBelow: Bool
     private var barHeight: NSLayoutConstraint?
+    /// Holds what is lowest, the text or the helpers, over what covers the foot.
+    private var foot: NSLayoutConstraint?
 
     var showsBar = false {
         didSet {
@@ -825,27 +830,53 @@ final class EditorPane: UIView {
         super.init(frame: .zero)
         text.translatesAutoresizingMaskIntoConstraints = false
         addSubview(text)
-        var bottom = text.bottomAnchor.constraint(equalTo: bottomAnchor)
+        let foot = (barBelow ? bar : text).bottomAnchor.constraint(equalTo: bottomAnchor)
+        // It gives way while the pane has no height yet.
+        foot.priority = .required - 1
+        self.foot = foot
         if barBelow {
             bar.translatesAutoresizingMaskIntoConstraints = false
             bar.isHidden = true
             addSubview(bar)
             let height = bar.heightAnchor.constraint(equalToConstant: 0)
             barHeight = height
-            bottom = text.bottomAnchor.constraint(equalTo: bar.topAnchor)
             NSLayoutConstraint.activate([
                 height,
+                text.bottomAnchor.constraint(equalTo: bar.topAnchor),
                 bar.leadingAnchor.constraint(equalTo: leadingAnchor),
                 bar.trailingAnchor.constraint(equalTo: trailingAnchor),
-                bar.bottomAnchor.constraint(equalTo: bottomAnchor),
             ])
         }
         NSLayoutConstraint.activate([
             text.topAnchor.constraint(equalTo: topAnchor),
             text.leadingAnchor.constraint(equalTo: leadingAnchor),
             text.trailingAnchor.constraint(equalTo: trailingAnchor),
-            bottom,
+            foot,
         ])
+    }
+
+    /// Keeps the text and the helpers clear of the lowest `height` of the
+    /// pane. If the note's last line was in sight it stays in sight, but the
+    /// line being typed on is never pushed out at the top for it.
+    func cover(_ height: CGFloat) {
+        guard let foot, foot.constant != -height else { return }
+        layoutIfNeeded()
+        let (before, top) = (text.bounds.height, text.contentOffset.y)
+        let under = text.adjustedContentInset.bottom
+        // Asked of the last line itself: the height of all the text is only
+        // an estimate after a change.
+        let last = text.caretRect(for: text.endOfDocument).maxY
+        let inSight = before > 0 && last <= top + before - under + 1
+        foot.constant = -height
+        layoutIfNeeded()
+        let lost = before - text.bounds.height
+        guard inSight, lost > 0 else { return }
+        var to = min(top + lost, last + text.textContainerInset.bottom + under - text.bounds.height)
+        if text.isFirstResponder, let cursor = text.selectedTextRange?.end {
+            let line = text.caretRect(for: cursor).minY
+            if line >= top { to = min(to, line) }
+        }
+        if to > text.contentOffset.y { text.setContentOffset(CGPoint(x: 0, y: to), animated: false) }
     }
 
     @available(*, unavailable)
