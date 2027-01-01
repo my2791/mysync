@@ -984,12 +984,14 @@ impl Replica {
         Ok(self.0.restore_book(id, now as i64)?)
     }
 
-    /// The same for several books at once, as a JSON array of ids; says how many it reached.
-    pub fn trash_books(&mut self, ids_json: &str, now: f64) -> JsResult<u32> {
+    /// Puts several books in the bin, given as a JSON array of ids; gives
+    /// back the ids of those that went, as JSON: the ones to restore.
+    pub fn trash_books(&mut self, ids_json: &str, now: f64) -> JsResult<String> {
         let ids: Vec<String> = serde_json::from_str(ids_json)?;
-        Ok(self.0.trash_books(&ids, now as i64)? as u32)
+        Ok(serde_json::to_string(&self.0.trash_books(&ids, now as i64)?)?)
     }
 
+    /// Takes several books back out of the bin; says how many came back.
     pub fn restore_books(&mut self, ids_json: &str, now: f64) -> JsResult<u32> {
         let ids: Vec<String> = serde_json::from_str(ids_json)?;
         Ok(self.0.restore_books(&ids, now as i64)? as u32)

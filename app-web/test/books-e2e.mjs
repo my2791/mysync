@@ -985,6 +985,16 @@ try {
     await eventually(async () => assert.equal((await model(b.page, 'bin')).length, 3), 'they are in the bin on the other device')
     await a.page.locator('.toast').getByRole('button', { name: 'Undo' }).click()
     assert.deepEqual([(await titles(a.page)).sort(), (await counts(a.page)).Bin], [all, undefined])
+    // A book that got into the bin before the list was drawn again is left there by Undo.
+    const [early] = await model(a.page, 'books', '', '', 'Emma')
+    await bar.getByRole('button', { name: 'Select', exact: true }).click()
+    await bar.getByRole('button', { name: 'Select all 4' }).click()
+    await a.page.evaluate((id) => window.mybooks.books.replica.trash_book(id, 1_700_000_000_000), early.id)
+    await bar.getByRole('button', { name: 'Delete selected' }).click()
+    await a.page.locator('.toast', { hasText: '3 books moved to the bin.' }).waitFor()
+    await a.page.locator('.toast').getByRole('button', { name: 'Undo' }).click()
+    assert.deepEqual((await model(a.page, 'bin')).map((each) => [each.title, each.trashedAt]), [['Emma', 1_700_000_000_000]])
+    await model(a.page, 'restoreBook', early.id)
     // Another list starts with nothing chosen, and an open book has no such line.
     await bar.getByRole('button', { name: 'Select', exact: true }).click()
     await bar.getByRole('button', { name: 'Select all 4' }).click()

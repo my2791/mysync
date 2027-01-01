@@ -399,11 +399,10 @@ async function openBooks(session) {
 
   /** Puts the chosen books in the bin, all of them to be taken back at once. */
   function trashPicked() {
-    const ids = [...picked]
-    let gone = 0
-    if (!attempt(() => { gone = books.trashBooks(ids) })) return
+    let moved = []
+    if (!attempt(() => { moved = books.trashBooks([...picked]) })) return
     stopSelecting()
-    if (gone) say(`${howMany(gone)} moved to the bin.`, ['Undo', () => attempt(() => books.restoreBooks(ids))])
+    if (moved.length) say(`${howMany(moved.length)} moved to the bin.`, ['Undo', () => attempt(() => books.restoreBooks(moved))])
   }
 
   function renderList() {

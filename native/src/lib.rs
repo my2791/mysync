@@ -3009,11 +3009,12 @@ impl Replica {
         Ok(lock(&self.0).restore_book(&id, now)?)
     }
 
-    /// The same for several books at once; says how many it reached.
-    pub fn trash_books(&self, ids: Vec<String>, now: i64) -> Result<u32> {
-        Ok(lock(&self.0).trash_books(&ids, now)? as u32)
+    /// Puts several books in the bin; gives back the ids of those that went: the ones to restore.
+    pub fn trash_books(&self, ids: Vec<String>, now: i64) -> Result<Vec<String>> {
+        Ok(lock(&self.0).trash_books(&ids, now)?)
     }
 
+    /// Takes several books back out of the bin; says how many came back.
     pub fn restore_books(&self, ids: Vec<String>, now: i64) -> Result<u32> {
         Ok(lock(&self.0).restore_books(&ids, now)? as u32)
     }

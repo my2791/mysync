@@ -224,11 +224,15 @@ final class BooksModel: SyncedModel {
         if bin.contains(where: { $0.id == id }) { offerUndo(Undoable(what: .trashedBook(id), text: "In the bin.")) }
     }
 
-    /// The same for several books at once, which are taken back together too.
+    /// The same for several books at once, which are taken back together
+    /// too. Only those that went are: a sync may have put one of them in the
+    /// bin since the list was drawn, and that one is another device's doing.
     func trashAll(_ ids: [String]) {
-        var count: UInt32 = 0
-        change { count = try replica.trashBooks(ids: ids, now: now()) }
-        if count > 0 { offerUndo(Undoable(what: .trashedBooks(ids), text: "\(howManyBooks(count)) in the bin.")) }
+        var moved: [String] = []
+        change { moved = try replica.trashBooks(ids: ids, now: now()) }
+        if !moved.isEmpty {
+            offerUndo(Undoable(what: .trashedBooks(moved), text: "\(howManyBooks(moved.count)) in the bin."))
+        }
     }
 
     func restore(_ id: String) {

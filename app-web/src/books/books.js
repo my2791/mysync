@@ -219,19 +219,18 @@ export class Books extends Synced {
     this.changed()
   }
 
-  /** The same for several books at once; each gives back how many books it reached. */
+  /** Puts several books in the bin. Returns the ids of those that went: the ones to restore when it is taken back. */
   trashBooks(ids) {
-    return this.several(() => this.replica.trash_books(JSON.stringify(ids), Date.now()))
+    const moved = JSON.parse(this.replica.trash_books(JSON.stringify(ids), Date.now()))
+    if (moved.length) this.changed()
+    return moved
   }
 
+  /** Takes several books back out of the bin. Returns how many came back. */
   restoreBooks(ids) {
-    return this.several(() => this.replica.restore_books(JSON.stringify(ids), Date.now()))
-  }
-
-  several(change) {
-    const reached = change()
-    if (reached) this.changed()
-    return reached
+    const back = this.replica.restore_books(JSON.stringify(ids), Date.now())
+    if (back) this.changed()
+    return back
   }
 
   /** Deletes what is in the bin for good. Returns how many books and quotes went. */
