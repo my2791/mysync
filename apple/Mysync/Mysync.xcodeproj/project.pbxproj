@@ -89,7 +89,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
-		A10000000000000000000002 /* Mysync.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Mysync.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000002 /* Mynotes.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Mynotes.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000004 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A10000000000000000000014 /* Mysync.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Mysync.entitlements; sourceTree = "<group>"; };
 		B10000000000000000000002 /* Myvault.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Myvault.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -320,7 +320,7 @@
 		A10000000000000000000001 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				A10000000000000000000002 /* Mysync.app */,
+				A10000000000000000000002 /* Mynotes.app */,
 				B10000000000000000000002 /* Myvault.app */,
 				C10000000000000000000002 /* Mytasks.app */,
 				G10000000000000000000002 /* Myrepos.app */,
@@ -339,9 +339,9 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		A1000000000000000000000B /* Mysync */ = {
+		A1000000000000000000000B /* Mynotes */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = A10000000000000000000013 /* Build configuration list for PBXNativeTarget "Mysync" */;
+			buildConfigurationList = A10000000000000000000013 /* Build configuration list for PBXNativeTarget "Mynotes" */;
 			buildPhases = (
 				A10000000000000000000005 /* Sources */,
 				A10000000000000000000006 /* Frameworks */,
@@ -356,12 +356,12 @@
 				A10000000000000000000015 /* Shared */,
 				A10000000000000000000016 /* Store */,
 			);
-			name = Mysync;
+			name = Mynotes;
 			packageProductDependencies = (
 				A10000000000000000000009 /* MysyncCore */,
 			);
-			productName = Mysync;
-			productReference = A10000000000000000000002 /* Mysync.app */;
+			productName = Mynotes;
+			productReference = A10000000000000000000002 /* Mynotes.app */;
 			productType = "com.apple.product-type.application";
 		};
 		B1000000000000000000000B /* Myvault */ = {
@@ -677,7 +677,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				A1000000000000000000000B /* Mysync */,
+				A1000000000000000000000B /* Mynotes */,
 				B1000000000000000000000B /* Myvault */,
 				C1000000000000000000000B /* Mytasks */,
 				G1000000000000000000000B /* Myrepos */,
@@ -1573,7 +1573,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		A10000000000000000000013 /* Build configuration list for PBXNativeTarget "Mysync" */ = {
+		A10000000000000000000013 /* Build configuration list for PBXNativeTarget "Mynotes" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				A10000000000000000000011 /* Debug */,

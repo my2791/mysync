@@ -21,8 +21,6 @@ struct MarkdownTextView: UIViewRepresentable {
     var assistance = true
     /// Lets the screen around the editor open the search within the note.
     var find: NoteFind?
-    /// How much of the foot of the editor something else is shown over.
-    var covered: CGFloat = 0
     /// Called at once for every change the user makes.
     let changed: (String, String) -> String
 
@@ -76,7 +74,6 @@ struct MarkdownTextView: UIViewRepresentable {
         if let latest = text() { context.coordinator.show(latest) }
         // The other notes' titles may have changed, and so may the pictures.
         context.coordinator.drawLinks()
-        pane.cover(covered)
     }
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, NSTextStorageDelegate {
@@ -99,7 +96,7 @@ struct MarkdownTextView: UIViewRepresentable {
         private var landingSoon = false
         /// Whether `linkify` is at work, which moves the places itself.
         private var linking = false
-        private weak var view: UITextView?
+        private weak var view: EditorTextView?
         private weak var pane: EditorPane?
         private let placeholder = UILabel()
         private var bar: EditorBar { pane?.bar ?? spare }
@@ -204,6 +201,10 @@ struct MarkdownTextView: UIViewRepresentable {
             arrivedSoon()
         }
 
+        func textStorage(_ storage: NSTextStorage, willProcessEditing edited: NSTextStorage.EditActions, range: NSRange, changeInLength: Int) {
+            if edited.contains(.editedCharacters) { MarkdownStyle.forget(storage, range) }
+        }
+
         /// A replace from the find bar changes the text without the view
         /// saying so the way it does for typing. Whatever changed the
         /// characters, the note is saved if it now reads differently.
@@ -238,7 +239,8 @@ struct MarkdownTextView: UIViewRepresentable {
         }
 
         /// Brings in a text from outside: the note being opened, or a sync.
-        /// Only the part that differs is replaced, so the cursor stays put.
+        /// Only the part that differs is replaced, so the cursor stays put,
+        /// and what is being read or written stays where it is on the screen.
         func show(_ text: String) {
             guard let view else { return }
             let current = plain()
@@ -268,17 +270,51 @@ struct MarkdownTextView: UIViewRepresentable {
             var cursor = view.selectedRange.location
             if old.length == 0 {
                 cursor = 0
+            } else if cursor == from, from == to, insert.hasPrefix("\n") {
+                // Lines added under the one the cursor ends: it stays on its own.
             } else if cursor >= to {
                 cursor += (insert as NSString).length - (to - from)
             } else if cursor > from {
                 cursor = from + (insert as NSString).length
             }
-            view.textStorage.replaceCharacters(in: NSRange(location: from, length: to - from), with: NSAttributedString(string: insert, attributes: MarkdownStyle.typing))
-            view.selectedRange = NSRange(location: cursor, length: 0)
-            // What could be undone no longer fits the text.
-            view.undoManager?.removeAllActions()
-            linkify()
-            restyle()
+            steadily(from, to) {
+                view.textStorage.replaceCharacters(in: NSRange(location: from, length: to - from), with: NSAttributedString(string: insert, attributes: MarkdownStyle.typing))
+                view.selectedRange = NSRange(location: cursor, length: 0)
+                // What could be undone no longer fits the text.
+                view.undoManager?.removeAllActions()
+                linkify()
+                restyle()
+            }
+        }
+
+        /// Makes a change to the text from `from` to `to`, and leaves one
+        /// line where it is on the screen: the one being written, if it is
+        /// in sight, or else the first that is.
+        private func steadily(_ from: Int, _ to: Int, _ change: () -> Void) {
+            guard let view else { return }
+            let (top, start) = (view.contentOffset.y, view.beginningOfDocument)
+            var place: UITextPosition?
+            var written = false
+            if view.isFirstResponder, let cursor = view.selectedTextRange?.end, view.bounds.contains(view.caretRect(for: cursor)) {
+                place = cursor
+                written = true
+            } else if top > 0 {
+                place = view.closestPosition(to: CGPoint(x: view.textContainerInset.left, y: top))
+            }
+            guard let place else { return change() }
+            let at = view.offset(from: start, to: place)
+            let after = view.textStorage.length - at
+            let was = view.caretRect(for: place).minY
+            change()
+            view.layoutIfNeeded()
+            let length = view.textStorage.length
+            // The cursor knows where it went, also when the change is right at it.
+            guard let now = written ? view.selectedTextRange?.end
+                : view.position(from: view.beginningOfDocument, offset: at >= to ? length - after : min(at, from)) else { return }
+            let end = max(0, view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height)
+            let y = min(max(0, top + view.caretRect(for: now).minY - was), end)
+            // Setting it, even to what it is, would stop a scroll under way.
+            if abs(y - view.contentOffset.y) > 0.5 { view.contentOffset.y = y }
         }
 
         /// The links to notes and the pictures in a text, in the order they
@@ -345,7 +381,7 @@ struct MarkdownTextView: UIViewRepresentable {
         func drawLinks() {
             guard let view else { return }
             let storage = view.textStorage
-            let room = view.bounds.width - view.textContainerInset.left - view.textContainerInset.right - 2 * view.textContainer.lineFragmentPadding
+            let room = view.room
             var stale: [(NSTextAttachment, NSRange)] = []
             storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, part, _ in
                 if let link = value as? NoteLink, link.draw(title: links.title(link.id), traits: view.traitCollection) { stale.append((link, part)) }
@@ -384,8 +420,7 @@ struct MarkdownTextView: UIViewRepresentable {
             // Not in the middle of composing a character: that would end it.
             if view.markedTextRange != nil { return }
             tables = tableLayout(text: view.text)
-            let width = view.bounds.width - view.textContainerInset.left - view.textContainerInset.right - 2 * view.textContainer.lineFragmentPadding
-            MarkdownStyle.apply(to: view.textStorage, tables: tables, width: width > 0 ? width : .greatestFiniteMagnitude)
+            MarkdownStyle.apply(to: view.textStorage, tables: tables, width: view.room > 0 ? view.room : .greatestFiniteMagnitude)
             drawLinks()
             view.typingAttributes = MarkdownStyle.typing
             updateBar()
@@ -815,8 +850,6 @@ final class EditorPane: UIView {
     /// Whether the helpers go under the text rather than on the keyboard.
     let barBelow: Bool
     private var barHeight: NSLayoutConstraint?
-    /// Holds what is lowest, the text or the helpers, over what covers the foot.
-    private var foot: NSLayoutConstraint?
 
     var showsBar = false {
         didSet {
@@ -830,53 +863,27 @@ final class EditorPane: UIView {
         super.init(frame: .zero)
         text.translatesAutoresizingMaskIntoConstraints = false
         addSubview(text)
-        let foot = (barBelow ? bar : text).bottomAnchor.constraint(equalTo: bottomAnchor)
-        // It gives way while the pane has no height yet.
-        foot.priority = .required - 1
-        self.foot = foot
+        var bottom = text.bottomAnchor.constraint(equalTo: bottomAnchor)
         if barBelow {
             bar.translatesAutoresizingMaskIntoConstraints = false
             bar.isHidden = true
             addSubview(bar)
             let height = bar.heightAnchor.constraint(equalToConstant: 0)
             barHeight = height
+            bottom = text.bottomAnchor.constraint(equalTo: bar.topAnchor)
             NSLayoutConstraint.activate([
                 height,
-                text.bottomAnchor.constraint(equalTo: bar.topAnchor),
                 bar.leadingAnchor.constraint(equalTo: leadingAnchor),
                 bar.trailingAnchor.constraint(equalTo: trailingAnchor),
+                bar.bottomAnchor.constraint(equalTo: bottomAnchor),
             ])
         }
         NSLayoutConstraint.activate([
             text.topAnchor.constraint(equalTo: topAnchor),
             text.leadingAnchor.constraint(equalTo: leadingAnchor),
             text.trailingAnchor.constraint(equalTo: trailingAnchor),
-            foot,
+            bottom,
         ])
-    }
-
-    /// Keeps the text and the helpers clear of the lowest `height` of the
-    /// pane. If the note's last line was in sight it stays in sight, but the
-    /// line being typed on is never pushed out at the top for it.
-    func cover(_ height: CGFloat) {
-        guard let foot, foot.constant != -height else { return }
-        layoutIfNeeded()
-        let (before, top) = (text.bounds.height, text.contentOffset.y)
-        let under = text.adjustedContentInset.bottom
-        // Asked of the last line itself: the height of all the text is only
-        // an estimate after a change.
-        let last = text.caretRect(for: text.endOfDocument).maxY
-        let inSight = before > 0 && last <= top + before - under + 1
-        foot.constant = -height
-        layoutIfNeeded()
-        let lost = before - text.bounds.height
-        guard inSight, lost > 0 else { return }
-        var to = min(top + lost, last + text.textContainerInset.bottom + under - text.bounds.height)
-        if text.isFirstResponder, let cursor = text.selectedTextRange?.end {
-            let line = text.caretRect(for: cursor).minY
-            if line >= top { to = min(to, line) }
-        }
-        if to > text.contentOffset.y { text.setContentOffset(CGPoint(x: 0, y: to), animated: false) }
     }
 
     @available(*, unavailable)
@@ -905,6 +912,8 @@ final class EditorTextView: UITextView {
     /// Undoes or redoes the adding of a picture; set by the editor.
     var pictureStep: (PictureStep) -> Void = { _ in }
     private var width: CGFloat = 0
+    /// How wide a line of text can be.
+    var room: CGFloat { bounds.width - textContainerInset.left - textContainerInset.right - 2 * textContainer.lineFragmentPadding }
 
     // Holding Command lists these by name.
     private static let shortcuts: [UIKeyCommand] = SlashCommand.all.compactMap { command in

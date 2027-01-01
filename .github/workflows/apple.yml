@@ -58,7 +58,7 @@ jobs:
           sh scripts/test-file-provider.sh
 
       - name: Test the note editor in the iPhone simulator
-        if: contains(steps.scope.outputs.schemes, 'Mysync')
+        if: contains(steps.scope.outputs.schemes, 'Mynotes')
         run: |
           cargo build -p mysync-server
           MYSYNC_LISTEN=127.0.0.1:3198 MYSYNC_DATA="$RUNNER_TEMP/note-editor.sqlite" MYSYNC_REGISTRATION=open target/debug/mysync &

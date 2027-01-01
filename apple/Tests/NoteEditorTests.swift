@@ -3,7 +3,8 @@ import SwiftUI
 import UIKit
 
 /// Shows the notes app's own editor, in the iPhone and iPad simulators, and
-/// checks that the end of a note stays clear of the sync's words under it.
+/// checks that the text stays where it is on the screen: while the sync
+/// works, while a note is typed in, and when another device changed it.
 /// scripts/test-note-editor.sh builds and runs it, against a test server.
 @main
 struct NoteEditorTests: App {
@@ -33,8 +34,9 @@ struct Failed: Error {
 final class NoteEditorTest: ObservableObject {
     @Published private(set) var notes: NotesModel?
     private(set) var id = ""
-    /// Where the keyboard on the screen begins, if it is up.
-    private var keyboard = CGFloat.infinity
+    private var failures = 0
+    /// Whether what `still` watches the text through is going on.
+    private var acting = false
 
     private var window: UIWindow {
         UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.windows.first { $0.isKeyWindow } }.first!
@@ -44,7 +46,7 @@ final class NoteEditorTest: ObservableObject {
         setvbuf(stdout, nil, _IONBF, 0)
         do {
             try await check()
-            print("PASSED")
+            print(failures == 0 ? "PASSED" : "FAILED: \(failures) of what was to hold did not")
         } catch {
             print("FAILED: \((error as? Failed)?.text ?? "\(error)")")
         }
@@ -52,116 +54,152 @@ final class NoteEditorTest: ObservableObject {
     }
 
     private func check() async throws {
-        NotificationCenter.default.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
-            let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
-            MainActor.assumeIsolated { self?.keyboard = frame.map { $0.height > 0 ? $0.minY : .infinity } ?? .infinity }
-        }
         let notes = try NotesModel(info: try await account())
         id = notes.create(title: "A long note") ?? ""
-        notes.edit(id, text: (1...80).map { "Line \($0) of a note that is long enough to scroll" }.joined(separator: "\n"))
+        notes.edit(id, text: Self.note)
         try await sync(notes)
         self.notes = notes
         await pause(2)
         guard let pane = find(window) else { throw Failed(text: "no editor") }
         let text = pane.text
+        expect(text.contentOffset.y == 0, "a note opens at its start")
 
-        try expect(text.contentOffset.y == 0, "a note opens at its start")
-        try expect(gap(pane) == 0, "all of the editor is the note's when nothing is to be sent, less \(gap(pane))")
-
-        // The words come up while the end is on the screen, and go again.
+        // The sync at work, with the middle of the note on the screen and then its end.
+        for place in ["Part 30", "Part 60"] {
+            await scroll(text, to: place)
+            await still(pane, place, "while a change waits") { await self.edit(notes, title: "Changed at \(place)") }
+            expect(notes.status == "1 change to send", "the change waits, not: \(notes.status ?? "nothing")")
+            await still(pane, place, "while it is sent") { try? await self.sync(notes) }
+            await still(pane, place, "while something is said") {
+                notes.say("Something that takes so many words to say that they do not fit on one line of any iPhone, and hardly on two.")
+                await self.pause(3.5)
+            }
+        }
         await scrollToEnd(text)
-        try expectEnd(pane, "scrolled to the end")
-        await edit(notes, title: "Changed once")
-        try expect(notes.status == "1 change to send", "the change waits, not: \(notes.status ?? "nothing")")
-        try expectEnd(pane, "when the words come up")
-        await scrollToEnd(text)
-        try expectEnd(pane, "scrolled to the end under the words")
-        // More of them: they take several lines on an iPhone.
-        notes.say("Something that takes so many words to say that they do not fit on one line of any iPhone, and hardly on two.")
-        await pause(0.7)
-        try expectEnd(pane, "when the words grow")
+        expectEnd(text, "scrolled to the end")
+        await edit(notes, title: "Changed at the end")
+        expectEnd(text, "while a change waits")
         try await sync(notes)
-        await pause(4)
-        try expect(notes.said == nil && notes.status == nil, "all is saved")
-        try expect(gap(pane) == 0, "the room the words took is given back, but for \(gap(pane))")
-        try expect(text.contentOffset.y <= end(of: text) + 1, "nothing is left under the note's end")
-        try expectEnd(pane, "when the words are gone")
 
-        // Someone reading further up is left where they are.
-        text.setContentOffset(CGPoint(x: 0, y: 300), animated: false)
-        await pause(0.3)
-        await edit(notes, title: "Changed twice")
-        try expect(text.contentOffset.y == 300, "the text stays where it is read, not: \(text.contentOffset.y)")
-        try await sync(notes)
-        await pause(0.7)
+        // Another device's change, above what is read.
+        await scroll(text, to: "Part 30")
+        await still(pane, "Part 30", "when another device wrote above it") { await self.writeElsewhere(notes) }
 
-        // Typing at the end, with the keyboard up.
-        await scrollToEnd(text)
-        text.selectedTextRange = text.textRange(from: text.endOfDocument, to: text.endOfDocument)
-        try expect(text.becomeFirstResponder(), "the note can be typed in")
+        // Typing in the middle, with the syncs that follow on it.
+        text.selectedRange = NSRange(location: NSMaxRange(range(of: "Part 30", in: text)), length: 0)
+        expect(text.becomeFirstResponder(), "the note can be typed in")
         await pause(2)
-        text.insertText("\nThe last line")
-        notes.stop()
-        await pause(0.7)
-        try expect(notes.status != nil, "what was typed waits")
-        try expectEnd(pane, "typing at the end")
-        if pane.showsBar {
-            let helpers = pane.bar.convert(pane.bar.bounds, to: window)
-            try expect(helpers.maxY <= wordsTop(pane) + 1, "the helpers are over the words: \(helpers), \(wordsTop(pane))")
+        await scroll(text, to: "Part 30")
+        await still(pane, "Part 30", "while its line is typed on") {
+            for letter in " typed **bold** and `code`" { await self.type(String(letter), in: text) }
+        }
+        await still(pane, "Part 30", "while lines are added under it") {
+            for letter in "\n- one\n- two\nthree" { await self.type(String(letter), in: text) }
+            for _ in 0..<8 {
+                text.deleteBackward()
+                await self.pause(0.05)
+            }
+        }
+        await still(pane, "Part 30", "while what was typed is sent") { await self.pause(4) }
+        expect(notes.unsent == 0, "what was typed is sent")
+        await still(pane, "Part 30", "when another device wrote above the cursor") { await self.writeElsewhere(notes) }
+
+        // Typing at the end.
+        text.selectedRange = NSRange(location: text.textStorage.length, length: 0)
+        await scrollToEnd(text)
+        for letter in "\nThe last lines\nof the note" {
+            await type(String(letter), in: text)
+            // The system scrolls to a new line in its own time.
+            for _ in 0..<10 where !inSight(text) { await pause(0.05) }
+            if !inSight(text) { expectEnd(text, "typing \(letter.debugDescription) at the end") }
+        }
+        expectEnd(text, "typing at the end")
+        await pause(4)
+        expectEnd(text, "when that is sent")
+        await still(pane, "of the note", "when another device wrote on after the cursor") {
+            await self.writeElsewhere(notes, after: true)
+        }
+        expect(text.selectedRange.location == NSMaxRange(range(of: "of the note", in: text)), "the cursor stays on its line, not: \(text.selectedRange)")
+        // At the start of a line, it goes with that line when one is added over it.
+        text.selectedRange = NSRange(location: range(of: "of the note", in: text).location, length: 0)
+        notes.edit(id, text: (notes.note(id)?.text ?? "").replacingOccurrences(of: "of the note", with: "and more\nof the note"))
+        await pause(0.5)
+        expect(text.selectedRange.location == range(of: "of the note", in: text).location, "the cursor goes with its line, not: \(text.selectedRange)")
+
+        // What is typed after an emoji or another script looks like the rest.
+        for end in ["🎉", "日本語"] {
+            text.selectedRange = NSRange(location: NSMaxRange(range(of: end, in: text)), length: 0)
+            await pause(0.2)
+            await type("abc", in: text)
+            let typed = text.textStorage.attribute(.font, at: range(of: end + "abc", in: text).location + (end as NSString).length, effectiveRange: nil) as? UIFont
+            expect(typed == MarkdownStyle.body, "“abc” after \(end) is in the editor's font, not: \(typed?.fontName ?? "none")")
         }
         text.resignFirstResponder()
-        await pause(1.5)
-        try checkCursor()
+        await pause(1)
+        expect(notes.note(id)?.text == text.textStorage.string, "what is shown is what is kept")
     }
 
-    /// A note that just fits: the end makes way for the words unless that
-    /// would push out the line being typed on.
-    private func checkCursor() throws {
-        let pane = EditorPane(barBelow: false)
-        pane.text.text = "one\ntwo\nthree\nfour\nfive"
-        pane.frame = CGRect(x: 0, y: 0, width: 300, height: 400)
-        window.addSubview(pane)
-        defer { pane.removeFromSuperview() }
-        pane.layoutIfNeeded()
-        pane.frame.size.height = pane.text.contentSize.height
-        pane.layoutIfNeeded()
-        try expect(pane.text.becomeFirstResponder(), "the short note can be typed in")
-        pane.text.selectedRange = NSRange(location: 0, length: 0)
-        pane.text.contentOffset = .zero
-        pane.cover(60)
-        let first = pane.text.caretRect(for: pane.text.beginningOfDocument)
-        try expect(first.minY >= pane.text.contentOffset.y, "the first line stays while it is typed on: \(first), \(pane.text.contentOffset)")
-        pane.cover(0)
-        pane.text.contentOffset = .zero
-        pane.text.selectedRange = NSRange(location: pane.text.textStorage.length, length: 0)
-        pane.text.contentOffset = .zero
-        pane.cover(60)
-        try expect(abs(pane.text.contentOffset.y - 60) <= 1, "the end makes way: \(pane.text.contentOffset)")
-        pane.text.resignFirstResponder()
-    }
+    /// Something of everything the editor styles, long enough to scroll.
+    private static let note = (1...60).map { part in
+        """
+        ## Part \(part)
+        A line with **bold**, *italic*, `code` and a [link](https://example.org/\(part)) that is long enough to take more than one line on the screen of any iPhone.
+        - [ ] one thing 🎉
+        - another, in another script: 日本語
+        > said by somebody
+        | name | number |
+        | --- | --- |
+        | part | \(part) |
+        ```
+        let part = \(part)
+        ```
+        """
+    }.joined(separator: "\n\n")
 
     // ---------------------------------------------------------- what is where
 
-    /// Where the sync's words begin, on the window. They are at the foot of
-    /// the screen, over the keyboard if it is up.
-    private func wordsTop(_ pane: EditorPane) -> CGFloat {
-        guard let notes, notes.said != nil || notes.status != nil else { return .infinity }
-        let size = UIHostingController(rootView: SyncStatus(notes: notes)).sizeThatFits(in: CGSize(width: pane.bounds.width, height: 1000))
-        return min(window.bounds.maxY - window.safeAreaInsets.bottom, keyboard) - size.height
+    private func range(of words: String, in text: UITextView) -> NSRange {
+        (text.text as NSString).range(of: words)
     }
 
-    /// The last line is on the screen in full: not cut off, not under the words.
-    private func expectEnd(_ pane: EditorPane, _ when: String) throws {
+    /// How far down the window these words are.
+    private func down(_ words: String, in text: UITextView) -> CGFloat {
+        guard let place = text.position(from: text.beginningOfDocument, offset: range(of: words, in: text).location) else { return .nan }
+        return text.convert(text.caretRect(for: place), to: window).minY
+    }
+
+    /// Looks at where the words are many times a second for as long as
+    /// `action` takes: they are not to move, not even for a moment.
+    private func still(_ pane: EditorPane, _ words: String, _ when: String, _ action: @escaping () async -> Void) async {
         let text = pane.text
-        let line = text.convert(text.caretRect(for: text.endOfDocument), to: window)
-        let shown = text.convert(text.bounds, to: window)
-        try expect(line.minY >= shown.minY && line.maxY <= shown.maxY + 1 && line.maxY <= wordsTop(pane) + 1,
-                   "the last line is in sight \(when): \(line) in \(shown), words from \(wordsTop(pane))")
+        let (was, height) = (down(words, in: text), text.contentSize.height)
+        let frame = pane.convert(pane.bounds, to: window)
+        var (moved, resized, grown) = (CGFloat.zero, false, CGFloat.zero)
+        acting = true
+        let work = Task {
+            await action()
+            acting = false
+        }
+        while acting {
+            await pause(0.016)
+            let off = down(words, in: text) - was
+            if abs(off) > abs(moved) { moved = off }
+            if pane.convert(pane.bounds, to: window) != frame { resized = true }
+            if abs(text.contentSize.height - height) > abs(grown) { grown = text.contentSize.height - height }
+        }
+        await work.value
+        expect(abs(moved) <= 1, "“\(words)” does not move \(when) (moved \(moved), text grew \(grown))")
+        expect(!resized, "the editor keeps its size \(when)")
     }
 
-    /// The room between the text and the foot of the editor.
-    private func gap(_ pane: EditorPane) -> CGFloat {
-        pane.bounds.maxY - pane.text.frame.maxY
+    private func inSight(_ text: UITextView) -> Bool {
+        text.layoutIfNeeded()
+        let line = text.caretRect(for: text.endOfDocument)
+        return line.minY >= text.bounds.minY && line.maxY <= text.bounds.maxY + 1
+    }
+
+    private func expectEnd(_ text: UITextView, _ when: String) {
+        expect(inSight(text), "the last line is in sight \(when): \(text.caretRect(for: text.endOfDocument)) in \(text.bounds)")
     }
 
     private func end(of text: UITextView) -> CGFloat {
@@ -170,9 +208,9 @@ final class NoteEditorTest: ObservableObject {
 
     // --------------------------------------------------------------- doing it
 
-    private func expect(_ holds: Bool, _ what: String) throws {
+    private func expect(_ holds: Bool, _ what: String) {
         print(holds ? "ok: \(what)" : "not so: \(what)")
-        if !holds { throw Failed(text: what) }
+        if !holds { failures += 1 }
     }
 
     private func pause(_ seconds: Double) async {
@@ -192,6 +230,29 @@ final class NoteEditorTest: ObservableObject {
         }
     }
 
+    /// Brings these words near the top of the editor.
+    private func scroll(_ text: UITextView, to words: String) async {
+        for _ in 0..<3 {
+            guard let place = text.position(from: text.beginningOfDocument, offset: range(of: words, in: text).location) else { return }
+            text.setContentOffset(CGPoint(x: 0, y: min(end(of: text), text.caretRect(for: place).minY - 40)), animated: false)
+            await pause(0.3)
+        }
+    }
+
+    private func type(_ letter: String, in text: UITextView) async {
+        text.insertText(letter)
+        await pause(0.05)
+    }
+
+    /// What a sync brings that another device wrote at the start of the
+    /// note, or at its end.
+    private func writeElsewhere(_ notes: NotesModel, after: Bool = false) async {
+        let text = notes.note(id)?.text ?? ""
+        let more = "Written elsewhere\n\nin several lines"
+        notes.edit(id, text: after ? "\(text)\n\(more)" : "\(more)\n\(text)")
+        await pause(1)
+    }
+
     /// A change that waits to be sent until the test says so.
     private func edit(_ notes: NotesModel, title: String) async {
         notes.edit(id, title: title)
@@ -202,7 +263,7 @@ final class NoteEditorTest: ObservableObject {
     private func sync(_ notes: NotesModel) async throws {
         notes.syncSoon(after: 0)
         for _ in 0..<100 where notes.unsent > 0 || notes.syncing { await pause(0.1) }
-        try expect(notes.unsent == 0, "the server has the note: \(notes.connection)")
+        if notes.unsent > 0 { throw Failed(text: "the server does not take the note: \(notes.connection)") }
     }
 
     private func account() async throws -> SessionInfo {

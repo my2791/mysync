@@ -57,14 +57,43 @@ enum MarkdownStyle {
         return lines
     }
 
-    /// Sets the look of everything in `storage`, which is shown `width` wide. Changes no character.
+    /// What a part of the text was last made to look like. Kept with the
+    /// text, because the system puts fonts of its own in for emoji and other
+    /// scripts: what is set there is not always what was asked for.
+    private static let look = NSAttributedString.Key("xyz.matasci.mynotes.look")
+
+    /// To be called for characters that are new: they can come with the look
+    /// of the ones beside them, in the system's font for those.
+    static func forget(_ storage: NSTextStorage, _ range: NSRange) {
+        storage.removeAttribute(look, range: range)
+    }
+
+    /// Sets the look of everything in `storage`, which is shown `width` wide.
+    /// Changes no character, and touches only the parts that are to look
+    /// different: what is touched is laid out anew, and a text laid out anew
+    /// from end to end at every key does not stay still on the screen.
     static func apply(to storage: NSTextStorage, tables: [TextTable], width: CGFloat) {
-        let text = storage.string as NSString
-        let all = NSRange(location: 0, length: text.length)
+        let wanted = NSMutableAttributedString(string: storage.string)
+        style(wanted, tables: tables, width: width)
+        var changes: [(NSRange, [NSAttributedString.Key: Any])] = []
+        wanted.enumerateAttributes(in: NSRange(location: 0, length: wanted.length)) { new, range, _ in
+            storage.enumerateAttribute(look, in: range) { old, part, _ in
+                if (old as? NSDictionary)?.isEqual(to: new) != true { changes.append((part, new)) }
+            }
+        }
+        if changes.isEmpty { return }
         storage.beginEditing()
-        defer { storage.endEditing() }
-        for key in styled { storage.removeAttribute(key, range: all) }
-        storage.addAttributes(typing, range: all)
+        for (range, new) in changes {
+            for key in styled where new[key] == nil { storage.removeAttribute(key, range: range) }
+            storage.addAttributes(new, range: range)
+            storage.addAttribute(look, value: new as NSDictionary, range: range)
+        }
+        storage.endEditing()
+    }
+
+    private static func style(_ storage: NSMutableAttributedString, tables: [TextTable], width: CGFloat) {
+        let text = storage.string as NSString
+        storage.addAttributes(typing, range: NSRange(location: 0, length: text.length))
 
         let lines = lines(of: text)
 
@@ -96,7 +125,7 @@ enum MarkdownStyle {
         }
     }
 
-    private static func styleLine(_ storage: NSTextStorage, line: NSRange) {
+    private static func styleLine(_ storage: NSMutableAttributedString, line: NSRange) {
         let string = storage.string
         if let match = heading.firstMatch(in: string, range: line) {
             let marks = match.range(at: 1)
@@ -138,7 +167,7 @@ enum MarkdownStyle {
 
     /// A table row in a fixed-width type, each cell followed by the room its
     /// column needs to line up. The room is spacing, not text.
-    private static func styleTableRow(_ storage: NSTextStorage, line: NSRange, row: Int, cells: [TableCell], pad: CGFloat) {
+    private static func styleTableRow(_ storage: NSMutableAttributedString, line: NSRange, row: Int, cells: [TableCell], pad: CGFloat) {
         let font = row == 0 ? tableHead : tableFont
         storage.addAttribute(.font, value: font, range: line)
         if row == 1 { storage.addAttribute(.foregroundColor, value: muted, range: line) }
@@ -158,7 +187,7 @@ enum MarkdownStyle {
         }
     }
 
-    private static func addTrait(_ trait: UIFontDescriptor.SymbolicTraits, _ storage: NSTextStorage, _ range: NSRange) {
+    private static func addTrait(_ trait: UIFontDescriptor.SymbolicTraits, _ storage: NSMutableAttributedString, _ range: NSRange) {
         storage.enumerateAttribute(.font, in: range) { value, part, _ in
             guard let font = value as? UIFont,
                   let descriptor = font.fontDescriptor.withSymbolicTraits(font.fontDescriptor.symbolicTraits.union(trait)) else { return }
@@ -167,7 +196,7 @@ enum MarkdownStyle {
     }
 
     /// Greys the marks at both ends of a match, such as the `**` of bold.
-    private static func mute(_ storage: NSTextStorage, _ range: NSRange, marks: Int) {
+    private static func mute(_ storage: NSMutableAttributedString, _ range: NSRange, marks: Int) {
         storage.addAttribute(.foregroundColor, value: muted, range: NSRange(location: range.location, length: marks))
         storage.addAttribute(.foregroundColor, value: muted, range: NSRange(location: NSMaxRange(range) - marks, length: marks))
     }

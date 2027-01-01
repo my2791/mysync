@@ -28,8 +28,6 @@ struct NoteEditorView: View {
     @State private var chosen: [PhotosPickerItem] = []
     /// Where the pictures being chosen go: the editor's ticket for the place.
     @State private var choosingAt: Int?
-    /// How much of the editor's foot is the sync's words, and a little room over them.
-    @State private var covered: CGFloat = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -49,17 +47,18 @@ struct NoteEditorView: View {
             Divider()
             MarkdownTextView(text: { notes.notes.first { $0.id == id }?.text },
                              links: links, pictures: notes.pictures, adding: adding,
-                             assistance: notes.settings.typingAssistance, find: find, covered: covered) { shown, new in
+                             assistance: notes.settings.typingAssistance, find: find) { shown, new in
                 notes.typed(id, shown: shown, typed: new)
             }
-            // Not a safe area inset: the editor would only see that it got
-            // shorter, as for the keyboard, and the end of the note would
-            // be left behind the words that came up.
-            .overlay(alignment: .bottom) {
-                SyncStatus(notes: notes)
-                    .background(GeometryReader { Color.clear.preference(key: CoveredHeight.self, value: $0.size.height) })
+            // Over the text for its few seconds, and not beside it, so that
+            // the text stays where it is.
+            .overlay(alignment: .top) {
+                if let said = notes.said {
+                    StatusCapsule(text: said, systemImage: "checkmark.circle")
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
             }
-            .onPreferenceChange(CoveredHeight.self) { [$covered] in $covered.wrappedValue = $0 > 0 ? $0 + 8 : 0 }
         }
         // Lines stay short enough to read on a wide screen.
         .frame(maxWidth: 780)
@@ -67,6 +66,7 @@ struct NoteEditorView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                syncState
                 Button { find.show() } label: {
                     Label("Find in note", systemImage: "magnifyingglass")
                 }
@@ -113,6 +113,17 @@ struct NoteEditorView: View {
             // Deleted, here or on another device.
             if notes.note(id)?.trashedAt != nil || notes.note(id) == nil { close() }
             linkedFrom = notes.linkingTo(id)
+        }
+    }
+
+    /// How the sync stands, as a sign that is always there and always as
+    /// wide, so that the ones beside it stay put; a tap says it in words.
+    private var syncState: some View {
+        let words = notes.status ?? "All changes saved"
+        return Menu { Text(words) } label: {
+            Label(words, systemImage: notes.status == nil ? "checkmark.circle" : notes.syncIcon)
+                .labelStyle(.iconOnly)
+                .frame(width: 28)
         }
     }
 
@@ -258,14 +269,5 @@ struct NoteEditorView: View {
         tags = note.tags
         conflict = note.conflictOf != nil
         linkedFrom = notes.linkingTo(id)
-    }
-}
-
-/// The height of the sync's words over the editor; zero when there are none.
-private struct CoveredHeight: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
     }
 }

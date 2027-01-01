@@ -4,7 +4,6 @@ import subprocess
 
 APPS = ("Notes", "Vault", "Tasks", "Contacts", "Books", "Recipes", "Repos", "Finance", "Files")
 IOS = {name: "My" + name.lower() for name in APPS}
-IOS["Notes"] = "Mysync"
 WEB = [name.lower() for name in APPS] + ["account"]
 # Other apps importing code or assets from these folders.
 CONSUMERS = {

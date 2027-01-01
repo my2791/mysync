@@ -314,27 +314,40 @@ struct NoteListView: View {
     }
 }
 
-/// The sync in a few words, floating over the bottom of a screen; gone when
-/// all is saved.
+/// The sync in a few words, floating over the bottom of the list; gone when
+/// all is saved. An open note has a sign in its toolbar instead.
 struct SyncStatus: View {
     @ObservedObject var notes: NotesModel
 
     var body: some View {
         if let status = notes.said ?? notes.status {
-            Label(status, systemImage: notes.said == nil ? icon : "checkmark.circle")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(.regularMaterial, in: Capsule())
-                .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+            StatusCapsule(text: status, systemImage: notes.said == nil ? notes.syncIcon : "checkmark.circle")
                 .padding(.bottom, 8)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
+}
 
-    private var icon: String {
-        switch notes.connection {
+/// A few words that float over a screen.
+struct StatusCapsule: View {
+    let text: String
+    let systemImage: String
+
+    var body: some View {
+        Label(text, systemImage: systemImage)
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.regularMaterial, in: Capsule())
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+    }
+}
+
+extension NotesModel {
+    /// The sign for a sync that is not done: on its way, or what keeps it.
+    var syncIcon: String {
+        switch connection {
         case .ok: return "arrow.triangle.2.circlepath"
         case .offline: return "wifi.slash"
         case .problem: return "exclamationmark.triangle"
