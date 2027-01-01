@@ -1,12 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <style>
-    @media (prefers-color-scheme: dark) {
-      #background { fill: #171717; }
-      #wallet { stroke: #9afbb9; }
-    }
-  </style>
-  <rect id="background" width="64" height="64" rx="14" fill="#2f5d50"/>
-  <path id="wallet" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"
+  <rect width="64" height="64" rx="14" fill="#2f5d50"/>
+  <path fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"
         d="M15 24Q15 20 19 19L41 14Q45 13 45 17V24
            M15 24H45Q49 24 49 28V44Q49 48 45 48H19Q15 48 15 44Z
            M49 31H41A5 5 0 0 0 41 41H49"/>
