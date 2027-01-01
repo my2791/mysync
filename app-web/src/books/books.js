@@ -219,6 +219,21 @@ export class Books extends Synced {
     this.changed()
   }
 
+  /** The same for several books at once; each gives back how many books it reached. */
+  trashBooks(ids) {
+    return this.several(() => this.replica.trash_books(JSON.stringify(ids), Date.now()))
+  }
+
+  restoreBooks(ids) {
+    return this.several(() => this.replica.restore_books(JSON.stringify(ids), Date.now()))
+  }
+
+  several(change) {
+    const reached = change()
+    if (reached) this.changed()
+    return reached
+  }
+
   /** Deletes what is in the bin for good. Returns how many books and quotes went. */
   emptyBin() {
     const photos = this.bin().flatMap((book) => this.photosOf(book.id)).map((photo) => this.photoManifest(photo.id))

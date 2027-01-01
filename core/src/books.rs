@@ -974,6 +974,32 @@ impl Replica {
         self.update(id, fields, now).map(|_| ())
     }
 
+    /// Puts several books in the bin. Says how many went: one that is gone
+    /// or in the bin already is passed over, and keeps the day it went there.
+    pub fn trash_books(&mut self, ids: &[String], now: i64) -> Result<usize> {
+        let mut count = 0;
+        for id in ids {
+            if self.book_fields(id).is_ok_and(|fields| !fields.contains_key(TRASHED)) {
+                self.trash_book(id, now)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Takes several books back out of the bin. Says how many came back:
+    /// one that is gone or not in the bin is passed over.
+    pub fn restore_books(&mut self, ids: &[String], now: i64) -> Result<usize> {
+        let mut count = 0;
+        for id in ids {
+            if self.book_binned(id) {
+                self.restore_book(id, now)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     /// The ids of the items of a kind that belong to a book.
     fn belonging(&self, kind: &str, book: &str) -> Vec<String> {
         let theirs =
@@ -1880,6 +1906,17 @@ mod tests {
         assert_eq!(titles(&replica.books(Some(Status::Reading), "", "")), ["Dune", "Emma"]);
         assert_eq!(replica.empty_book_bin(10).unwrap(), 1);
         assert!(replica.book(&bleak).is_none() && replica.book_bin().is_empty());
+
+        // Several at once: what is gone, no book or there already is passed over.
+        let note = replica.create_note("", "a note", &[], 11).unwrap();
+        replica.trash_book(&dune, 11).unwrap();
+        let some = [dune.clone(), emma.clone(), solaris.clone(), emma.clone(), bleak.clone(), note];
+        assert_eq!(replica.trash_books(&some, 12).unwrap(), 2);
+        assert_eq!(titles(&replica.books(None, "", "")), ["Ubik"]);
+        assert_eq!(replica.book(&dune).unwrap().trashed_at, Some(11), "the day it went there stays");
+        assert_eq!(replica.restore_books(&some, 13).unwrap(), 3);
+        assert_eq!(titles(&replica.books(None, "", "")), ["Dune", "Emma", "Solaris", "Ubik"]);
+        assert_eq!((replica.restore_books(&some, 14).unwrap(), replica.trash_books(&[], 14).unwrap()), (0, 0));
 
         replica.rate_book(&emma, Some(Stars::of(4.0)), 11).unwrap();
         assert_eq!(replica.book(&emma).unwrap().rating, Some(Stars::of(4.0)));

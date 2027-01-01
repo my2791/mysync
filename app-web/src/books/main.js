@@ -95,6 +95,12 @@ async function openBooks(session) {
   let searchOrder = AS_SHELVED
   /** The id of the book the pane shows in place of the list, if one is open. */
   let openId = null
+  /** Choosing several books: whether that is going on, which are chosen, and the one chosen last. */
+  let selecting = false
+  const picked = new Set()
+  let lastPicked = null
+  /** The ids of the books that are listed, in their order. */
+  let listedIds = []
   /** While a book is being written: `{ changed, close }`. */
   let editing = null
   /** How many photos are on their way to the server: they are lost if the page is left. */
@@ -125,6 +131,14 @@ async function openBooks(session) {
   const sortWay = h('button.way', { type: 'button', onclick: () => setOrder({ ...order(), descending: !order().descending }) })
   const tools = h('div.tools', {}, find, sortSelect, sortWay)
   const items = h('ul.books')
+  // Over the books of a list: how many there are, and the way to choose several and delete them together.
+  const listCount = h('span')
+  const pickCount = h('strong', { role: 'status' })
+  const selectButton = h('button.link', { type: 'button', onclick: () => startSelecting() }, 'Select')
+  const pickAllButton = h('button.link', { type: 'button', onclick: () => pickAll() })
+  const deletePickedButton = h('button.danger', { type: 'button', onclick: () => trashPicked() }, 'Delete selected')
+  const doneButton = h('button.link', { type: 'button', onclick: () => { stopSelecting(); selectButton.focus() } }, 'Done')
+  const selectBar = h('div.selectbar', {}, listCount, pickCount, pickAllButton, h('span.spacer'), deletePickedButton, selectButton, doneButton)
 
   // The search: the same form as the notes have, over what a book has.
   const builder = createQueryBuilder({
@@ -195,7 +209,7 @@ async function openBooks(session) {
       deleteButton,
       emptyBinButton,
     ),
-    h('div.sheet', {}, searchBox, savedLine, tools, items, detail),
+    h('div.sheet', {}, searchBox, savedLine, tools, selectBar, items, detail),
   )
   const shell = h('div.shell', { 'data-open': 'note' },
     h('aside.sidebar', {},
@@ -296,8 +310,8 @@ async function openBooks(session) {
     }
     if (book.quotes) meta.push(howMany(book.quotes, 'quote'))
     if (book.photos) meta.push(howMany(book.photos, 'photo'))
-    return h('li', {},
-      h('button.what', { type: 'button', onclick: () => openBook(book.id) },
+    return h('li', { 'data-id': book.id },
+      h('button.what', { type: 'button', onclick: (event) => (selecting ? pick(book.id, event.shiftKey) : openBook(book.id)) },
         coverOfBook(book),
         h('span.text', {},
           h('span.title', {}, book.conflictOf && h('span.badge', {}, 'Conflict copy'), book.title),
@@ -331,9 +345,71 @@ async function openBooks(session) {
   // In place of "nothing here" while the books are still on their way to this browser.
   const fetchingText = 'Fetching your books…'
 
+  /** Shows which books are chosen: on their rows, which stay in place, and over the list. */
+  function renderPicked() {
+    items.classList.toggle('selecting', selecting)
+    for (const item of items.querySelectorAll('li[data-id]')) {
+      const chosen = picked.has(item.dataset.id)
+      const button = item.querySelector('button.what')
+      item.classList.toggle('picked', chosen)
+      if (selecting) {
+        button.setAttribute('role', 'checkbox')
+        button.setAttribute('aria-checked', String(chosen))
+      } else {
+        button.removeAttribute('role')
+        button.removeAttribute('aria-checked')
+      }
+    }
+    selectBar.classList.toggle('hidden', !listedIds.length)
+    listCount.textContent = howMany(listedIds.length)
+    pickCount.textContent = `${picked.size} selected`
+    pickAllButton.textContent = picked.size === listedIds.length ? 'Select none' : `Select all ${listedIds.length}`
+    deletePickedButton.disabled = !picked.size
+    for (const element of [listCount, selectButton]) element.classList.toggle('hidden', selecting)
+    for (const element of [pickCount, pickAllButton, deletePickedButton, doneButton]) element.classList.toggle('hidden', !selecting)
+  }
+
+  function startSelecting() {
+    selecting = true
+    lastPicked = null
+    renderPicked()
+    pickAllButton.focus()
+  }
+
+  function stopSelecting() {
+    selecting = false
+    picked.clear()
+    renderPicked()
+  }
+
+  /** Ticks a book, or unticks it; with Shift, everything between it and the one before is ticked. */
+  function pick(id, range) {
+    const [from, to] = [listedIds.indexOf(lastPicked), listedIds.indexOf(id)].sort((a, b) => a - b)
+    if (range && from >= 0) for (const each of listedIds.slice(from, to + 1)) picked.add(each)
+    else if (!picked.delete(id)) picked.add(id)
+    lastPicked = id
+    renderPicked()
+  }
+
+  function pickAll() {
+    if (picked.size === listedIds.length) picked.clear()
+    else for (const id of listedIds) picked.add(id)
+    renderPicked()
+  }
+
+  /** Puts the chosen books in the bin, all of them to be taken back at once. */
+  function trashPicked() {
+    const ids = [...picked]
+    let gone = 0
+    if (!attempt(() => { gone = books.trashBooks(ids) })) return
+    stopSelecting()
+    if (gone) say(`${howMany(gone)} moved to the bin.`, ['Undo', () => attempt(() => books.restoreBooks(ids))])
+  }
+
   function renderList() {
     const text = find.value
     let rows
+    listedIds = []
     if (view === 'bin') {
       rows = [
         ...books.bin().map((book) =>
@@ -360,6 +436,7 @@ async function openBooks(session) {
       const asked = view === 'search' ? { query } : 'saved' in view ? { query, text } : { ...view, text }
       const found = books.list({ ...asked, sort, descending })
       rows = found.map((book) => row(book, { where: !view.shelf }))
+      listedIds = found.map(({ id }) => id)
       sortSelect.value = sort
       // A shelf's own order has one way only.
       sortWay.disabled = sort === 'shelf'
@@ -379,6 +456,11 @@ async function openBooks(session) {
     }
     items.className = view === 'quotes' ? 'quotes all' : view === 'photos' ? 'photos all' : 'books'
     items.replaceChildren(...rows)
+    // Only what is listed can be chosen: nothing is deleted that is not seen here.
+    if (!listedIds.length) selecting = false
+    const listed = new Set(listedIds)
+    for (const id of [...picked]) if (!selecting || !listed.has(id)) picked.delete(id)
+    renderPicked()
   }
 
   function renderBook() {
@@ -459,6 +541,7 @@ async function openBooks(session) {
     if (!book && view?.saved) savedWords.textContent = savedView()?.description || 'This search cannot be read.'
     if (!book && searching()) renderSearch()
     items.classList.toggle('hidden', !!book)
+    if (book) selectBar.classList.add('hidden')
     detail.classList.toggle('hidden', !book)
     if (book) renderBook()
     else renderList()
@@ -687,6 +770,7 @@ async function openBooks(session) {
     // A genre is one genre however a book writes it: "Science Fiction" opens "Science fiction".
     view = target?.genre ? { genre: books.genreNamed(target.genre) ?? target.genre } : target
     changing = null
+    selecting = false
     find.value = ''
     searchMessage.textContent = ''
     if (target === 'search' && !again) {
