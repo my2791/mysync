@@ -116,15 +116,18 @@ final class NoteEditorTest: ObservableObject {
         await still(pane, "Part 30", "while what was typed is sent") { await self.pause(4) }
         expect(notes.unsent == 0, "what was typed is sent")
         await still(pane, "Part 30", "when another device wrote above the cursor") { await self.writeElsewhere(notes) }
+        await scroll(text, to: "Part 30")
         await still(pane, "Part 30", "when another device changed the note above and below the cursor") {
             await self.changeElsewhere(notes, ["## Part 7\n": "## Pant 7\n", "## Part 57": "## Pant 57"])
         }
         expect(rest(text).hasPrefix("\nA line with"), "the cursor stays where it was between them, not before: \(rest(text))")
         // Some lines selected, and a change under what is on the screen.
         text.selectedRange = NSRange(location: range(of: "Part 30", in: text).location, length: 60)
+        await scroll(text, to: "Part 30")
         await still(pane, "Part 30", "when another device wrote under what is selected") { await self.writeElsewhere(notes, after: true) }
         // A new line that begins as the one with the cursor does.
         text.selectedRange = NSRange(location: range(of: " 30 typed", in: text).location, length: 0)
+        await scroll(text, to: "Part 30")
         await still(pane, "Part 30", "when another device wrote a line like its start over it") {
             await self.changeElsewhere(notes, ["## Part 30": "## Part\n## Part 30"])
         }
