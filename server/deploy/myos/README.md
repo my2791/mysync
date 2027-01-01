@@ -30,9 +30,11 @@ linux --root /data/alpine apk add rclone python3
 linux --root /data/alpine sh -c 'umask 077; mkdir -p /etc/mysync; chmod 700 /etc/mysync'
 ```
 
-**Existing VPS with the old updater:** after the first release containing
-the installer is published, replace `COMMIT` below with that release's full
-Git commit. Install the new updater once. Keep your existing configuration.
+**Existing VPS with an old updater:** versions that install backup tools
+also install the bundled updater from releases that include it. If yours
+skips that step, run `cd /data/mysync && ./mysync install-updater .` once
+after updating to such a release. If the old server cannot start, install
+the updater first using that release's full Git commit for `COMMIT` below.
 
 ```sh
 cd /data/mysync
@@ -58,7 +60,7 @@ is already current. The verified release contains the following files:
 | `set-password.py` | `/data/alpine/etc/mysync/set-password.py` |
 | [../files-backup.py](../files-backup.py) | `/data/alpine/etc/mysync/files-backup.py` |
 
-The installer manages these five paths, makes the wrapper executable and
+The installer manages these five paths and `/data/mysync/update.sh`, makes the wrapper executable and
 keeps replaced scripts with a `.previous` suffix. The wrapper assumes
 `/bin/etc/linux`. Check with `command -v linux`. The installer never runs a
 cloud backup, changes its schedule or replaces existing configuration files.

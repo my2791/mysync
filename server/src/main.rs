@@ -16,7 +16,9 @@ const HELP: &str = "mysync server
   mysync backup FILE     write a consistent copy of the database to FILE
                          (works while the server is running)
   mysync install-backup-tools APP [ALPINE_ROOT]
-                         install this release's backup scripts (used by update.sh)
+                         install this release's backup scripts and updater
+  mysync install-updater APP
+                         install only update.sh (native myos without Alpine)
   mysync two-step-off USERNAME
                          turn two-step sign-in off for an account whose
                          authenticator app is lost
@@ -72,11 +74,23 @@ async fn main() {
                 Err(e) => exit(&format!("account not created: {e:?}")),
             };
         }
+        ["install-updater", app] => {
+            if let Err(e) = backup_tools::install_updater(app.as_ref()) {
+                exit(&format!("updater installation failed: {e}"));
+            }
+            return println!("updater installed");
+        }
         ["install-backup-tools", app, roots @ ..] if roots.len() <= 1 => {
             if let Err(e) = backup_tools::install(app.as_ref(), roots.first().map(|root| root.as_ref())) {
                 exit(&format!("backup tool installation failed: {e}"));
             }
             return println!("backup tools installed");
+        }
+        ["backup-before-update", file] => {
+            if let Err(e) = Store::backup_before_update(&data, std::path::Path::new(file)) {
+                exit(&format!("pre-update backup failed: {e:?}"));
+            }
+            return println!("backup written to {file}");
         }
         ["backup", file] => {
             let result = if data.exists() {
