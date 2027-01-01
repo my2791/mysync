@@ -245,7 +245,15 @@ struct MarkdownTextView: UIViewRepresentable {
             guard let view else { return }
             let current = plain()
             guard view.markedTextRange == nil, buffer.display(text, over: current) else { return }
+            if let part = halfway(from: current, to: text) { change(to: part) }
+            change(to: text)
+        }
+
+        private func change(to text: String) {
+            guard let view else { return }
+            let current = plain()
             let (old, new) = (current as NSString, text as NSString)
+            if old.isEqual(to: text) { return }
             var start = 0
             let limit = min(old.length, new.length)
             while start < limit, old.character(at: start) == new.character(at: start) { start += 1 }
@@ -253,6 +261,22 @@ struct MarkdownTextView: UIViewRepresentable {
             while oldEnd > start, newEnd > start, old.character(at: oldEnd - 1) == new.character(at: newEnd - 1) {
                 oldEnd -= 1
                 newEnd -= 1
+            }
+            // Lines put in over one that begins as they do read as put in
+            // from its middle: they are taken to be over it. So for lines
+            // taken out.
+            if (start == oldEnd) != (start == newEnd) {
+                let (longer, end) = start == oldEnd ? (new, newEnd) : (old, oldEnd)
+                let feed = ("\n" as NSString).character(at: 0)
+                var back = 0
+                while back < start, longer.character(at: start - back - 1) != feed,
+                      longer.character(at: start - back - 1) == longer.character(at: end - back - 1) { back += 1 }
+                if longer.character(at: end - back - 1) == feed,
+                   back == start || longer.character(at: start - back - 1) == feed {
+                    start -= back
+                    oldEnd -= back
+                    newEnd -= back
+                }
             }
             // The view holds each link and each picture as one character: never cut one in two.
             let shown = Self.marks(in: current).map { $0.range }
@@ -270,8 +294,8 @@ struct MarkdownTextView: UIViewRepresentable {
             var cursor = view.selectedRange.location
             if old.length == 0 {
                 cursor = 0
-            } else if cursor == from, from == to, insert.hasPrefix("\n") {
-                // Lines added under the one the cursor ends: it stays on its own.
+            } else if cursor == from, from == view.textStorage.length, insert.hasPrefix("\n") {
+                // Lines added under the last one, which the cursor ends: it stays on its own.
             } else if cursor >= to {
                 cursor += (insert as NSString).length - (to - from)
             } else if cursor > from {
@@ -287,32 +311,69 @@ struct MarkdownTextView: UIViewRepresentable {
             }
         }
 
-        /// Makes a change to the text from `from` to `to`, and leaves one
-        /// line where it is on the screen: the one being written, if it is
-        /// in sight, or else the first that is.
-        private func steadily(_ from: Int, _ to: Int, _ change: () -> Void) {
-            guard let view else { return }
-            let (top, start) = (view.contentOffset.y, view.beginningOfDocument)
-            var place: UITextPosition?
-            var written = false
-            if view.isFirstResponder, let cursor = view.selectedTextRange?.end, view.bounds.contains(view.caretRect(for: cursor)) {
-                place = cursor
-                written = true
-            } else if top > 0 {
-                place = view.closestPosition(to: CGPoint(x: view.textContainerInset.left, y: top))
+        /// What is to stay where it is on the screen: the start of what is
+        /// selected, if it is being written and in sight, or else of the
+        /// first line that is in sight.
+        private func anchor() -> (place: UITextPosition, written: Bool)? {
+            guard let view, view.textStorage.length > 0 else { return nil }
+            if view.isFirstResponder, let cursor = view.selectedTextRange?.start, view.bounds.contains(view.caretRect(for: cursor)) {
+                return (cursor, true)
             }
-            guard let place else { return change() }
-            let at = view.offset(from: start, to: place)
+            return view.closestPosition(to: CGPoint(x: view.textContainerInset.left, y: view.contentOffset.y)).map { ($0, false) }
+        }
+
+        /// A sync can change a note in several places. Seen as one change,
+        /// they take what is between them along, though it is the same as
+        /// before. So where a line in sight is still there, this is the text
+        /// with only what comes after it and its like changed: what is left
+        /// to change then comes before it.
+        private func halfway(from old: String, to new: String) -> String? {
+            guard let view, let place = anchor()?.place,
+                  let foot = view.closestPosition(to: CGPoint(x: view.bounds.maxX, y: view.bounds.maxY)) else { return nil }
+            let inText = { (position: UITextPosition) in
+                self.plain(NSRange(location: 0, length: view.offset(from: view.beginningOfDocument, to: position))).utf16.count
+            }
+            let (first, last) = (inText(place), inText(foot))
+            let (was, now) = (old.components(separatedBy: "\n"), new.components(separatedBy: "\n"))
+            var end = -1
+            for (index, line) in was.enumerated() {
+                let start = end + 1
+                end = start + line.utf16.count
+                if end < first || line.isEmpty { continue }
+                if start > last { break }
+                // Of the places it may be at now, the one with the most around it the same.
+                var best = (lines: 0, was: 0, now: 0)
+                for other in now.indices where now[other] == line {
+                    var (up, down) = (0, 1)
+                    while up < min(index, other), was[index - up - 1] == now[other - up - 1] { up += 1 }
+                    while index + down < was.count, other + down < now.count, was[index + down] == now[other + down] { down += 1 }
+                    if up + down > best.lines { best = (up + down, index + down, other + down) }
+                }
+                if best.lines > 0 { return (was[..<best.was] + now[best.now...]).joined(separator: "\n") }
+            }
+            return nil
+        }
+
+        /// Makes a change to the text from `from` to `to`, and leaves the
+        /// `anchor` where it is on the screen.
+        private func steadily(_ from: Int, _ to: Int, _ change: () -> Void) {
+            guard let view, var (place, written) = anchor() else { return change() }
+            let (top, start) = (view.contentOffset.y, view.beginningOfDocument)
+            var at = view.offset(from: start, to: place)
+            if from < at, at < to {
+                // It is changed itself: what comes after it stays, if that is in sight.
+                guard let next = view.position(from: start, offset: to), view.bounds.contains(view.caretRect(for: next)) else { return change() }
+                (place, written, at) = (next, false, to)
+            }
             let after = view.textStorage.length - at
             let was = view.caretRect(for: place).minY
             change()
             view.layoutIfNeeded()
-            let length = view.textStorage.length
             // The cursor knows where it went, also when the change is right at it.
-            guard let now = written ? view.selectedTextRange?.end
-                : view.position(from: view.beginningOfDocument, offset: at >= to ? length - after : min(at, from)) else { return }
+            guard let now = written ? view.selectedTextRange?.start
+                : view.position(from: view.beginningOfDocument, offset: at >= to ? view.textStorage.length - after : at) else { return }
             let end = max(0, view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height)
-            let y = min(max(0, top + view.caretRect(for: now).minY - was), end)
+            let y = min(max(min(0, top), top + view.caretRect(for: now).minY - was), end)
             // Setting it, even to what it is, would stop a scroll under way.
             if abs(y - view.contentOffset.y) > 0.5 { view.contentOffset.y = y }
         }

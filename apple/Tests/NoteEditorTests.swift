@@ -63,6 +63,7 @@ final class NoteEditorTest: ObservableObject {
         guard let pane = find(window) else { throw Failed(text: "no editor") }
         let text = pane.text
         expect(text.contentOffset.y == 0, "a note opens at its start")
+        await still(pane, "Part 1", "when another device wrote above the first line") { await self.writeElsewhere(notes) }
 
         // The sync at work, with the middle of the note on the screen and then its end.
         for place in ["Part 30", "Part 60"] {
@@ -85,6 +86,18 @@ final class NoteEditorTest: ObservableObject {
         await scroll(text, to: "Part 30")
         await still(pane, "Part 30", "when another device wrote above it") { await self.writeElsewhere(notes) }
 
+        await still(pane, "Part 30", "when another device changed the note above and below it") {
+            await self.changeElsewhere(notes, ["## Part 5\n": "## Pant 5\n", "## Part 55": "## Pant 55"])
+        }
+        // So too when the first line on the screen is one of those changed.
+        if let place = text.position(from: text.beginningOfDocument, offset: range(of: "org/30)", in: text).location) {
+            text.contentOffset.y = text.caretRect(for: place).minY - 4
+        }
+        await pause(0.3)
+        await still(pane, "let part = 30", "when another device also changed the first line in sight") {
+            await self.changeElsewhere(notes, ["## Part 6\n": "## Pant 6\n", "org/30)": "org/3O)", "## Part 56": "## Pant 56"])
+        }
+
         // Typing in the middle, with the syncs that follow on it.
         text.selectedRange = NSRange(location: NSMaxRange(range(of: "Part 30", in: text)), length: 0)
         expect(text.becomeFirstResponder(), "the note can be typed in")
@@ -103,6 +116,19 @@ final class NoteEditorTest: ObservableObject {
         await still(pane, "Part 30", "while what was typed is sent") { await self.pause(4) }
         expect(notes.unsent == 0, "what was typed is sent")
         await still(pane, "Part 30", "when another device wrote above the cursor") { await self.writeElsewhere(notes) }
+        await still(pane, "Part 30", "when another device changed the note above and below the cursor") {
+            await self.changeElsewhere(notes, ["## Part 7\n": "## Pant 7\n", "## Part 57": "## Pant 57"])
+        }
+        expect(rest(text).hasPrefix("\nA line with"), "the cursor stays where it was between them, not before: \(rest(text))")
+        // Some lines selected, and a change under what is on the screen.
+        text.selectedRange = NSRange(location: range(of: "Part 30", in: text).location, length: 60)
+        await still(pane, "Part 30", "when another device wrote under what is selected") { await self.writeElsewhere(notes, after: true) }
+        // A new line that begins as the one with the cursor does.
+        text.selectedRange = NSRange(location: range(of: " 30 typed", in: text).location, length: 0)
+        await still(pane, "Part 30", "when another device wrote a line like its start over it") {
+            await self.changeElsewhere(notes, ["## Part 30": "## Part\n## Part 30"])
+        }
+        expect(rest(text).hasPrefix(" 30 typed"), "the cursor stays in its line, not before: \(rest(text))")
 
         // Typing at the end.
         text.selectedRange = NSRange(location: text.textStorage.length, length: 0)
@@ -202,6 +228,11 @@ final class NoteEditorTest: ObservableObject {
         expect(inSight(text), "the last line is in sight \(when): \(text.caretRect(for: text.endOfDocument)) in \(text.bounds)")
     }
 
+    /// What comes after the cursor, for a few letters.
+    private func rest(_ text: UITextView) -> String {
+        String((text.text as NSString).substring(from: text.selectedRange.location).prefix(20))
+    }
+
     private func end(of text: UITextView) -> CGFloat {
         max(0, text.contentSize.height + text.adjustedContentInset.bottom - text.bounds.height)
     }
@@ -250,6 +281,17 @@ final class NoteEditorTest: ObservableObject {
         let text = notes.note(id)?.text ?? ""
         let more = "Written elsewhere\n\nin several lines"
         notes.edit(id, text: after ? "\(text)\n\(more)" : "\(more)\n\(text)")
+        await pause(1)
+    }
+
+    /// What a sync brings when another device put other words for these.
+    private func changeElsewhere(_ notes: NotesModel, _ words: [String: String]) async {
+        var text = notes.note(id)?.text ?? ""
+        for (old, new) in words {
+            expect(text.contains(old), "the note has “\(old)” to change")
+            text = text.replacingOccurrences(of: old, with: new)
+        }
+        notes.edit(id, text: text)
         await pause(1)
     }
 
