@@ -333,20 +333,16 @@ struct MarkdownTextView: UIViewRepresentable {
         /// left to change then comes before it. Nil if there is no such line.
         private func halfway(from old: String, to new: String) -> String? {
             guard let view, let place = anchor()?.place else { return nil }
-            let first = plain(NSRange(location: 0, length: view.offset(from: view.beginningOfDocument, to: place))).utf16.count
+            let line = plain(NSRange(location: 0, length: view.offset(from: view.beginningOfDocument, to: place))).components(separatedBy: "\n").count - 1
             let (was, now) = (old.components(separatedBy: "\n"), new.components(separatedBy: "\n"))
             let count = { (lines: [String]) in Dictionary(lines.map { ($0, 1) }, uniquingKeysWith: +) }
             let (before, after) = (count(was), count(now))
-            var end = -1
-            for (index, line) in was.enumerated() {
-                end += 1 + line.utf16.count
-                // Only a line that is there once, beside one it was beside
-                // before, is known to be the same one: a note can have many
-                // that read alike, and another may now read as this one did.
-                guard end >= first, before[line] == 1, after[line] == 1, let other = now.firstIndex(of: line) else { continue }
-                let over = index > 0 && other > 0 && was[index - 1] == now[other - 1]
-                let under = index + 1 < was.count && other + 1 < now.count && was[index + 1] == now[other + 1]
-                if over || under { return (was[...index] + now[(other + 1)...]).joined(separator: "\n") }
+            // A note can have many lines that read alike, and another may now
+            // read as this one did. So only lines that are there once, before
+            // and after, count, and of those the ones that kept their place.
+            let once = { (lines: [String]) in lines.indices.filter { before[lines[$0]] == 1 && after[lines[$0]] == 1 } }
+            for (index, other) in zip(once(was), once(now)) where index >= line && was[index] == now[other] {
+                return (was[...index] + now[(other + 1)...]).joined(separator: "\n")
             }
             return nil
         }

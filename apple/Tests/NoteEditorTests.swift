@@ -179,6 +179,7 @@ final class NoteEditorTest: ObservableObject {
             ("Ta|sk\none\nTask\ntwo", "Ta|sk!\none\nTask\ntwo"),
             ("two\nmi|lk\none\nend", "two\nmi|lk?\none\nmilk\nend"),
             // Its line is the same, between two that are changed.
+            ("one\ntwo\nth|ree\nfour\nfive", "one\ntwo!\nth|ree\nfour!\nfive"),
             ("one\ntwo\nth|ree\nfour\nfive", "one!\ntwo\nth|ree\nfour\nfive!"),
             // Lines put in over it, and under it.
             ("one\nTitle| details", "one\nTitle\nTitle| details"),
