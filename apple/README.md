@@ -130,8 +130,9 @@ MYSYNC_TEST_SERVER=http://127.0.0.1:3199 swift test
 ```
 
 With the same server, this shows the notes app's editor in an iPhone and an
-iPad simulator and checks that the end of a note stays in sight. It needs the
-built package. From the root of the repository:
+iPad simulator and checks that its text stays where it is on the screen while
+the sync works, while it is typed in and when another device changed it. It
+needs the built package. From the root of the repository:
 
 ```sh
 MYSYNC_TEST_SERVER=http://127.0.0.1:3199 sh scripts/test-note-editor.sh
@@ -139,7 +140,7 @@ MYSYNC_TEST_SERVER=http://127.0.0.1:3199 sh scripts/test-note-editor.sh
 
 ## The iOS apps
 
-`Mysync/` holds nine apps in one Xcode project: **Mysync**, the notes,
+`Mysync/` holds nine apps in one Xcode project: **Mynotes**, the notes,
 **Myvault**, the password vault, **Mytasks**, the tasks, **Mycontacts**,
 the contacts, **Myrepos**, the overview of git repositories, **Myfiles**,
 encrypted file storage, **Mybooks**, the reading log, **Myfinance**, the financial planner, and **Myrecipes**, the
@@ -163,7 +164,7 @@ its folders, so a new Swift file needs no change to it.
   Safari and in other apps; see below.
 
 Build the package first, then open `Mysync/Mysync.xcodeproj`, choose the
-scheme (Mysync, Myvault, Mytasks, Mycontacts, Myrepos, Myfiles, Mybooks, Myfinance or Myrecipes) and run it on a simulator, or:
+scheme (Mynotes, Myvault, Mytasks, Mycontacts, Myrepos, Myfiles, Mybooks, Myfinance or Myrecipes) and run it on a simulator, or:
 
 ```sh
 xcodebuild build -project apple/Mysync/Mysync.xcodeproj -scheme Myvault \
@@ -412,7 +413,7 @@ after 7 days; running it again from Xcode renews it and keeps the notes.
 2. Xcode → Settings → Accounts → **+** → Apple Account: sign in with your
    Apple ID. This makes a free "Personal Team".
 3. Open `apple/Mysync/Mysync.xcodeproj`. Click the blue **Mysync** project at
-   the top of the left column → target **Mysync** → **Signing & Capabilities**.
+   the top of the left column → target **Mynotes** → **Signing & Capabilities**.
    Leave "Automatically manage signing" ticked and choose your Personal Team.
    If Xcode says the bundle identifier is not available, change
    `xyz.matasci.mynotes` to something of your own, such as

@@ -16,7 +16,7 @@ on:
         description: Which app
         type: choice
         default: all nine
-        options: [all nine, Mysync, Myvault, Mytasks, Mycontacts, Myrepos, Myfiles, Mybooks, Myrecipes, Myfinance]
+        options: [all nine, Mynotes, Myvault, Mytasks, Mycontacts, Myrepos, Myfiles, Mybooks, Myrecipes, Myfinance]
 
 permissions:
   contents: read

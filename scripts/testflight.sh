@@ -30,7 +30,7 @@ if [ "${1:-}" = upload ]; then
   UPLOAD=yes
   shift
 fi
-[ $# -gt 0 ] || set -- Mysync Myvault Mytasks Mycontacts Myrepos Myfiles Mybooks Myrecipes Myfinance
+[ $# -gt 0 ] || set -- Mynotes Myvault Mytasks Mycontacts Myrepos Myfiles Mybooks Myrecipes Myfinance
 
 if [ ! -d apple/MysyncCore/MysyncCoreFFI.xcframework ]; then
   echo "run scripts/build-apple.sh first" >&2
