@@ -219,6 +219,20 @@ export class Books extends Synced {
     this.changed()
   }
 
+  /** Puts several books in the bin. Returns the ids of those that went: the ones to restore when it is taken back. */
+  trashBooks(ids) {
+    const moved = JSON.parse(this.replica.trash_books(JSON.stringify(ids), Date.now()))
+    if (moved.length) this.changed()
+    return moved
+  }
+
+  /** Takes several books back out of the bin. Returns how many came back. */
+  restoreBooks(ids) {
+    const back = this.replica.restore_books(JSON.stringify(ids), Date.now())
+    if (back) this.changed()
+    return back
+  }
+
   /** Deletes what is in the bin for good. Returns how many books and quotes went. */
   emptyBin() {
     const photos = this.bin().flatMap((book) => this.photosOf(book.id)).map((photo) => this.photoManifest(photo.id))

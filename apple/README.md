@@ -317,6 +317,8 @@ cover of the book that is then chosen is fetched from there too, made small
 chosen from the photo library, through the system's picker, which hands the
 app that one picture and asks for no permission. Starting, finishing and
 putting back a book can be taken back for a few seconds, as can a deletion.
+The tick at the top of a list chooses several books, to delete them together;
+that is taken back as one.
 A book that is looked up comes with up to three genres, the ones most of
 what Open Library says of it name; they can be changed on the form like
 anything else, and each genre has its list beside the tags. Every list can

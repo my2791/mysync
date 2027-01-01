@@ -943,6 +943,71 @@ try {
   await saved(a.page)
   await sync(b.page)
 
+  // Several books are chosen in a list and deleted together, and taken back together.
+  {
+    await view(a.page, 'All books')
+    const all = ['Emma', 'Middlemarch', 'Persuasion', 'Pride and Prejudice']
+    const tick = (title) => a.page.getByRole('checkbox', { name: new RegExp(title) })
+    const bar = a.page.locator('.selectbar')
+    const ticked = () => a.page.locator('.books [aria-checked=true] .title').allInnerTexts()
+    await eventually(async () => assert.deepEqual((await titles(a.page)).sort(), all), 'four books are listed')
+    assert.equal(await bar.innerText().then((text) => text.replace(/\s+/g, ' ')), '4 books Select')
+    await bar.getByRole('button', { name: 'Select', exact: true }).click()
+    assert.equal(await bar.getByRole('button', { name: 'Delete selected' }).isDisabled(), true)
+    await tick('Emma').click()
+    // The row stays in place, so that the keys go on from it.
+    await a.page.keyboard.press('Space')
+    assert.deepEqual(await ticked(), [])
+    await a.page.keyboard.press('Space')
+    await tick('Persuasion').click()
+    assert.deepEqual((await ticked()).sort(), ['Emma', 'Persuasion'])
+    assert.equal(await bar.locator('strong').innerText(), '2 selected')
+    // A sync draws the list again and leaves the choice; a book that is no longer listed is not chosen any more.
+    await sync(a.page)
+    await shot(a.page, 'select')
+    assert.deepEqual((await ticked()).sort(), ['Emma', 'Persuasion'])
+    await a.page.getByRole('searchbox', { name: 'Search' }).fill('emma')
+    assert.equal(await bar.locator('strong').innerText(), '1 selected')
+    await a.page.getByRole('searchbox', { name: 'Search' }).fill('')
+    assert.deepEqual(await ticked(), ['Emma'])
+    // With Shift, everything from the one before; then all, and none.
+    await bar.getByRole('button', { name: 'Select all 4' }).click()
+    await bar.getByRole('button', { name: 'Select none' }).click()
+    const order = await titles(a.page)
+    await a.page.locator('.books button.what').nth(2).click()
+    await a.page.locator('.books button.what').nth(0).click({ modifiers: ['Shift'] })
+    assert.deepEqual(await ticked(), order.slice(0, 3))
+    await bar.getByRole('button', { name: 'Delete selected' }).click()
+    await a.page.locator('.toast', { hasText: '3 books moved to the bin.' }).waitFor()
+    assert.deepEqual([await titles(a.page), (await counts(a.page)).Bin, await bar.locator('strong').isVisible()], [order.slice(3), '3', false])
+    await saved(a.page)
+    await sync(b.page)
+    await eventually(async () => assert.equal((await model(b.page, 'bin')).length, 3), 'they are in the bin on the other device')
+    await a.page.locator('.toast').getByRole('button', { name: 'Undo' }).click()
+    assert.deepEqual([(await titles(a.page)).sort(), (await counts(a.page)).Bin], [all, undefined])
+    // A book that got into the bin before the list was drawn again is left there by Undo.
+    const [early] = await model(a.page, 'books', '', '', 'Emma')
+    await bar.getByRole('button', { name: 'Select', exact: true }).click()
+    await bar.getByRole('button', { name: 'Select all 4' }).click()
+    await a.page.evaluate((id) => window.mybooks.books.replica.trash_book(id, 1_700_000_000_000), early.id)
+    await bar.getByRole('button', { name: 'Delete selected' }).click()
+    await a.page.locator('.toast', { hasText: '3 books moved to the bin.' }).waitFor()
+    await a.page.locator('.toast').getByRole('button', { name: 'Undo' }).click()
+    assert.deepEqual((await model(a.page, 'bin')).map((each) => [each.title, each.trashedAt]), [['Emma', 1_700_000_000_000]])
+    await model(a.page, 'restoreBook', early.id)
+    // Another list starts with nothing chosen, and an open book has no such line.
+    await bar.getByRole('button', { name: 'Select', exact: true }).click()
+    await bar.getByRole('button', { name: 'Select all 4' }).click()
+    await view(a.page, 'Read')
+    assert.deepEqual([await ticked(), await bar.getByRole('button', { name: 'Select', exact: true }).isVisible()], [[], true])
+    await a.page.locator('.books button.what').first().click()
+    await a.page.locator('.book .info .title').waitFor()
+    assert.equal(await bar.isVisible(), false)
+    await saved(a.page)
+    await sync(b.page)
+    await eventually(async () => assert.equal((await model(b.page, 'books', '', '', '')).length, 4), 'they are back on the other device')
+  }
+
   // Signing out says first what the server has not got, and leaves nothing
   // of the account's data in the browser.
   const leaving = await b.context.newPage()

@@ -57,6 +57,8 @@ struct Undoable: Equatable {
         case readings(Book)
         /// A book put in the bin.
         case trashedBook(String)
+        /// Several books put in the bin together.
+        case trashedBooks([String])
         /// A quote put in the bin.
         case trashedQuote(String)
     }
@@ -220,6 +222,17 @@ final class BooksModel: SyncedModel {
     func trash(_ id: String) {
         change { try replica.trashBook(id: id, now: now()) }
         if bin.contains(where: { $0.id == id }) { offerUndo(Undoable(what: .trashedBook(id), text: "In the bin.")) }
+    }
+
+    /// The same for several books at once, which are taken back together
+    /// too. Only those that went are: a sync may have put one of them in the
+    /// bin since the list was drawn, and that one is another device's doing.
+    func trashAll(_ ids: [String]) {
+        var moved: [String] = []
+        change { moved = try replica.trashBooks(ids: ids, now: now()) }
+        if !moved.isEmpty {
+            offerUndo(Undoable(what: .trashedBooks(moved), text: "\(howManyBooks(moved.count)) in the bin."))
+        }
     }
 
     func restore(_ id: String) {
@@ -456,6 +469,7 @@ final class BooksModel: SyncedModel {
         switch undoable.what {
         case let .readings(before): change { try replica.restoreReadings(before: before, now: now()) }
         case let .trashedBook(id): change { try replica.restoreBook(id: id, now: now()) }
+        case let .trashedBooks(ids): change { _ = try replica.restoreBooks(ids: ids, now: now()) }
         case let .trashedQuote(id): change { try replica.restoreQuote(id: id, now: now()) }
         }
     }

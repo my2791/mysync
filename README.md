@@ -215,7 +215,8 @@ while the other adds a quote, both hold. While a book is being read it has
 the page you are at, and of two pages set at once the further one stays. Quotes
 are entries of their own, each with its page, listed with the book and all
 together. A deleted book waits in the bin with its quotes and its photos;
-emptying the bin takes them and the cover for good.
+emptying the bin takes them and the cover for good. Several books of a list
+can be chosen and deleted together, and taken back together.
 
 Half stars are a setting of the account, off at first: turned on, on any
 device, a book can be given three and a half stars on all of them. Turned

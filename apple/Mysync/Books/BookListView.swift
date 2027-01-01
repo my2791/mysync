@@ -16,6 +16,9 @@ struct BookListView: View {
     /// The order chosen here for anything but a view: this device remembers
     /// it for each kind of list.
     @State private var chosen: BookOrder
+    /// Choosing several books: whether that is going on, and which are chosen.
+    @State private var selecting = false
+    @State private var picked = Set<String>()
 
     init(books: BooksModel, place: Place, show: @escaping (Place) -> Void, add: @escaping () -> Void) {
         self.books = books
@@ -108,15 +111,17 @@ struct BookListView: View {
                     .listRowSeparator(.hidden)
             }
             ForEach(shown, id: \.id) { book in
-                NavigationLink(value: Place.book(book.id)) {
-                    BookRow(book: book, cover: books.cover(of: book), showsShelf: shelf == nil)
-                }
-                .swipeActions {
-                    Button(role: .destructive) {
-                        books.trash(book.id)
-                    } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
+                if selecting {
+                    choice(of: book)
+                } else {
+                    NavigationLink(value: Place.book(book.id)) { row(book) }
+                        .swipeActions {
+                            Button(role: .destructive) {
+                                books.trash(book.id)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
                 }
             }
         }
@@ -133,23 +138,97 @@ struct BookListView: View {
                 EmptyState(systemImage: "books.vertical", title: nothing.title, hint: nothing.hint)
             }
         }
-        .navigationTitle(title)
+        .onChange(of: shown.map(\.id)) { ids in
+            // Only what is listed can be chosen: nothing is deleted that is not seen here.
+            picked.formIntersection(ids)
+            if ids.isEmpty { selecting = false }
+        }
+        .navigationTitle(selecting ? "\(picked.count) selected" : title)
         .navigationBarTitleDisplayMode(.inline)
+        // While books are being chosen, Done stands where the way back is.
+        .navigationBarBackButtonHidden(selecting)
         .searchable(text: $typed, prompt: "Search")
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if let view {
-                    // The form the view's search is changed on, on top of its books.
-                    Button("Edit") { show(.search(view.id)) }
+            if selecting {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Done") { stopSelecting() }
                 }
-                BookSortMenu(order: order)
-                Button(action: add) { Label("Add a book", systemImage: "plus") }
+                ToolbarItem(placement: .primaryAction) {
+                    let all = picked.count == shown.count
+                    Button(all ? "None" : "All") { picked = all ? [] : Set(shown.map(\.id)) }
+                        .accessibilityLabel(all ? "Select none" : "Select all")
+                }
+            } else {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if let view {
+                        // The form the view's search is changed on, on top of its books.
+                        Button("Edit") { show(.search(view.id)) }
+                    }
+                    Button { withAnimation { selecting = true } } label: {
+                        Label("Select books", systemImage: "checkmark.circle")
+                    }
+                    .disabled(shown.isEmpty)
+                    BookSortMenu(order: order)
+                    Button(action: add) { Label("Add a book", systemImage: "plus") }
+                }
             }
         }
-        .safeAreaInset(edge: .bottom) { BooksStatus(books: books) }
+        .safeAreaInset(edge: .bottom) {
+            if selecting { selectBar } else { BooksStatus(books: books) }
+        }
         .animation(.default, value: books.said ?? books.status)
+    }
+
+    private func row(_ book: Book) -> some View {
+        BookRow(book: book, cover: books.cover(of: book), showsShelf: shelf == nil)
+    }
+
+    /// A book while several are being chosen: a tap ticks it, or unticks it.
+    private func choice(of book: Book) -> some View {
+        let chosen = picked.contains(book.id)
+        return Button {
+            if chosen { picked.remove(book.id) } else { picked.insert(book.id) }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(chosen ? Color.mysync : Color.secondary)
+                    .accessibilityHidden(true)
+                row(book)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(chosen ? Color.mysync.opacity(0.14) : nil)
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+
+    private func stopSelecting() {
+        withAnimation {
+            selecting = false
+            picked = []
+        }
+    }
+
+    /// What can be done with the chosen books.
+    private var selectBar: some View {
+        Button(role: .destructive) {
+            let ids = Array(picked)
+            stopSelecting()
+            books.trashAll(ids)
+        } label: {
+            Label(picked.isEmpty ? "Delete" : "Delete \(howManyBooks(picked.count))", systemImage: "trash")
+        }
+        .font(.subheadline.weight(.medium))
+        .disabled(picked.isEmpty)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(.regularMaterial, in: Capsule())
+        .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+        .padding(.bottom, 8)
     }
 }
 

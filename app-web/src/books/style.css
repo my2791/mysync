@@ -61,6 +61,16 @@ blockquote, .notes, .book .title, .book .by, .book .facts { -webkit-user-select:
 .tag.genre { color: var(--text); background: transparent; box-shadow: inset 0 0 0 1px var(--line); }
 .books li.binned button { flex-shrink: 0; padding: 0.3rem 0.7rem; font-size: 0.85rem; }
 .books .none, .quotes .none, .photos .none { padding: 1.2rem 0.4rem; color: var(--muted); border-bottom: 0; }
+/* Over a list: how many books it has, and what can be done with the ones chosen. */
+.sheet > .selectbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 0.7rem; min-height: 1.9rem; font-size: 0.8rem; color: var(--muted); }
+.selectbar strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.selectbar button.danger { padding: 0.25rem 0.6rem; font-size: 0.8rem; }
+.selectbar button:disabled { opacity: 0.45; cursor: default; }
+.books.selecting button.what { position: relative; padding-left: 2.2rem; }
+.books.selecting button.what::before { content: ''; position: absolute; left: 0.5rem; top: 0.8rem; width: 1rem; height: 1rem; border: 1.5px solid var(--muted); border-radius: 4px; background: var(--bg); }
+.books.selecting .picked button.what { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.books.selecting .picked button.what::before { border-color: var(--accent); background: var(--accent); }
+.books.selecting .picked button.what::after { content: ''; position: absolute; left: 0.83rem; top: 0.91rem; width: 0.28rem; height: 0.55rem; border: solid var(--accent-text); border-width: 0 2px 2px 0; transform: rotate(45deg); }
 /* Half a star: the left half of a full one, over an empty one. */
 .half { position: relative; display: inline-block; }
 .half::before { content: '★'; position: absolute; left: 0; top: 0; width: 50%; overflow: hidden; }
