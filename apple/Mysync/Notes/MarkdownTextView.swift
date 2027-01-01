@@ -871,7 +871,8 @@ final class EditorPane: UIView {
         // is still scrolling to it. Account for that line as well as the
         // space lost to the bar, without following a caret scrolled far away.
         let typingAtEnd = text.isFirstResponder && text.selectedRange == NSRange(location: text.textStorage.length, length: 0)
-        let inSight = last.maxY <= bottom + 1 || (typingAtEnd && last.minY <= bottom + 1)
+        let spacing = (text.typingAttributes[.paragraphStyle] as? NSParagraphStyle)?.lineSpacing ?? 0
+        let inSight = last.maxY <= bottom + 1 || (typingAtEnd && last.minY <= bottom + spacing + 1)
         foot.constant = -height
         layoutIfNeeded()
         let lost = before - text.bounds.height
