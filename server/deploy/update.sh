@@ -1,7 +1,7 @@
 #!/bin/sh
 # Updates the mysync server to the latest release, keeping the previous
 # binary for a rollback.
-#   sh /opt/mysync/update.sh            # update the binary and backup tools
+#   sh /opt/mysync/update.sh            # update the binary, this script and backup tools
 #   sh /opt/mysync/update.sh rollback   # go back to the previous binary
 #
 # Steps: download and verify the latest binary, back up the database, swap
@@ -91,6 +91,10 @@ install_tools() {
     root=${ALPINE_ROOT:-/data/alpine}
     if [ ! -d "$root/etc" ]; then
       say "no Alpine root at $root; skipping optional S3 backup tools"
+      result=$("$APP/mysync" install-updater "$APP") ||
+        die "server is running but update.sh installation failed; correct the error and rerun update.sh"
+      [ "$result" = "updater installed" ] || die "this release does not include the updater"
+      say "$result"
       return 0
     fi
     set -- "$APP" "$root"
@@ -98,7 +102,7 @@ install_tools() {
     set -- "$APP"
   fi
   result=$("$APP/mysync" install-backup-tools "$@") ||
-    die "server is running but backup tools failed to install; correct the error and rerun update.sh"
+    die "server is running but script installation failed; correct the error and rerun update.sh"
   # Old servers print usage and exit successfully for unknown commands.
   [ "$result" = "backup tools installed" ] || die "this release does not include backup tools"
   say "$result"

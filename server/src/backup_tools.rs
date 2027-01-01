@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 const BACKUP: &[u8] = include_bytes!("../deploy/files-backup.py");
 const LAUNCHER: &[u8] = include_bytes!("../deploy/myos/run-backup.sh");
+const UPDATER: &[u8] = include_bytes!("../deploy/update.sh");
 
 fn private_dir(path: &Path) -> io::Result<()> {
     let mut dir = fs::DirBuilder::new();
@@ -97,6 +98,11 @@ impl Drop for Change {
     }
 }
 
+// Native myos without Alpine has no backup helpers to install.
+pub fn install_updater(app: &Path) -> io::Result<()> {
+    install_files(vec![(app.join("update.sh"), UPDATER)])
+}
+
 pub fn install(app: &Path, alpine: Option<&Path>) -> io::Result<()> {
     let mut tools: Vec<(PathBuf, &[u8])> = Vec::new();
     if let Some(root) = alpine {
@@ -113,12 +119,19 @@ pub fn install(app: &Path, alpine: Option<&Path>) -> io::Result<()> {
         tools.push((app.join("files-backup.py"), BACKUP));
     }
 
+    // Older updaters already invoke this command. Replace the updater
+    // last, by rename, so the running shell finishes reading its old file.
+    tools.push((app.join("update.sh"), UPDATER));
+    install_files(tools)
+}
+
+fn install_files(tools: Vec<(PathBuf, &[u8])>) -> io::Result<()> {
     // Stage every change before replacing any script. Keep the previous version
     // alongside it, including the original hand-installed launcher.
     let mut changes = Vec::new();
     for (path, bytes) in tools {
         let old = existing(&path)?;
-        let executable = path.ends_with("rclone");
+        let executable = path.ends_with("rclone") || path.ends_with("update.sh");
         if old.as_deref() == Some(bytes) {
             #[cfg(unix)]
             if executable {

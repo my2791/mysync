@@ -38,7 +38,16 @@ release() {
 
 export SYSTEM=Linux
 release linux
-update
+# An older script can finish even as its own path is replaced.
+cp server/deploy/update.sh "$MYSYNC_APP/update.sh"
+echo '# older updater' >> "$MYSYNC_APP/update.sh"
+cp "$MYSYNC_APP/update.sh" "$work/older"
+sh "$MYSYNC_APP/update.sh"
+cmp server/deploy/update.sh "$MYSYNC_APP/update.sh"
+cmp "$work/older" "$MYSYNC_APP/update.sh.previous"
+test -x "$MYSYNC_APP/update.sh"
+sh "$MYSYNC_APP/update.sh"
+cmp "$work/older" "$MYSYNC_APP/update.sh.previous"
 cmp server/deploy/files-backup.py "$MYSYNC_APP/files-backup.py"
 test "$(stat -c %a "$MYSYNC_HOME")" = 700
 test "$(stat -c %a "$MYSYNC_HOME/env")" = 600
@@ -47,7 +56,9 @@ test "$(stat -c %a "$MYSYNC_HOME/backups/old.sqlite")" = 600
 
 export SYSTEM=myos
 release myos
+rm "$MYSYNC_APP/update.sh"
 update
+cmp server/deploy/update.sh "$MYSYNC_APP/update.sh"
 test ! -e "$ALPINE_ROOT"
 mkdir -p "$dir"
 for f in rclone.conf backup-rclone.conf backup.pass; do echo "keep $f" > "$dir/$f"; done
@@ -58,12 +69,16 @@ export RCLONE_CRYPT_REMOTE=backblaze:example-bucket/archive
 python3 files-staged.py "$@"
 EOF
 cp "$dir/run-backup.sh" "$work/old"
+cp "$work/older" "$MYSYNC_APP/update.sh"
 echo damaged >> "$file"
 if update; then exit 1; fi
+cmp "$work/older" "$MYSYNC_APP/update.sh"
 cmp "$work/old" "$dir/run-backup.sh"
 test ! -e "$dir/backup.remote"
 release myos
 update
+cmp server/deploy/update.sh "$MYSYNC_APP/update.sh"
+cmp "$work/older" "$MYSYNC_APP/update.sh.previous"
 cmp "$work/old" "$dir/run-backup.sh.previous"
 test "$(stat -c %a "$dir")" = 700
 test "$(cat "$dir/backup.remote")" = backblaze:example-bucket/archive
@@ -90,8 +105,10 @@ test "$(cat "$MYSYNC_HOME/env")" = 'MYSYNC_LISTEN=127.0.0.1:3100'
 echo old > "$dir/files-backup.py"
 rm "$dir/run-backup.sh"
 mkdir "$dir/run-backup.sh"
+cp "$work/older" "$MYSYNC_APP/update.sh"
 if update; then exit 1; fi
 test "$(cat "$dir/files-backup.py")" = old
+cmp "$work/older" "$MYSYNC_APP/update.sh"
 
 # After a myos upgrade even --version may panic. Between retries the
 # supervisor's last child has already exited.
@@ -124,6 +141,7 @@ update
 cmp "$work/before" "$db"
 cmp "$work/broken" "$MYSYNC_APP/mysync.old"
 cmp "$server" "$MYSYNC_APP/mysync"
+cmp server/deploy/update.sh "$MYSYNC_APP/update.sh"
 python3 - "$MYSYNC_HOME"/backups/mysync-*.sqlite <<'PY'
 import sqlite3, sys
 assert len(sys.argv) == 2

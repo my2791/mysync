@@ -124,18 +124,28 @@ download must support `backup-before-update`. The next retry starts the
 replacement, so the updater need not signal a possibly stale PID.
 Rolling back to an OS-incompatible binary cannot restore service.
 
-After the health check, the updater installs the backup scripts bundled in
-the verified binary. Running it again on the same release also repairs or
-installs the scripts without a restart. Linux gets `/opt/mysync/files-backup.py`.
+After the health check, the updater installs its own next version and the
+backup scripts bundled in the verified binary. The running shell finishes
+the current script. The next invocation uses the replacement. A changed
+`update.sh` is saved as `update.sh.previous`, so keep local settings in
+`env` rather than editing the script. Running the updater again on the
+same release repairs missing or changed scripts without a restart.
+Linux gets `/opt/mysync/files-backup.py`.
 For native myos with Alpine see [backup installation](myos/README.md#install).
 Rollback switches the server binary only. A failed health check leaves the
 old scripts in place. If script installation itself fails, the healthy
 server stays running and the updater exits with an error. Fix the reported
 problem and rerun the updater.
 
-**Existing installations:** the updater does not replace itself. To get
-crash recovery, install `update.sh` once from a release that includes it.
-Use `/data/mysync` on native myos. For example, in the Linux installation directory
+**Existing installations:** if your updater already installs backup tools,
+it also gets the new updater when it installs a release with this feature.
+If it skips backup tools (for example on native myos without Alpine), run
+`./mysync install-updater .` once in the installation directory after
+updating the binary. Subsequent updates work without Alpine.
+
+If the old binary can no longer start and the old updater cannot upgrade it,
+install the script from a release with crash recovery. Use `/data/mysync`
+on native myos. For example, in the Linux installation directory
 (inside Alpine if the server runs there), replace `COMMIT` with the full
 release commit from GitHub:
 
