@@ -137,6 +137,16 @@ final class NoteEditorTest: ObservableObject {
         pane.text.contentOffset = .zero
         pane.cover(60)
         try expect(abs(pane.text.contentOffset.y - 60) <= 1, "the end makes way: \(pane.text.contentOffset)")
+
+        // A newline has moved the caret just past the old bottom, before
+        // UIKit has finished scrolling it into view.
+        pane.cover(0)
+        let last = pane.text.caretRect(for: pane.text.endOfDocument)
+        pane.frame.size.height = last.minY
+        pane.layoutIfNeeded()
+        pane.text.contentOffset = .zero
+        pane.cover(20)
+        try expect(pane.text.bounds.maxY + 1 >= last.maxY, "the new line clears the bar: \(last) in \(pane.text.bounds)")
         pane.text.resignFirstResponder()
     }
 

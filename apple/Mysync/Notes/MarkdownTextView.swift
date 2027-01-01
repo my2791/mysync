@@ -865,13 +865,19 @@ final class EditorPane: UIView {
         let under = text.adjustedContentInset.bottom
         // Asked of the last line itself: the height of all the text is only
         // an estimate after a change.
-        let last = text.caretRect(for: text.endOfDocument).maxY
-        let inSight = before > 0 && last <= top + before - under + 1
+        let last = text.caretRect(for: text.endOfDocument)
+        let bottom = top + before - under
+        // Return can put the caret one line below the old edge while UIKit
+        // is still scrolling to it. Account for that line as well as the
+        // space lost to the bar, without following a caret scrolled far away.
+        let typingAtEnd = text.isFirstResponder && text.selectedRange == NSRange(location: text.textStorage.length, length: 0)
+        let inSight = last.maxY <= bottom + 1 || (typingAtEnd && last.minY <= bottom + 1)
         foot.constant = -height
         layoutIfNeeded()
         let lost = before - text.bounds.height
-        guard inSight, lost > 0 else { return }
-        var to = min(top + lost, last + text.textContainerInset.bottom + under - text.bounds.height)
+        guard before > 0, inSight, lost > 0 else { return }
+        let overflow = max(0, last.maxY - bottom)
+        var to = min(top + lost + overflow, last.maxY + text.textContainerInset.bottom + under - text.bounds.height)
         if text.isFirstResponder, let cursor = text.selectedTextRange?.end {
             let line = text.caretRect(for: cursor).minY
             if line >= top { to = min(to, line) }
