@@ -165,9 +165,38 @@ final class NoteEditorTest: ObservableObject {
             let typed = text.textStorage.attribute(.font, at: range(of: end + "abc", in: text).location + (end as NSString).length, effectiveRange: nil) as? UIFont
             expect(typed == MarkdownStyle.body, "“abc” after \(end) is in the editor's font, not: \(typed?.fontName ?? "none")")
         }
+        await checkCursor(text, notes)
         text.resignFirstResponder()
         await pause(1)
         expect(notes.note(id)?.text == text.textStorage.string, "what is shown is what is kept")
+    }
+
+    /// Where the cursor, the bar, is to be when another device has changed
+    /// a note from the first to the second.
+    private func checkCursor(_ text: UITextView, _ notes: NotesModel) async {
+        for (was, now) in [
+            // Its line is changed, and another reads as it did.
+            ("Ta|sk\none\nTask\ntwo", "Ta|sk!\none\nTask\ntwo"),
+            ("two\nmi|lk\none\nend", "two\nmi|lk?\none\nmilk\nend"),
+            // Its line is the same, between two that are changed.
+            ("one\ntwo\nth|ree\nfour\nfive", "one!\ntwo\nth|ree\nfour\nfive!"),
+            // Lines put in over it, and under it.
+            ("one\nTitle| details", "one\nTitle\nTitle| details"),
+            ("foo\nb|ar", "foo\nbaz\nb|ar"),
+            ("one\n|two", "one\n\n|two"),
+            ("one|\ntwo", "one|!\nnew\ntwo"),
+            ("one|", "one|\ntwo"),
+        ] {
+            let place = { (marked: String) in (marked as NSString).range(of: "|").location }
+            let plain = { (marked: String) in marked.replacingOccurrences(of: "|", with: "") }
+            notes.edit(id, text: plain(was))
+            await pause(0.3)
+            text.selectedRange = NSRange(location: place(was), length: 0)
+            notes.edit(id, text: plain(now))
+            await pause(0.3)
+            expect(text.text == plain(now) && text.selectedRange.location == place(now),
+                   "\(was.debugDescription) becomes \(now.debugDescription), not with the cursor at \(text.selectedRange.location)")
+        }
     }
 
     /// Something of everything the editor styles, long enough to scroll.

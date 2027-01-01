@@ -265,9 +265,9 @@ struct MarkdownTextView: UIViewRepresentable {
             // Lines put in over one that begins as they do read as put in
             // from its middle: they are taken to be over it. So for lines
             // taken out.
+            let feed = ("\n" as NSString).character(at: 0)
             if (start == oldEnd) != (start == newEnd) {
                 let (longer, end) = start == oldEnd ? (new, newEnd) : (old, oldEnd)
-                let feed = ("\n" as NSString).character(at: 0)
                 var back = 0
                 while back < start, longer.character(at: start - back - 1) != feed,
                       longer.character(at: start - back - 1) == longer.character(at: end - back - 1) { back += 1 }
@@ -291,11 +291,15 @@ struct MarkdownTextView: UIViewRepresentable {
             let place = { (at: Int) in at - shown.filter { NSMaxRange($0) <= at }.reduce(0) { $0 + $1.length - 1 } }
             let (from, to) = (place(start), place(oldEnd))
             let insert = new.substring(with: NSRange(location: start, length: newEnd - start))
+            // Words and lines put in right at the cursor come after it, unless
+            // it begins a line: then they are over that line.
+            let begins = start == 0 || old.character(at: start - 1) == feed
+            let under = start == oldEnd && (begins ? start == old.length && insert.hasPrefix("\n") : insert.contains("\n"))
             var cursor = view.selectedRange.location
             if old.length == 0 {
                 cursor = 0
-            } else if cursor == from, from == view.textStorage.length, insert.hasPrefix("\n") {
-                // Lines added under the last one, which the cursor ends: it stays on its own.
+            } else if cursor == from, under {
+                // It stays on its line.
             } else if cursor >= to {
                 cursor += (insert as NSString).length - (to - from)
             } else if cursor > from {
@@ -324,32 +328,25 @@ struct MarkdownTextView: UIViewRepresentable {
 
         /// A sync can change a note in several places. Seen as one change,
         /// they take what is between them along, though it is the same as
-        /// before. So where a line in sight is still there, this is the text
-        /// with only what comes after it and its like changed: what is left
-        /// to change then comes before it.
+        /// before. So this is the text with only what comes after a line
+        /// changed, one at or after the `anchor` that is still there: what is
+        /// left to change then comes before it. Nil if there is no such line.
         private func halfway(from old: String, to new: String) -> String? {
-            guard let view, let place = anchor()?.place,
-                  let foot = view.closestPosition(to: CGPoint(x: view.bounds.maxX, y: view.bounds.maxY)) else { return nil }
-            let inText = { (position: UITextPosition) in
-                self.plain(NSRange(location: 0, length: view.offset(from: view.beginningOfDocument, to: position))).utf16.count
-            }
-            let (first, last) = (inText(place), inText(foot))
+            guard let view, let place = anchor()?.place else { return nil }
+            let first = plain(NSRange(location: 0, length: view.offset(from: view.beginningOfDocument, to: place))).utf16.count
             let (was, now) = (old.components(separatedBy: "\n"), new.components(separatedBy: "\n"))
+            let count = { (lines: [String]) in Dictionary(lines.map { ($0, 1) }, uniquingKeysWith: +) }
+            let (before, after) = (count(was), count(now))
             var end = -1
             for (index, line) in was.enumerated() {
-                let start = end + 1
-                end = start + line.utf16.count
-                if end < first || line.isEmpty { continue }
-                if start > last { break }
-                // Of the places it may be at now, the one with the most around it the same.
-                var best = (lines: 0, was: 0, now: 0)
-                for other in now.indices where now[other] == line {
-                    var (up, down) = (0, 1)
-                    while up < min(index, other), was[index - up - 1] == now[other - up - 1] { up += 1 }
-                    while index + down < was.count, other + down < now.count, was[index + down] == now[other + down] { down += 1 }
-                    if up + down > best.lines { best = (up + down, index + down, other + down) }
-                }
-                if best.lines > 0 { return (was[..<best.was] + now[best.now...]).joined(separator: "\n") }
+                end += 1 + line.utf16.count
+                // Only a line that is there once, beside one it was beside
+                // before, is known to be the same one: a note can have many
+                // that read alike, and another may now read as this one did.
+                guard end >= first, before[line] == 1, after[line] == 1, let other = now.firstIndex(of: line) else { continue }
+                let over = index > 0 && other > 0 && was[index - 1] == now[other - 1]
+                let under = index + 1 < was.count && other + 1 < now.count && was[index + 1] == now[other + 1]
+                if over || under { return (was[...index] + now[(other + 1)...]).joined(separator: "\n") }
             }
             return nil
         }
