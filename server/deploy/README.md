@@ -122,14 +122,16 @@ without migrating it and save a SQLite backup. It leaves the installed
 binary in place if the download cannot run or make that backup. The
 download must support `backup-before-update`. The next retry starts the
 replacement, so the updater need not signal a possibly stale PID.
-Rolling back to an OS-incompatible binary cannot restore service.
+If recovery times out, the updater exits with an error and leaves the
+replacement installed because the old binary cannot start. Check the log
+and rerun the updater once the server answers to finish installing scripts.
 
 After the health check, the updater installs its own next version and the
 backup scripts bundled in the verified binary. The running shell finishes
 the current script. The next invocation uses the replacement. A changed
 `update.sh` is saved as `update.sh.previous`, so keep local settings in
 `env` rather than editing the script. Running the updater again on the
-same release repairs missing or changed scripts without a restart.
+same release checks health and repairs missing or changed scripts without a restart.
 Linux gets `/opt/mysync/files-backup.py`.
 For native myos with Alpine see [backup installation](myos/README.md#install).
 Rollback switches the server binary only. A failed health check leaves the

@@ -6,7 +6,7 @@
 #
 # Steps: download and verify the latest binary, back up the database, swap
 # the binary (the old one becomes mysync.old), restart, wait for the server
-# to answer. If it doesn't within 30s, the old binary is put back.
+# to answer. On timeout restore the old binary unless it couldn't start.
 # run.sh must be running: it starts the new binary after the restart.
 set -eu
 # The database, its backups and the settings are the server's alone to read.
@@ -139,6 +139,9 @@ else
 fi
 if [ "$recovering" = no ] && [ "$current" = "$latest" ]; then
   rm -f mysync.new
+  # This may be a retry after a slow recovery. A live PID isn't readiness.
+  fetch /dev/null "http://$LISTEN/v1/health" 2>/dev/null ||
+    die "installed version isn't answering yet; see $DATA/mysync.log and retry"
   say "already up to date: $current"
   install_tools
   exit 0
@@ -168,6 +171,9 @@ restart
 if healthy; then
   say "done: now on $latest (previous binary kept; 'update.sh rollback' goes back)"
   install_tools
+elif [ "$recovering" = yes ]; then
+  # run.sh may still be starting this version. The old one cannot start.
+  die "recovery timed out; left $latest installed. Check $DATA/mysync.log and rerun update.sh when healthy"
 else
   echo "update: the new version doesn't answer; rolling back (log: $DATA/mysync.log)" >&2
   swap_back

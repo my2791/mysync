@@ -19,7 +19,13 @@ cat > "$work/bin/wget" <<'EOF'
 #!/bin/sh
 set -eu
 case "$4" in
-  */v1/health) cmp -s "$MYSYNC_APP/mysync" "$MYSYNC_RELEASES/mysync-myos-x86_64"; exit ;;
+  */v1/health)
+    if [ -f "$MYSYNC_HOME/slow-start" ]; then
+      test -f "$MYSYNC_HOME/ready" && kill -0 "$(cat "$MYSYNC_HOME/started")"
+    else
+      cmp -s "$MYSYNC_APP/mysync" "$file"
+    fi
+    exit ;;
 esac
 cp "$4" "$3"
 EOF
@@ -31,7 +37,7 @@ chmod +x "$work/bin/"*
 export PATH="$work/bin:$PATH"
 update() { sh server/deploy/update.sh; }
 release() {
-  file="$MYSYNC_RELEASES/mysync-$1-x86_64"
+  export file="$MYSYNC_RELEASES/mysync-$1-x86_64"
   cp "$server" "$file"
   sha256sum "$file" > "$file.sha256"
 }
@@ -149,3 +155,40 @@ with sqlite3.connect(sys.argv[1]) as db:
     assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     assert db.execute("SELECT value FROM settings WHERE name='epoch'").fetchone()[0] != "original"
 PY
+
+# Let the real supervisor launch a replacement that stays alive but
+# misses the health deadline. Its readiness is independent of the file
+# currently installed at $MYSYNC_APP/mysync.
+mv "$MYSYNC_APP/mysync" "$MYSYNC_APP/server"
+cp "$work/broken" "$MYSYNC_APP/mysync"
+cp "$work/older" "$MYSYNC_APP/update.sh"
+touch "$MYSYNC_HOME/slow-start"
+cat > "$file" <<'EOF'
+#!/bin/sh
+if [ "$#" -gt 0 ]; then exec "$MYSYNC_APP/server" "$@"; fi
+echo $$ > "$MYSYNC_HOME/started"
+exec /bin/sleep 120
+EOF
+sha256sum "$file" > "$file.sha256"
+# Shorten the updater's polling interval, keeping the initial wait for run.sh.
+printf '#!/bin/sh\nif [ "$1" != 1 ]; then exec /bin/sleep "$@"; fi\n' > "$work/bin/sleep"
+chmod +x "$work/bin/sleep"
+rm "$MYSYNC_HOME/mysync.pid"
+sh server/deploy/run.sh &
+supervisor=$!
+trap '
+  kill "$supervisor" 2>/dev/null || :
+  if [ -s "$MYSYNC_HOME/started" ]; then kill "$(cat "$MYSYNC_HOME/started")" 2>/dev/null || :; fi
+  rm -rf "$work"
+' EXIT
+/bin/sleep 1
+test -s "$MYSYNC_HOME/mysync.pid"
+if update; then exit 1; fi
+kill -0 "$(cat "$MYSYNC_HOME/started")"
+cmp "$file" "$MYSYNC_APP/mysync"
+cmp "$work/broken" "$MYSYNC_APP/mysync.old"
+cmp "$work/older" "$MYSYNC_APP/update.sh"
+if update; then exit 1; fi
+touch "$MYSYNC_HOME/ready"
+update
+cmp server/deploy/update.sh "$MYSYNC_APP/update.sh"
