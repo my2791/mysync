@@ -64,6 +64,8 @@ final class NoteEditorTest: ObservableObject {
         let text = pane.text
         expect(text.contentOffset.y == 0, "a note opens at its start")
         await still(pane, "Part 1", "when another device wrote above the first line") { await self.writeElsewhere(notes) }
+        // Done before the next: it would take along what is to wait there.
+        try await sync(notes)
 
         // The sync at work, with the middle of the note on the screen and then its end.
         for place in ["Part 30", "Part 60"] {
