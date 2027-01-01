@@ -115,6 +115,15 @@ It downloads and verifies the latest binary, backs up the database to
 restarts and checks that the server answers; if not, it puts the old binary
 back. `update.sh rollback` does that by hand.
 
+If an OS upgrade leaves the installed server crashing even on `--version`,
+leave `run.sh` retrying and run the same updater. When the health check
+also fails, the updater uses the verified download to read the database
+without migrating it and save a SQLite backup. It leaves the installed
+binary in place if the download cannot run or make that backup. The
+download must support `backup-before-update`. The next retry starts the
+replacement, so the updater need not signal a possibly stale PID.
+Rolling back to an OS-incompatible binary cannot restore service.
+
 After the health check, the updater installs the backup scripts bundled in
 the verified binary. Running it again on the same release also repairs or
 installs the scripts without a restart. Linux gets `/opt/mysync/files-backup.py`.
@@ -124,9 +133,9 @@ old scripts in place. If script installation itself fails, the healthy
 server stays running and the updater exits with an error. Fix the reported
 problem and rerun the updater.
 
-**Existing installations:** the old updater updates only the binary. Once a
-release containing this change is published, replace the updater once from
-that release's Git commit. For example, in the Linux installation directory
+**Existing installations:** the updater does not replace itself. To get
+crash recovery, install `update.sh` once from a release that includes it.
+Use `/data/mysync` on native myos. For example, in the Linux installation directory
 (inside Alpine if the server runs there), replace `COMMIT` with the full
 release commit from GitHub:
 

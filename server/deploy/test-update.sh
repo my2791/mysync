@@ -18,6 +18,9 @@ cp "$server" "$MYSYNC_APP/mysync"
 cat > "$work/bin/wget" <<'EOF'
 #!/bin/sh
 set -eu
+case "$4" in
+  */v1/health) cmp -s "$MYSYNC_APP/mysync" "$MYSYNC_RELEASES/mysync-myos-x86_64"; exit ;;
+esac
 cp "$4" "$3"
 EOF
 cat > "$work/bin/uname" <<'EOF'
@@ -89,3 +92,42 @@ rm "$dir/run-backup.sh"
 mkdir "$dir/run-backup.sh"
 if update; then exit 1; fi
 test "$(cat "$dir/files-backup.py")" = old
+
+# After a myos upgrade even --version may panic. Between retries the
+# supervisor's last child has already exited.
+export ALPINE_ROOT="$work/no-alpine"
+echo 99999999 > "$MYSYNC_HOME/mysync.pid"
+printf '#!/bin/sh\nexit 101\n' > "$work/broken"
+chmod +x "$work/broken"
+cp "$work/broken" "$work/installed"
+mv "$work/installed" "$MYSYNC_APP/mysync"
+db="$MYSYNC_HOME/mysync.sqlite"
+if update; then exit 1; fi
+test ! -e "$db"
+cmp "$work/broken" "$MYSYNC_APP/mysync"
+
+# A minimal old schema must survive the backup without initialization.
+python3 - "$db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE settings(name TEXT PRIMARY KEY, value)")
+    db.execute("INSERT INTO settings VALUES ('epoch', 'original')")
+PY
+cp "$db" "$work/before"
+# Old releases print usage and exit zero for an unknown subcommand.
+printf '#!/bin/sh\necho usage\n' > "$file"
+sha256sum "$file" > "$file.sha256"
+if update; then exit 1; fi
+cmp "$work/broken" "$MYSYNC_APP/mysync"
+release myos
+update
+cmp "$work/before" "$db"
+cmp "$work/broken" "$MYSYNC_APP/mysync.old"
+cmp "$server" "$MYSYNC_APP/mysync"
+python3 - "$MYSYNC_HOME"/backups/mysync-*.sqlite <<'PY'
+import sqlite3, sys
+assert len(sys.argv) == 2
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert db.execute("SELECT value FROM settings WHERE name='epoch'").fetchone()[0] != "original"
+PY

@@ -661,6 +661,22 @@ impl Store {
     /// The copy gets a name of its own: if it is ever put back, devices see
     /// that the server is not the one they knew and send again what they have.
     pub fn backup(&self, path: &Path) -> Result<()> {
+        // The copy lists the chunks a backup goes on to fetch. Those are
+        // not removed while it may be at it: the running server reads here
+        // when the copy was made (`due_removals`).
+        self.conn()
+            .execute("INSERT OR REPLACE INTO settings (name, value) VALUES ('snapshot_at', ?1)", params![now()])?;
+        Self::copy_database(&self.conn(), path)
+    }
+
+    /// Database-only recovery before an upgrade. Avoid Store::open, which
+    /// would migrate the original using the incoming server's schema.
+    pub fn backup_before_update(data: &Path, path: &Path) -> Result<()> {
+        let conn = Connection::open_with_flags(data, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::copy_database(&conn, path)
+    }
+
+    fn copy_database(conn: &Connection, path: &Path) -> Result<()> {
         let io = |e: std::io::Error| StoreError::Internal(e.to_string());
         let mut part = path.as_os_str().to_owned();
         part.push(".part");
@@ -671,12 +687,7 @@ impl Store {
         // The copy holds all the database does. SQLite fills a file that is
         // there and empty, and would make one anybody may read.
         private(part, true).map_err(io)?;
-        // The copy lists the chunks a backup goes on to fetch. Those are
-        // not removed while it may be at it: the running server reads here
-        // when the copy was made (`due_removals`).
-        self.conn()
-            .execute("INSERT OR REPLACE INTO settings (name, value) VALUES ('snapshot_at', ?1)", params![now()])?;
-        self.conn().execute("VACUUM INTO ?1", params![part.to_str().ok_or(StoreError::Invalid("bad path"))?])?;
+        conn.execute("VACUUM INTO ?1", params![part.to_str().ok_or(StoreError::Invalid("bad path"))?])?;
         let copy = Connection::open(part)?;
         copy.pragma_update(None, "synchronous", "FULL")?;
         copy.execute("INSERT OR REPLACE INTO settings (name, value) VALUES ('epoch', ?1)", params![new_epoch()?])?;

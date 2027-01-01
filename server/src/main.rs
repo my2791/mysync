@@ -78,6 +78,12 @@ async fn main() {
             }
             return println!("backup tools installed");
         }
+        ["backup-before-update", file] => {
+            if let Err(e) = Store::backup_before_update(&data, std::path::Path::new(file)) {
+                exit(&format!("pre-update backup failed: {e:?}"));
+            }
+            return println!("backup written to {file}");
+        }
         ["backup", file] => {
             let result = if data.exists() {
                 Store::open(&data, Registration::Closed)

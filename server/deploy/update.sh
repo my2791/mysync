@@ -47,13 +47,23 @@ private() {
   done
 }
 private 700 "$DATA" "$BACKUPS"
-private 600 "$DATA/env" "$DATA"/mysync.sqlite* "$DATA/mysync.log" "$PIDFILE" "$BACKUPS"/*
+private 600 "$DATA/env" "$DATA"/mysync.sqlite* "$DATA/mysync.log" "$PIDFILE"
+for entry in "$BACKUPS"/*; do
+  if [ -f "$entry" ]; then private 600 "$entry"; fi
+done
 
 [ -f "$DATA/env" ] && { set -a; . "$DATA/env"; set +a; }
 export MYSYNC_DATA="${MYSYNC_DATA:-$DATA/mysync.sqlite}"
 LISTEN="${MYSYNC_LISTEN:-127.0.0.1:8080}"
 
-restart() { [ -s "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null || true; }
+recovering=no
+running() { [ -s "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+restart() {
+  # During a crash loop the PID may already belong to someone else.
+  # run.sh picks up the replacement on its next attempt.
+  [ "$recovering" = no ] || return 0
+  [ -s "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null || true
+}
 
 healthy() {
   i=0
@@ -94,9 +104,10 @@ install_tools() {
   say "$result"
 }
 
-[ -s "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null || die "the server isn't running: start it with run.sh first"
+[ -s "$PIDFILE" ] || die "start the server with run.sh first"
 
 if [ "${1:-}" = rollback ]; then
+  running || die "the server isn't running: start it with run.sh first"
   swap_back
   exit 0
 fi
@@ -111,9 +122,18 @@ rm -f mysync.new.sha256
 [ "$expected" = "$actual" ] || { rm -f mysync.new; die "the download is damaged (checksum mismatch)"; }
 chmod +x mysync.new
 
-current="$("$APP/mysync" --version)"
 latest="$(./mysync.new --version)" || { rm -f mysync.new; die "the new binary doesn't run here"; }
-if [ "$current" = "$latest" ]; then
+if current="$("$APP/mysync" --version)"; then
+  running || die "the server isn't running: start it with run.sh first"
+else
+  [ -f mysync ] || die "missing installed binary"
+  if fetch /dev/null "http://$LISTEN/v1/health" 2>/dev/null; then
+    die "installed version check failed but the server is responding; refusing recovery"
+  fi
+  recovering=yes
+  current="cannot start; recovering with the verified download"
+fi
+if [ "$recovering" = no ] && [ "$current" = "$latest" ]; then
   rm -f mysync.new
   say "already up to date: $current"
   install_tools
@@ -124,11 +144,21 @@ say "latest:    $latest"
 
 mkdir -p "$BACKUPS"
 backup="$BACKUPS/mysync-$(date +%Y%m%d-%H%M%S).sqlite"
-"$APP/mysync" backup "$backup" >/dev/null || { rm -f mysync.new; die "database backup failed; nothing was changed"; }
+if [ "$recovering" = yes ]; then
+  # Older releases may print usage and succeed for unknown commands.
+  [ ! -e "$backup" ] || die "backup already exists; retry in a second"
+  ./mysync.new backup-before-update "$backup" >/dev/null && [ -s "$backup" ] || {
+    rm -f mysync.new
+    die "pre-update backup failed or unsupported by this release; no binary was replaced"
+  }
+else
+  "$APP/mysync" backup "$backup" >/dev/null || { rm -f mysync.new; die "database backup failed; nothing was changed"; }
+fi
 say "database backed up to $backup"
 ls -1t "$BACKUPS"/mysync-*.sqlite 2>/dev/null | tail -n +6 | xargs -r rm -f
 
-mv mysync mysync.old
+cp -p mysync mysync.old.tmp
+mv mysync.old.tmp mysync.old
 mv mysync.new mysync
 restart
 if healthy; then
