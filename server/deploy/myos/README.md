@@ -55,13 +55,14 @@ is already current. The verified release contains the following files:
 | File relative to this guide | Destination on myos |
 | --- | --- |
 | `rclone` | `/data/mysync/bin/rclone` |
+| `s3-python` | `/data/mysync/bin/s3-python` |
 | `backup.sh` | `/data/mysync/backup.sh` |
 | `run-backup.sh` | `/data/alpine/etc/mysync/run-backup.sh` |
 | `set-password.py` | `/data/alpine/etc/mysync/set-password.py` |
 | [../files-backup.py](../files-backup.py) | `/data/alpine/etc/mysync/files-backup.py` |
 
-The installer manages these five paths and `/data/mysync/update.sh`, makes the wrapper executable and
-keeps replaced scripts with a `.previous` suffix. The wrapper assumes
+The installer manages these six paths and `/data/mysync/update.sh`, makes the wrappers executable and
+keeps replaced scripts with a `.previous` suffix. The wrappers assume
 `/bin/etc/linux`. Check with `command -v linux`. The installer never runs a
 cloud backup, changes its schedule or replaces existing configuration files.
 
@@ -89,6 +90,13 @@ Reuse existing configurations if already set up.
    PATH=/data/mysync/bin:$PATH
    MYSYNC_OBJECTS_REMOTE=hetzner:YOUR-PRIMARY-BUCKET/objects
    ```
+
+   To enable [persistent S3 uploads](../files.md#optional-persistent-s3-uploads)
+   on a compatible plain S3 remote, install boto3 in Alpine with
+   `linux --root /data/alpine apk add py3-boto3`. Set
+   `MYSYNC_S3_PYTHON=/data/mysync/bin/s3-python` in the native server env
+   and restart. The wrapper uses the existing private rclone configuration.
+   Leave the variable unset to keep the original rclone write path.
 
 2. Configure `backblaze` in `backup-rclone.conf` using a private, separate
    B2 bucket and a bucket-scoped application key. For S3 use provider

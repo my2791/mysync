@@ -178,11 +178,11 @@ struct FileHomeView: View {
                 if progress.scanning {
                     ProgressView("Scanning · \(progress.total) files found")
                 } else {
-                    ProgressView(value: progress.fraction(currentFile: files.progress)) {
-                        Text("File \(progress.processed + 1) of \(progress.total)")
+                    ProgressView(value: progress.fraction) {
+                        Text("\(progress.processed) of \(progress.total) processed · \(progress.activeCount) active")
                     }
                     if let total = progress.totalBytes, total > 0 {
-                        let remaining = total - progress.processedBytes - Int64(Double(progress.currentBytes) * files.progress)
+                        let remaining = total - progress.bytesDone
                         let left = ByteCountFormatter.string(fromByteCount: remaining, countStyle: .file)
                         let size = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
                         Text("\(left) remaining of \(size)").font(.caption).foregroundStyle(.secondary)

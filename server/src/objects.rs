@@ -459,17 +459,33 @@ async fn transfer(app: App, user: i64, hash: String, upload: Option<Bytes>) -> A
             return Ok(StatusCode::GONE.into_response());
         }
         let known = app.store.has_object(user, &hash)?;
+        let start = Instant::now();
         // The room for a new chunk is taken before it is written anywhere,
         // and given back if it does not get stored.
         let mut charged = 0;
         if let Some(bytes) = &upload {
             if !known {
                 charged = app.store.charge_object(user, bytes.len())?;
+                if let (Backend::Remote(remote), Ok(python)) = (&store, std::env::var("MYSYNC_S3_PYTHON")) {
+                    let checksum = s3::upload(&python, remote, &path, bytes)
+                        .map_err(failed)
+                        .inspect_err(|_| app.store.refund(user, charged))?;
+                    app.store.record_object(user, &hash, bytes.len(), charged)?;
+                    if std::env::var_os("MYSYNC_UPLOAD_TIMING").is_some() {
+                        eprintln!(
+                            "upload: bytes={} s3_ms={} checksum={checksum}",
+                            bytes.len(),
+                            start.elapsed().as_millis()
+                        );
+                    }
+                    return Ok(StatusCode::NO_CONTENT.into_response());
+                }
                 store.write(&path, bytes).map_err(failed).inspect_err(|_| app.store.refund(user, charged))?;
             }
         } else if !known {
             return Ok(StatusCode::NOT_FOUND.into_response());
         }
+        let written = start.elapsed();
         let bytes = store
             .read(&path)
             .map_err(failed)
@@ -478,6 +494,14 @@ async fn transfer(app: App, user: i64, hash: String, upload: Option<Bytes>) -> A
             )
             .inspect_err(|_| app.store.refund(user, charged))?;
         if upload.is_some() {
+            if std::env::var_os("MYSYNC_UPLOAD_TIMING").is_some() {
+                eprintln!(
+                    "upload: bytes={} write_ms={} verify_ms={}",
+                    bytes.len(),
+                    written.as_millis(),
+                    (start.elapsed() - written).as_millis()
+                );
+            }
             app.store.record_object(user, &hash, bytes.len(), charged)?;
             Ok(StatusCode::NO_CONTENT.into_response())
         } else {

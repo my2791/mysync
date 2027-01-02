@@ -112,6 +112,7 @@ pub fn install(app: &Path, alpine: Option<&Path>) -> io::Result<()> {
         migrate(&dir)?;
         tools.push((dir.join("files-backup.py"), BACKUP));
         tools.push((dir.join("set-password.py"), include_bytes!("../deploy/myos/set-password.py")));
+        tools.push((app.join("bin/s3-python"), include_bytes!("../deploy/myos/s3-python")));
         tools.push((app.join("bin/rclone"), include_bytes!("../deploy/myos/rclone")));
         tools.push((dir.join("run-backup.sh"), LAUNCHER));
         tools.push((app.join("backup.sh"), include_bytes!("../deploy/myos/backup.sh")));
@@ -131,7 +132,7 @@ fn install_files(tools: Vec<(PathBuf, &[u8])>) -> io::Result<()> {
     let mut changes = Vec::new();
     for (path, bytes) in tools {
         let old = existing(&path)?;
-        let executable = path.ends_with("rclone") || path.ends_with("update.sh");
+        let executable = path.ends_with("s3-python") || path.ends_with("rclone") || path.ends_with("update.sh");
         if old.as_deref() == Some(bytes) {
             #[cfg(unix)]
             if executable {

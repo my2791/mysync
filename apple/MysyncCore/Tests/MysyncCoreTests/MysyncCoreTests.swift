@@ -363,6 +363,70 @@ final class MysyncCoreTests: XCTestCase {
 
 extension MysyncCoreTests {
     @MainActor
+    func testBoundedImportAndProgress() async throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        for i in 0..<9 { try Data(repeating: 1, count: 100).write(to: root.appendingPathComponent(String(i))) }
+        var active = 0, peak = 0
+        var seen = Set<String>()
+        var previous = 0.0
+        var final: FolderImport.Progress?
+        await FolderImport.run(root: root, parent: "", lookup: { _, _ in .missing },
+                               createFolder: { _, _ in "root" }, upload: { url, _, ahead, report in
+            active += 1
+            defer { active -= 1 }
+            peak = max(peak, active)
+            let name = url.lastPathComponent
+            XCTAssertTrue(seen.insert(name).inserted)
+            let id = try XCTUnwrap(Int(name))
+            XCTAssertEqual(ahead?.lastPathComponent, id < 6 ? String(id + 3) : nil)
+            report(0.5)
+            try await Task.sleep(nanoseconds: id == 0 ? 220_000_000 : 20_000_000)
+            report(1)
+        }, describe: { $0.localizedDescription }, update: { state in
+            XCTAssertGreaterThanOrEqual(state.fraction, previous)
+            XCTAssertLessThanOrEqual(state.fraction, 1)
+            previous = state.fraction
+            final = state
+        })
+        XCTAssertEqual(peak, 3)
+        XCTAssertEqual(active, 0)
+        XCTAssertEqual(final?.files, 9)
+        XCTAssertEqual(final?.bytesDone, 900)
+        XCTAssertEqual(final?.fraction, 1)
+        XCTAssertEqual(final?.activeCount, 0)
+    }
+
+    @MainActor
+    func testCancelStopsAllImportWorkers() async throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        for i in 0..<8 { try Data().write(to: root.appendingPathComponent(String(i))) }
+        var started = 0, ended = 0
+        var final: FolderImport.Progress?
+        var task: Task<Void, Never>?
+        task = Task {
+            await FolderImport.run(root: root, parent: "", lookup: { _, _ in .missing },
+                                   createFolder: { _, _ in "root" }, upload: { _, _, _, _ in
+                started += 1
+                defer { ended += 1 }
+                if started == 3 { task?.cancel() }
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+            }, describe: { $0.localizedDescription }, update: { final = $0 })
+        }
+        await task?.value
+        XCTAssertEqual(started, 3)
+        XCTAssertEqual(ended, 3)
+        XCTAssertEqual(final?.files, 0)
+        XCTAssertEqual(final?.failed.count, 0)
+        XCTAssertEqual(final?.activeCount, 0)
+    }
+
+    @MainActor
     func testPausedFolderImportRebuildsOnlyMissingFiles() async throws {
         let manager = FileManager.default
         let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -372,13 +436,13 @@ extension MysyncCoreTests {
         var copied: [String] = []
         var final: FolderImport.Progress?
         func run(pause: Bool) async {
-            await FolderImport.run(root: root, parent: "", lookup: { parent, name in
+            await FolderImport.run(root: root, parent: "", parallelism: 1, lookup: { parent, name in
                 if parent.isEmpty { return .folder("root") }
                 return copied.contains(name) ? .conflict : .missing
             }, createFolder: { _, _ in
                 XCTFail("The destination exists")
                 return ""
-            }, upload: { url, _ in
+            }, upload: { url, _, _, _ in
                 if pause && !copied.isEmpty {
                     withUnsafeCurrentTask { $0?.cancel() }
                     try Task.checkCancellation()
@@ -398,6 +462,25 @@ extension MysyncCoreTests {
         XCTAssertEqual(final?.processed, 2)
         XCTAssertEqual(final?.skipped.count, 1)
         XCTAssertEqual(final?.current, "")
+    }
+
+    func testRestartAfterSharedUploadCommit() throws {
+        let key = String(repeating: "A", count: 43) // 32 zero bytes, unpadded base64url
+        let replica = try Replica(masterKey: key, records: [])
+        var records: [String: String] = [:]
+        func checkpoint() throws -> Replica {
+            for op in try replica.drainPersist() { records[op.key] = op.value }
+            return try Replica(masterKey: key, records: records.map { StoredRecord(key: $0.key, value: $0.value) })
+        }
+        let ids = try (0..<3).map { i in
+            let id = try replica.beginUpload()
+            try replica.uploadSends(upload: id, chunk: String(repeating: String(i), count: 64))
+            return id
+        }
+        XCTAssertTrue(replica.fileRemovals().isEmpty)
+        XCTAssertEqual(Set(try checkpoint().fileRemovals()), Set(ids))
+        replica.endUpload(upload: ids[1], kept: true)
+        XCTAssertEqual(Set(try checkpoint().fileRemovals()), Set([ids[0], ids[2]]))
     }
 
     @MainActor
@@ -443,7 +526,7 @@ extension MysyncCoreTests {
                 let path = parent + "/" + name
                 XCTAssertTrue(folders.insert(path).inserted)
                 return path
-            }, upload: { url, parent in
+            }, upload: { url, parent, _, _ in
                 let path = parent + "/" + url.lastPathComponent
                 XCTAssertNil(manifests[path])
                 var sent = 0

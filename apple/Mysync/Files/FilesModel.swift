@@ -3,6 +3,7 @@ import Foundation
 import MysyncCore
 import UniformTypeIdentifiers
 import UIKit
+import OSLog
 
 /// Nothing of a file is sent while this device cannot store which chunks it sends.
 private struct NotStored: LocalizedError {
@@ -19,9 +20,6 @@ final class FilesModel: SyncedModel {
 
     // Avoid rebuilding the library list on every chunk of a long transfer.
     private func report(_ fraction: Double) {
-        if importing, let folderProgress {
-            ImportExecution.shared.update(folderProgress, fraction: fraction)
-        }
         if fraction == 1 || fraction - progress >= 0.01 { progress = fraction }
     }
 
@@ -35,7 +33,9 @@ final class FilesModel: SyncedModel {
     var importing: Bool { importTask != nil }
     /// Live items by parent and name, rebuilt with `items`.
     private var index: [String: [LibraryItem]] = [:]
-    /// What a running import created since the last `stored()`.
+    private var timings: ImportTimings?
+    private var commit: Task<Void, Error>?
+    /// Destinations created since the last full library refresh.
     private var added: [String: FolderImport.Destination] = [:]
     private var unstored = 0
 
@@ -61,6 +61,8 @@ final class FilesModel: SyncedModel {
         // The extension sees only server-confirmed changes. Wait for the
         // final page before asking for a manual rebuild of the entire tree.
         if outcome.pushed > 0 || !outcome.changed.isEmpty { needsSignal = true }
+        // Remote edits can change the destination while a file is in flight.
+        if importing, !outcome.changed.isEmpty { rebuildLibrary() }
         if !outcome.more {
             removeDeleted()
             restoreImport()
@@ -176,12 +178,19 @@ final class FilesModel: SyncedModel {
 
     override func refresh() {
         super.refresh()
+        if !importing { rebuildLibrary() }
+    }
+
+    private func rebuildLibrary() {
+        let start = ProcessInfo.processInfo.systemUptime
+        defer { timings?.record(.refresh, since: start) }
         do {
             items = try JSONDecoder().decode([LibraryItem].self, from: Data(replica.fileRecords().utf8))
                 .sorted { $0.fields.name.localizedStandardCompare($1.fields.name) == .orderedAscending }
             index = Dictionary(grouping: items.filter { $0.fields.trashed == nil }) {
                 Self.key($0.fields.parent, $0.fields.name)
             }
+            added.removeAll(keepingCapacity: importing)
         } catch { failure = words(error) }
     }
 
@@ -207,11 +216,12 @@ final class FilesModel: SyncedModel {
     private func write(_ id: String, _ patch: [String: Any]) throws -> String {
         let bytes = try JSONSerialization.data(withJSONObject: patch)
         let saved = try replica.saveFile(id: id, patch: String(decoding: bytes, as: UTF8.self), now: now())
-        // An import stores and refreshes once for many records, not for each.
+        // Track new destinations immediately without repeatedly sorting and
+        // decoding the entire account. Batch folder writes and sync scheduling.
         if importing, id.isEmpty, let parent = patch["parent"] as? String, let name = patch["name"] as? String {
             added[Self.key(parent, name)] = patch["folder"] as? Bool == true ? .folder(saved) : .conflict
             unstored += 1
-            if unstored >= 50 { flush() }
+            if unstored >= 50, patch["folder"] as? Bool == true { flush() }
         } else {
             flush()
         }
@@ -220,7 +230,6 @@ final class FilesModel: SyncedModel {
 
     private func flush() {
         unstored = 0
-        added = [:]
         stored()
     }
 
@@ -280,11 +289,28 @@ final class FilesModel: SyncedModel {
         } catch { failure = words(error) }
     }
 
-    private func uploadFile(_ url: URL, parent: String, importing: Bool = false) async throws {
+    // All waiters share the same durable save and its error. Clear the task
+    // before resuming any waiter so a later digest always gets a fresh save.
+    private func commitImport() async throws {
+        if let commit { return try await commit.value }
+        let task = Task { @MainActor in
+            defer { self.commit = nil }
+            try await Task.sleep(nanoseconds: 2_000_000)
+            let start = ProcessInfo.processInfo.systemUptime
+            defer { self.timings?.record(.store, since: start) }
+            try self.storeOrThrow()
+        }
+        commit = task
+        try await task.value
+    }
+
+    private func uploadFile(_ url: URL, parent: String, ahead: URL? = nil,
+                            onProgress: (@MainActor (Double) -> Void)? = nil) async throws {
+        let importing = onProgress != nil
         try checkName(url.lastPathComponent)
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        progress = 0
+        if !importing { progress = 0 }
         let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
         // The chunks are sent before there is a file to name them. One that
         // is sent is written down first, and stored: chunks that end up
@@ -295,22 +321,30 @@ final class FilesModel: SyncedModel {
         let sending = try replica.beginUpload()
         var kept = false
         defer {
-            replica.endUpload(upload: sending, kept: kept)
-            storeQuietly()
-            // Asked at once where the server can be: what it kept of this counts toward the account's limit.
-            if !kept { removeDeleted() }
+            if !kept {
+                replica.endUpload(upload: sending, kept: false)
+                storeQuietly()
+                removeDeleted()
+            }
         }
-        let manifest = try await uploadEncryptedFile(url, mime: mime, send: { hash, sealed in
+        let manifest = try await uploadEncryptedFile(url, mime: mime, ahead: ahead, timings: timings, send: { hash, sealed in
             try self.replica.uploadSends(upload: sending, chunk: hash)
             // Not sent unless that is stored: a chunk the server took and
             // this device has no record of could never be asked to be removed.
             do {
-                try self.storeOrThrow()
+                if importing { try await self.commitImport() }
+                else { try self.storeOrThrow() }
             } catch {
                 throw NotStored(reason: words(error))
             }
+            try Task.checkCancellation()
+            let start = ProcessInfo.processInfo.systemUptime
+            defer { self.timings?.record(.upload, since: start) }
             _ = try await self.transfer(hash, body: sealed)
-        }, progress: { self.report($0) })
+        }, progress: { fraction in
+            if let onProgress { onProgress(fraction) }
+            else { self.report(fraction) }
+        })
         try Task.checkCancellation()
         // A sync may have added a sibling while the chunks were in flight.
         if importing {
@@ -320,7 +354,14 @@ final class FilesModel: SyncedModel {
         }
         let data = try JSONSerialization.jsonObject(with: Data(manifest.utf8))
         _ = try write("", ["folder": false, "parent": parent, "name": url.lastPathComponent, "data": data])
+        replica.endUpload(upload: sending, kept: true)
         kept = true
+        if importing {
+            if unstored >= 50 { flush() }
+            try await commitImport()
+        } else {
+            storeQuietly()
+        }
     }
 
     private func destination(_ parent: String, _ name: String) -> FolderImport.Destination {
@@ -377,29 +418,37 @@ final class FilesModel: SyncedModel {
             savedImport = nil
             say("Keep myfiles open. This folder cannot be reopened automatically.")
         }
+        let metrics = ImportTimings()
+        timings = metrics
+        defer {
+            timings = nil
+            Logger(subsystem: "xyz.matasci.myfiles", category: "Import").info("\(metrics.summary, privacy: .public)")
+        }
         ImportExecution.shared.begin { [weak self] in self?.pauseImport() }
         let task = Task {
-            await FolderImport.run(root: root, parent: parent, lookup: destination, createFolder: { parent, name in
+            await FolderImport.run(root: root, parent: parent, timings: metrics, lookup: self.destination, createFolder: { parent, name in
                 try self.checkName(name)
                 return try self.write("", ["folder": true, "parent": parent, "name": name])
-            }, upload: { url, parent in
-                try await self.uploadFile(url, parent: parent, importing: true)
+            }, upload: { url, parent, ahead, report in
+                try await self.uploadFile(url, parent: parent, ahead: ahead, onProgress: report)
             }, describe: words, update: { state in
                 guard self.retrySource != nil else { return }
                 self.folderProgress = state
-                if self.progress != 0 { self.progress = 0 }
-                ImportExecution.shared.update(state, fraction: 0)
+                ImportExecution.shared.update(state)
             })
             self.flush()
             // The chunks alone cannot be opened on another device. Keep
             // the import cancellable until its records have been sent.
             if !Task.isCancelled, self.unsent > 0 {
+                let start = ProcessInfo.processInfo.systemUptime
                 await self.syncUntilCaughtUp()
+                metrics.record(.finalSync, since: start)
             }
         }
         importTask = task
         await task.value
         importTask = nil
+        rebuildLibrary()
         var success = false
         defer {
             ImportExecution.shared.finish(success: success)

@@ -7,6 +7,7 @@
 pub mod alerts;
 pub mod limiter;
 mod objects;
+mod s3;
 pub mod store;
 mod sync_body;
 pub mod totp;

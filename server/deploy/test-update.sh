@@ -90,6 +90,8 @@ test "$(stat -c %a "$dir")" = 700
 test "$(cat "$dir/backup.remote")" = backblaze:example-bucket/archive
 test -f "$dir/reuse-primary"
 test -x "$MYSYNC_APP/bin/rclone"
+test -x "$MYSYNC_APP/bin/s3-python"
+cmp server/deploy/myos/s3-python "$MYSYNC_APP/bin/s3-python"
 cmp server/deploy/myos/rclone "$MYSYNC_APP/bin/rclone"
 cmp server/deploy/myos/backup.sh "$MYSYNC_APP/backup.sh"
 cmp server/deploy/myos/run-backup.sh "$dir/run-backup.sh"
