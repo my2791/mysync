@@ -488,6 +488,8 @@ extension MysyncCoreTests {
         guard let server = ProcessInfo.processInfo.environment["MYSYNC_TEST_SERVER"] else {
             throw XCTSkip("MYSYNC_TEST_SERVER is not set")
         }
+        let width = await FolderImport.parallelism(server: server)
+        XCTAssertEqual(width, 3)
         let username = "files\(UInt32.random(in: 0 ..< .max))"
         let password = "correct horse battery staple"
         try check(response: await send(try registerRequest(server: server, username: username, password: password)))
@@ -518,7 +520,7 @@ extension MysyncCoreTests {
         var interrupted = false
         var progress: FolderImport.Progress?
         func attempt() async {
-            await FolderImport.run(root: root, parent: "here", lookup: { parent, name in
+            await FolderImport.run(root: root, parent: "here", parallelism: width, lookup: { parent, name in
                 let path = parent + "/" + name
                 if folders.contains(path) { return .folder(path) }
                 return manifests[path] == nil ? .missing : .conflict

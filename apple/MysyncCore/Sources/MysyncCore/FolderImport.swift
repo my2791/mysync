@@ -41,6 +41,18 @@ public struct FolderImport {
         public var errorDescription: String? { reason }
     }
 
+    /// Older servers reject competing transfers as soon as all four slots
+    /// are taken. Keep the original single upload on those servers.
+    public static func parallelism(server: String) async -> Int {
+        guard let url = credentialURL(server + "/v1/info") else { return 1 }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+        guard let (data, response) = try? await credentialData(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              info["object_transfer_queue"] as? Bool == true else { return 1 }
+        return 3
+    }
+
     public static func run(
         root: URL, parent: String,
         parallelism: Int = 3, timings: ImportTimings? = nil,

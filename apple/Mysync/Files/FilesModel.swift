@@ -426,7 +426,9 @@ final class FilesModel: SyncedModel {
         }
         ImportExecution.shared.begin { [weak self] in self?.pauseImport() }
         let task = Task {
-            await FolderImport.run(root: root, parent: parent, timings: metrics, lookup: self.destination, createFolder: { parent, name in
+            let width = await FolderImport.parallelism(server: self.info.server)
+            await FolderImport.run(root: root, parent: parent, parallelism: width, timings: metrics,
+                                   lookup: self.destination, createFolder: { parent, name in
                 try self.checkName(name)
                 return try self.write("", ["folder": true, "parent": parent, "name": name])
             }, upload: { url, parent, ahead, report in

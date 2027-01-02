@@ -58,6 +58,26 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 s3_worker.put(client, "bucket", "key", b"sealed")
 
+    def test_bodyless_head_errors(self):
+        class ClientError(Exception):
+            def __init__(self, status):
+                self.response = {"Error": {"Code": str(status)}, "ResponseMetadata": {"HTTPStatusCode": status}}
+
+        client = Storage()
+        client.exceptions = type("Exceptions", (), {"ClientError": ClientError})
+
+        def refused(**kwargs):
+            raise ClientError(status)
+
+        client.head_object = refused
+        for status in (400, 501):
+            self.assertEqual(s3_worker.put(client, "bucket", "key", b"sealed"), b"R")
+        self.assertEqual(client.reads, 2)
+        status = 403
+        with self.assertRaises(ClientError):
+            s3_worker.put(client, "bucket", "key", b"sealed")
+        self.assertEqual(client.reads, 2)
+
     def test_invalid_requests_never_write_or_ack(self):
         client = Storage()
         output = io.BytesIO()

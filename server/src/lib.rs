@@ -387,7 +387,11 @@ async fn health() -> &'static str {
 }
 
 async fn info(State(app): State<App>) -> ApiResult {
-    let body = json!({ "version": env!("CARGO_PKG_VERSION"), "registration_open": app.store.registration_open()? });
+    let body = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "registration_open": app.store.registration_open()?,
+        "object_transfer_queue": true,
+    });
     Ok(Json(body).into_response())
 }
 

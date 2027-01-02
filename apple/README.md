@@ -51,8 +51,10 @@ queue never receives an account token. Older servers returning 404 or 405
 use the usual in-app transport.
 
 The importer runs up to three files concurrently, with one chunk per
-file in flight. It asks iCloud for upcoming files while reading current
-ones. Concurrent workers can share a durable SQLite commit. Each waits
+file in flight. It uses one file at a time if the server does not advertise
+a transfer queue or the capability check fails. It asks iCloud for upcoming
+files while reading current ones. Concurrent workers can share a durable
+SQLite commit. Each waits
 for its chunk journal before sending, and for the record before counting
 a file as copied. The destination index includes new names immediately.
 The list refreshes after the import and when remote changes arrive.

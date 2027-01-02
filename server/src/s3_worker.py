@@ -15,12 +15,14 @@ def connect(remote):
     import boto3
     from botocore.config import Config
 
+    if tuple(map(int, boto3.__version__.split(".")[:2])) < (1, 36):
+        raise SystemExit("S3 worker requires boto3 1.36 or newer")
     name, destination = remote.split(":", 1)
     bucket, _, prefix = destination.partition("/")
     if not re.fullmatch(r"[a-z0-9.-]+", bucket) or (prefix and not re.fullmatch(r"[a-zA-Z0-9_./-]+", prefix)):
-        raise ValueError("invalid S3 destination")
+        raise SystemExit("S3 worker: invalid S3 destination")
     if any(part in (".", "..", "") for part in destination.split("/")):
-        raise ValueError("invalid prefix")
+        raise SystemExit("S3 worker: invalid prefix")
     config = configparser.RawConfigParser()
     with open(os.environ["RCLONE_CONFIG"], encoding="utf-8") as source:
         config.read_file(source)
@@ -29,7 +31,7 @@ def connect(remote):
     url = urlsplit(endpoint)
     if (section["type"] != "s3" or url.scheme != "https" or not url.hostname or url.username
             or url.query or url.fragment or url.path not in ("", "/")):
-        raise ValueError("expected an HTTPS S3 endpoint")
+        raise SystemExit("S3 worker: expected an HTTPS S3 endpoint")
     # Only plain S3 remotes with static credentials. Never silently drop
     # encryption, ACL, role or other storage options set on the remote.
     allowed = {"type", "provider", "access_key_id", "secret_access_key", "region",
@@ -37,7 +39,7 @@ def connect(remote):
     if (set(section) - allowed or section.getboolean("env_auth", False)
             or section.get("acl", "") not in ("", "private")
             or not section["access_key_id"] or not section["secret_access_key"]):
-        raise ValueError("unsupported S3 configuration")
+        raise SystemExit("S3 worker: unsupported S3 configuration")
     client = boto3.client("s3", endpoint_url=endpoint, region_name=section["region"],
                           aws_access_key_id=section["access_key_id"],
                           aws_secret_access_key=section["secret_access_key"],
@@ -65,7 +67,8 @@ def put(client, bucket, key, data):
         try:
             stored = client.head_object(**target, ChecksumMode="ENABLED")
         except client.exceptions.ClientError as error:
-            if error.response["Error"]["Code"] not in ("NotImplemented", "InvalidRequest", "InvalidArgument"):
+            # HEAD errors have no XML body, so botocore often uses the status as the code.
+            if error.response["Error"]["Code"] not in ("400", "501", "NotImplemented", "InvalidRequest", "InvalidArgument"):
                 raise
             stored = {}
         if stored.get("ChecksumSHA256") is not None:

@@ -185,8 +185,9 @@ all newer files have been reconciled.
   until a recovery drill succeeds.
 - Existing note and task exports do not bundle attachments. Download originals
   through Files and retain the full backup for relationships and history.
-- Remote transfers currently launch rclone per chunk. Benchmark backup and
-  restore times before relying on this for large archives.
+- Remote downloads and default uploads launch rclone per chunk. The optional
+  S3 workers reuse connections for new uploads. Benchmark backup and restore
+  times before relying on this for large archives.
 
 After building the web app, run `node app-web/test/files-large.mjs` to
 check a simulated 200 GiB library, real chunk transfers over 128 MiB,

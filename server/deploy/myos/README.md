@@ -92,8 +92,10 @@ Reuse existing configurations if already set up.
    ```
 
    To enable [persistent S3 uploads](../files.md#optional-persistent-s3-uploads)
-   on a compatible plain S3 remote, install boto3 in Alpine with
-   `linux --root /data/alpine apk add py3-boto3`. Set
+   on a compatible plain S3 remote, install boto3 1.36 or newer in Alpine with
+   `linux --root /data/alpine apk add py3-boto3`. Include the HTTPS scheme
+   in the rclone endpoint, for example `endpoint = https://fsn1.your-objectstorage.com`.
+   Use the endpoint for your bucket’s region. Set
    `MYSYNC_S3_PYTHON=/data/mysync/bin/s3-python` in the native server env
    and restart. The wrapper uses the existing private rclone configuration.
    Leave the variable unset to keep the original rclone write path.

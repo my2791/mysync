@@ -56,6 +56,7 @@ async fn register_sign_in_and_sync() {
     let app = app(Registration::First);
     let (status, info) = call(&app, "GET", "/v1/info", None, Value::Null).await;
     assert_eq!((status, &info["registration_open"]), (StatusCode::OK, &json!(true)));
+    assert_eq!(info["object_transfer_queue"], true);
 
     let (status, _) = call(&app, "POST", "/v1/register", None, registration("Davide", &[1; 32])).await;
     assert_eq!(status, StatusCode::OK);
