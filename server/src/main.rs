@@ -30,6 +30,7 @@ Settings (environment variables):
   MYSYNC_DATA          path of the database file       (default ./mysync.sqlite)
   MYSYNC_OBJECTS       private file directory, or instead configure
   MYSYNC_OBJECTS_REMOTE  rclone remote such as hetzner:bucket/objects
+  MYSYNC_S3_PYTHON     optional Python with boto3 for persistent S3 uploads
   MYSYNC_ACCOUNT_QUOTA the most one account may store, such as 50G
   MYSYNC_SERVER_QUOTA  the most all accounts together may store
                        (bytes, or with K, M, G or T; default: no limit.

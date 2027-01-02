@@ -16,6 +16,9 @@ pub(super) const LIMIT: usize = CHUNK + 41;
 /// list of them takes.
 pub(super) const REMOVED_AT_ONCE: usize = 1000;
 pub(super) const REMOVAL_LIMIT: usize = 128 * 1024;
+// Each queued upload already holds up to 4 MiB of ciphertext. Bound both
+// queue memory and wait time while retaining four active storage operations.
+static WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// An account's chunk, as `(account, digest)`.
@@ -436,10 +439,8 @@ async fn transfer(app: App, user: i64, hash: String, upload: Option<Bytes>) -> A
     }
     let store = configured()?;
     let busy = || Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
-    // An upload of a chunk that is being removed this moment comes again,
-    // as one does that finds every slot taken. It takes no slot and waits
-    // for nothing. A download needs no such care: of a chunk that is being
-    // removed there is none, the account no longer has it.
+    // Register an arriving chunk before queuing so removal cannot race
+    // the wait. A chunk already being removed still returns 503 immediately.
     let arriving = match &upload {
         Some(_) => match Arriving::begin(user, &hash) {
             Some(arriving) => Some(arriving),
@@ -447,7 +448,13 @@ async fn transfer(app: App, user: i64, hash: String, upload: Option<Bytes>) -> A
         },
         None => None,
     };
-    let Ok(permit) = SLOTS.try_acquire() else { return busy() };
+    let Ok(waiter) = WAITERS.try_acquire() else { return busy() };
+    // Tokio hands out permits in request order, so an importer cannot
+    // repeatedly take the next free slot ahead of a waiting picture.
+    let Ok(Ok(permit)) = tokio::time::timeout(Duration::from_secs(10), SLOTS.acquire()).await else {
+        return busy();
+    };
+    drop(waiter);
     tokio::task::spawn_blocking(move || {
         let (_permit, _arriving) = (permit, arriving);
         let path = format!("{user}/{hash}");
@@ -459,17 +466,33 @@ async fn transfer(app: App, user: i64, hash: String, upload: Option<Bytes>) -> A
             return Ok(StatusCode::GONE.into_response());
         }
         let known = app.store.has_object(user, &hash)?;
+        let start = Instant::now();
         // The room for a new chunk is taken before it is written anywhere,
         // and given back if it does not get stored.
         let mut charged = 0;
         if let Some(bytes) = &upload {
             if !known {
                 charged = app.store.charge_object(user, bytes.len())?;
+                if let (Backend::Remote(remote), Ok(python)) = (&store, std::env::var("MYSYNC_S3_PYTHON")) {
+                    let checksum = s3::upload(&python, remote, &path, bytes)
+                        .map_err(failed)
+                        .inspect_err(|_| app.store.refund(user, charged))?;
+                    app.store.record_object(user, &hash, bytes.len(), charged)?;
+                    if std::env::var_os("MYSYNC_UPLOAD_TIMING").is_some() {
+                        eprintln!(
+                            "upload: bytes={} s3_ms={} checksum={checksum}",
+                            bytes.len(),
+                            start.elapsed().as_millis()
+                        );
+                    }
+                    return Ok(StatusCode::NO_CONTENT.into_response());
+                }
                 store.write(&path, bytes).map_err(failed).inspect_err(|_| app.store.refund(user, charged))?;
             }
         } else if !known {
             return Ok(StatusCode::NOT_FOUND.into_response());
         }
+        let written = start.elapsed();
         let bytes = store
             .read(&path)
             .map_err(failed)
@@ -478,6 +501,14 @@ async fn transfer(app: App, user: i64, hash: String, upload: Option<Bytes>) -> A
             )
             .inspect_err(|_| app.store.refund(user, charged))?;
         if upload.is_some() {
+            if std::env::var_os("MYSYNC_UPLOAD_TIMING").is_some() {
+                eprintln!(
+                    "upload: bytes={} write_ms={} verify_ms={}",
+                    bytes.len(),
+                    written.as_millis(),
+                    (start.elapsed() - written).as_millis()
+                );
+            }
             app.store.record_object(user, &hash, bytes.len(), charged)?;
             Ok(StatusCode::NO_CONTENT.into_response())
         } else {
@@ -561,6 +592,31 @@ mod tests {
         assert_eq!(redeem(key.clone(), sent.clone()).await, StatusCode::NO_CONTENT);
         assert_eq!(redeem(key, sent.clone()).await, StatusCode::UNAUTHORIZED);
         assert_eq!(call(format!("/v1/objects/{hash}"), sent.clone()).await.0, StatusCode::NO_CONTENT);
+        // Simulate three importer slots and a picture in the fourth. A
+        // second picture and an upload should wait, then share the freed slot.
+        {
+            let _import = SLOTS.acquire_many(3).await.unwrap();
+            let picture = SLOTS.acquire().await.unwrap();
+            let get = axum::http::Request::builder()
+                .uri(format!("/v1/objects/{hash}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let download = app.clone().oneshot(get);
+            let upload = call(format!("/v1/objects/{hash}"), sent.clone());
+            tokio::pin!(download, upload);
+            let delay = Duration::from_millis(20);
+            assert!(tokio::time::timeout(delay, &mut download).await.is_err());
+            assert!(tokio::time::timeout(delay, &mut upload).await.is_err());
+            // Bound the backlog even when the storage backend stops responding.
+            let rest = WAITERS.try_acquire_many(6).unwrap();
+            assert_eq!(call(format!("/v1/objects/{hash}"), sent.clone()).await.0, StatusCode::SERVICE_UNAVAILABLE);
+            drop(rest);
+            drop(picture);
+            assert_eq!(download.await.unwrap().status(), StatusCode::OK);
+            assert_eq!(upload.await.0, StatusCode::NO_CONTENT);
+        }
+
         let (_, seen) = call("/v1/sync".into(), br#"{"since":0,"changes":[]}"#.to_vec()).await;
         let removal =
             json!({ "digests": [&hash, &others], "seen": seen["cursor"], "epoch": seen["epoch"] }).to_string();

@@ -5,8 +5,8 @@ Web and iOS clients encrypt each new version with a random key and 4 MiB
 XChaCha20-Poly1305 chunks. The encrypted record holds the key, metadata and
 ordered ciphertext hashes. The client authenticates the size and position of
 each chunk. The storage provider can see account prefixes, sizes and timing.
-The server proxies each transfer and reads each new chunk back before
-acknowledging it. Budget VPS traffic for uploads, downloads and backups.
+The server proxies each transfer and verifies storage before acknowledging
+each new chunk. By default it reads the entire chunk back. Budget VPS traffic for uploads, downloads and backups.
 
 The photos of books in Mybooks and of recipes in Myrecipes are kept the same
 way, in the same storage and under the same limits. Nothing more is
@@ -37,6 +37,33 @@ Without either setting object transfers fail. The rest of the suite can
 still sync. Do not switch prefixes without copying and verifying the objects.
 Never enable age-based expiry on primary objects. Even old chunks may still
 be the only copy of a current document.
+
+### Optional persistent S3 uploads
+
+For a plain S3 remote, install Python 3.10+ and boto3 (1.36 or newer) in
+a dedicated environment. Set `MYSYNC_S3_PYTHON` to that interpreter's
+absolute path and restart the server. On myos use the [Alpine wrapper](myos/README.md).
+Keep `MYSYNC_OBJECTS_REMOTE`, the bucket and the prefix unchanged. Downloads,
+deletion and backups still use rclone. Unset the new variable and restart
+to return to rclone for writes too.
+
+The worker reads the same private INI file specified by `RCLONE_CONFIG`.
+Use a direct S3 remote with an explicit HTTPS endpoint, region and static
+access keys. Avoid environment overrides. The worker rejects unsupported
+options, including custom encryption settings, instead of ignoring them.
+For crypt, aliases, temporary credentials, or encrypted configuration
+files keep the default transport. Restart after rotating credentials.
+Test with a small upload and compare the downloaded contents before a large
+import. Worker failures fail the upload and leave it eligible for retry.
+
+Up to four Python workers reuse connections across requests. Each receives
+only ciphertext and the account-relative object path through a private pipe.
+The server checks the ciphertext digest before storage. A matching S3
+SHA-256 acknowledgment and an independent HEAD with the same checksum and
+length avoid downloading the object again. A missing checksum triggers
+a full byte comparison. A mismatch fails the upload. ETags alone never
+suffice. Set `MYSYNC_UPLOAD_TIMING=1` temporarily to log sizes and elapsed
+milliseconds for writes and verification. Unset it after testing.
 
 ## Independent copies on Backblaze B2
 
@@ -158,8 +185,9 @@ all newer files have been reconciled.
   until a recovery drill succeeds.
 - Existing note and task exports do not bundle attachments. Download originals
   through Files and retain the full backup for relationships and history.
-- Remote transfers currently launch rclone per chunk. Benchmark backup and
-  restore times before relying on this for large archives.
+- Remote downloads and default uploads launch rclone per chunk. The optional
+  S3 workers reuse connections for new uploads. Benchmark backup and restore
+  times before relying on this for large archives.
 
 After building the web app, run `node app-web/test/files-large.mjs` to
 check a simulated 200 GiB library, real chunk transfers over 128 MiB,

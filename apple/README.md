@@ -50,6 +50,23 @@ using a single-use ticket from the updated server. The ticket expires in
 queue never receives an account token. Older servers returning 404 or 405
 use the usual in-app transport.
 
+The importer runs up to three files concurrently, with one chunk per
+file in flight. It uses one file at a time if the server does not advertise
+a transfer queue or the capability check fails. It asks iCloud for upcoming
+files while reading current ones. Concurrent workers can share a durable
+SQLite commit. Each waits
+for its chunk journal before sending, and for the record before counting
+a file as copied. The destination index includes new names immediately.
+The list refreshes after the import and when remote changes arrive.
+
+In Console, filter by subsystem `xyz.matasci.myfiles` and category `Import`
+for aggregate times in milliseconds. Compare wall time on the same files
+and connection using empty destinations. Read time includes file provider
+waits, store time measures shared commits, and upload includes network
+retries. Final sync measures the last drain. Concurrent times overlap.
+No filenames, paths or keys are logged. See [server timing and optional S3
+connection reuse](../server/deploy/files.md#optional-persistent-s3-uploads).
+
 Device regression checks
 
 - On battery and cellular, import a nested folder with fewer than 50 items

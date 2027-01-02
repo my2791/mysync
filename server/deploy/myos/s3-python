@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /bin/etc/linux --root /data/alpine env RCLONE_CONFIG=/etc/mysync/rclone.conf python3 "$@"

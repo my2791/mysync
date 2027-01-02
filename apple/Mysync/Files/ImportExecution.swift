@@ -107,7 +107,7 @@ final class ImportExecution {
         grace = .invalid
     }
 
-    func update(_ p: FolderImport.Progress, fraction: Double) {
+    func update(_ p: FolderImport.Progress) {
         guard stop != nil, !p.current.isEmpty else { return }
         let now = Date()
         guard scanning != p.scanning || now.timeIntervalSince(lastUpdate) >= 1 else { return }
@@ -116,8 +116,8 @@ final class ImportExecution {
         if p.scanning {
             detail = "Scanning · \(p.total) files found"
         } else {
-            value = min(9999, Int64(10000 * p.fraction(currentFile: fraction)))
-            detail = "File \(p.processed + 1) of \(p.total)"
+            value = min(9999, Int64(10000 * p.fraction))
+            detail = "\(p.processed) of \(p.total) processed"
         }
         publish?(value, detail)
     }
