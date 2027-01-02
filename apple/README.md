@@ -43,17 +43,25 @@ restarts an interrupted file from its first chunk. If access expires, pick
 the original folder again under the same destination. Check failures, skips
 and sync status before removing originals.
 
-Deploy the updated server for file-backed background transfers. When
-myfiles is in the background it requests a single-use upload ticket for
-each sealed chunk. The ticket expires in 15 minutes and requires a live
-session on redemption. The system transfer queue never receives an account
-token. Older servers returning 404 or 405 use the usual in-app transport.
+The app uses its normal connection during continued processing. When
+background time is about to run out, it can hand a sealed chunk to iOS
+using a single-use ticket from the updated server. The ticket expires in
+15 minutes and requires a live session on redemption. The system transfer
+queue never receives an account token. Older servers returning 404 or 405
+use the usual in-app transport.
 
-For device testing, import a nested folder with a file over 4 MiB. Lock
-the screen during upload, check the activity, then unlock and compare the
-downloaded files. Repeat after pausing, force-quitting during an upload,
-and disabling Live Activities. Check that a paused import stays paused
-after reopening and that signing out clears the saved import.
+Device regression checks
+
+- On battery and cellular, import a nested folder with fewer than 50 items
+  and a file over 4 MiB. Lock the phone during upload. With continued
+  processing granted, check that progress advances and all files appear
+  on the web before reopening myfiles.
+- Allow chunk uploads but interrupt the final record sync. Check that
+  myfiles reports pending changes and that they sync after reconnection.
+- Pause during a cloud read. Check for “Pausing…” until the read returns,
+  then reopen and verify that the import stays paused. Repeat the import
+  with Live Activities disabled and after force-quitting during upload.
+  Check that signing out clears the saved import.
 
 ### Apple Files on iPhone and iPad
 

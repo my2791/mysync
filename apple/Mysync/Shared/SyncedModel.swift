@@ -214,6 +214,14 @@ class SyncedModel: ObservableObject {
         // The ticker is for the front; opening the model started it.
         stop()
         adopt()
+        await syncUntilCaughtUp()
+    }
+
+    // An import also needs to drain outstanding pages, without stopping
+    // the foreground ticker or starting a second concurrent sync.
+    func syncUntilCaughtUp() async {
+        // This immediate sync replaces the delayed one requested by stored().
+        pending?.cancel()
         repeat {
             // One sync at a time: the ticker's last may still be on its way.
             while syncing {

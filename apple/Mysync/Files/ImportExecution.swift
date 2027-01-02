@@ -85,6 +85,15 @@ final class ImportExecution {
         startActivity()
     }
 
+    // iOS can defer transfers started in a background session. Use the
+    // ordinary transport while we have execution time, including while
+    // waiting for the accepted continued task to call its launch handler.
+    var needsBackgroundTransfer: Bool {
+        guard UIApplication.shared.applicationState == .background,
+              !pending, activeTask == nil else { return false }
+        return grace == .invalid || UIApplication.shared.backgroundTimeRemaining <= 5
+    }
+
     func leaving() {
         guard stop != nil, activeTask == nil, grace == .invalid else { return }
         grace = UIApplication.shared.beginBackgroundTask(withName: "Folder import") {

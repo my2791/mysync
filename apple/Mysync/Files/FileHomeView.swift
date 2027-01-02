@@ -201,7 +201,12 @@ struct FileHomeView: View {
                 }
             }
             if files.importing {
-                Button("Pause import") { files.pauseImport() }
+                if files.importPaused {
+                    ProgressView("Pausing…")
+                } else {
+                    if progress.current.isEmpty { ProgressView("Syncing…") }
+                    Button("Pause import") { files.pauseImport() }
+                }
                 Button("Cancel import", role: .destructive) { files.cancelImport() }
             } else if !files.busy && !files.importPaused {
                 if !progress.failed.isEmpty {

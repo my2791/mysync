@@ -245,7 +245,7 @@ final class FilesModel: SyncedModel {
             do {
                 try Task.checkCancellation()
                 let (data, response): (Data, URLResponse)
-                if importing, let body, UIApplication.shared.applicationState != .active,
+                if importing, let body, ImportExecution.shared.needsBackgroundTransfer,
                    let answer = try await BackgroundChunk.shared.upload(body, request: request, server: info.server) {
                     (data, response) = (Data(), answer)
                 } else {
@@ -390,11 +390,16 @@ final class FilesModel: SyncedModel {
                 if self.progress != 0 { self.progress = 0 }
                 ImportExecution.shared.update(state, fraction: 0)
             })
+            self.flush()
+            // The chunks alone cannot be opened on another device. Keep
+            // the import cancellable until its records have been sent.
+            if !Task.isCancelled, self.unsent > 0 {
+                await self.syncUntilCaughtUp()
+            }
         }
         importTask = task
         await task.value
         importTask = nil
-        flush()
         var success = false
         defer {
             ImportExecution.shared.finish(success: success)
@@ -403,7 +408,11 @@ final class FilesModel: SyncedModel {
         guard !task.isCancelled else { return }
         do {
             try storeOrThrow()
-            success = folderProgress?.failed.isEmpty == true
+            if unsent > 0 {
+                failure = "Changes are saved on this device and still need to sync."
+                importPaused = true
+            }
+            success = unsent == 0 && folderProgress?.failed.isEmpty == true
             if success {
                 SavedImport.clear()
                 savedImport = nil
