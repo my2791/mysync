@@ -22,6 +22,47 @@ item restores it at the root. History, attachment linking and offline selection
 are currently web features. Verify imports, previews, exports, sign-out and background sync on iOS
 before shipping.
 
+### Background folder imports
+
+Build with Xcode 26 for continued processing on iOS 26. Sign the embedded
+MyfilesImport widget with the app team using `xyz.matasci.myfiles.import`.
+On iOS 26 the system can grant extra execution time and show progress on the
+Lock Screen and Dynamic Island. If the request is refused or the OS is older,
+myfiles requests a Live Activity on iOS 16.2 and later when enabled. It shows
+counts without paths. Background time is limited and progress may pause.
+Tap the activity to return to myfiles for Pause, Resume and Cancel.
+
+The app scans the folder first. Progress covers missing files and uses
+byte sizes when the provider supplies them. Pause keeps the source bookmark.
+The system stop button or task expiration also pauses the import. Cancel
+discards the bookmark. Files already copied stay in place in either case.
+After unexpected termination, reopen myfiles with the same session to retry.
+The bookmark is encrypted for this login and excluded from backup. The
+app scans the source again, including new files, skips existing names and
+restarts an interrupted file from its first chunk. If access expires, pick
+the original folder again under the same destination. Check failures, skips
+and sync status before removing originals.
+
+The app uses its normal connection during continued processing. When
+background time is about to run out, it can hand a sealed chunk to iOS
+using a single-use ticket from the updated server. The ticket expires in
+15 minutes and requires a live session on redemption. The system transfer
+queue never receives an account token. Older servers returning 404 or 405
+use the usual in-app transport.
+
+Device regression checks
+
+- On battery and cellular, import a nested folder with fewer than 50 items
+  and a file over 4 MiB. Lock the phone during upload. With continued
+  processing granted, check that progress advances and all files appear
+  on the web before reopening myfiles.
+- Allow chunk uploads but interrupt the final record sync. Check that
+  myfiles reports pending changes and that they sync after reconnection.
+- Pause during a cloud read. Check for “Pausing…” until the read returns,
+  then reopen and verify that the import stays paused. Repeat the import
+  with Live Activities disabled and after force-quitting during upload.
+  Check that signing out clears the saved import.
+
 ### Apple Files on iPhone and iPad
 
 Sign **Myfiles** and its embedded **MyfilesProvider** extension with the same

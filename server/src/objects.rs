@@ -355,6 +355,64 @@ pub(super) async fn remove(
     .map_err(failed)?
 }
 
+// iOS background sessions persist requests and follow redirects. Give the
+// system one write of exactly this ciphertext, never the account credential.
+// Restarting the server invalidates outstanding tickets. Clients can retry.
+pub(super) struct Ticket {
+    issued: Instant,
+    session: [u8; 32],
+    hash: String,
+}
+
+pub(super) async fn ticket(
+    State(app): State<App>,
+    _: SignedIn,
+    Path(hash): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(StoreError::Invalid("invalid digest"));
+    }
+    let session = Store::session_digest(token(&headers)?)?;
+    let key = mysync_core::crypto::new_id().map_err(failed)?;
+    let mut uploads = app.uploads.lock().unwrap_or_else(|e| e.into_inner());
+    uploads.retain(|_, t| t.issued.elapsed() < TICKET_LIFETIME);
+    if uploads.len() >= 4096 || uploads.values().filter(|t| t.session == session).count() >= 8 {
+        return Ok(StatusCode::TOO_MANY_REQUESTS.into_response());
+    }
+    uploads.insert(key.clone(), Ticket { issued: Instant::now(), session, hash });
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(json!({"ticket": key}))).into_response())
+}
+
+const TICKET_LIFETIME: Duration = Duration::from_secs(15 * 60);
+
+pub(super) struct BackgroundChunk(i64, String);
+
+impl FromRequestParts<App> for BackgroundChunk {
+    type Rejection = StoreError;
+
+    async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, StoreError> {
+        let key = token(&parts.headers)?;
+        let ticket = app
+            .uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key)
+            .filter(|t| t.issued.elapsed() < TICKET_LIFETIME)
+            .ok_or(StoreError::Unauthorized)?;
+        let user = app.store.authenticate_digest(ticket.session)?;
+        Ok(Self(user, ticket.hash))
+    }
+}
+
+pub(super) async fn background_upload(
+    app: State<App>,
+    BackgroundChunk(user, hash): BackgroundChunk,
+    bytes: Bytes,
+) -> ApiResult {
+    upload(app, SignedIn(user), Path(hash), bytes).await
+}
+
 pub(super) async fn upload(
     State(app): State<App>,
     SignedIn(user): SignedIn,
@@ -482,6 +540,26 @@ mod tests {
         };
         let (sent, other) = (vec![7; 1000], vec![8; 1000]);
         let (hash, others) = (digest(&sent), digest(&other));
+        let redeem = |key: String, bytes: Vec<u8>| {
+            let app = app.clone();
+            async move {
+                let request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/background-upload")
+                    .header("authorization", format!("Bearer {key}"))
+                    .body(Body::from(bytes))
+                    .unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+        let issue = || call(format!("/v1/objects/{hash}/ticket"), vec![]);
+        let key = issue().await.1["ticket"].as_str().unwrap().to_owned();
+        assert!(store.authenticate(&key).is_err());
+        assert_eq!(redeem(key.clone(), other.clone()).await, StatusCode::BAD_REQUEST);
+        assert_eq!(redeem(key, sent.clone()).await, StatusCode::UNAUTHORIZED);
+        let key = issue().await.1["ticket"].as_str().unwrap().to_owned();
+        assert_eq!(redeem(key.clone(), sent.clone()).await, StatusCode::NO_CONTENT);
+        assert_eq!(redeem(key, sent.clone()).await, StatusCode::UNAUTHORIZED);
         assert_eq!(call(format!("/v1/objects/{hash}"), sent.clone()).await.0, StatusCode::NO_CONTENT);
         let (_, seen) = call("/v1/sync".into(), br#"{"since":0,"changes":[]}"#.to_vec()).await;
         let removal =
@@ -517,6 +595,9 @@ mod tests {
         assert!(Leaving::all(user, std::slice::from_ref(&hash)).is_none());
         drop(held);
         assert!(Arriving::begin(user, &hash).is_some());
+        let key = issue().await.1["ticket"].as_str().unwrap().to_owned();
+        store.logout(&token).unwrap();
+        assert_eq!(redeem(key, sent).await, StatusCode::UNAUTHORIZED);
         let _ = fs::remove_dir_all(&dir);
     }
 }

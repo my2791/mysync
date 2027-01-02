@@ -6,10 +6,24 @@ import Foundation
 public struct FolderImport {
     public struct Progress {
         public fileprivate(set) var current = ""
+        public fileprivate(set) var scanning = true
+        public fileprivate(set) var total = 0
+        public fileprivate(set) var processed = 0
+        public fileprivate(set) var totalBytes: Int64? = 0
+        public fileprivate(set) var processedBytes: Int64 = 0
+        public fileprivate(set) var currentBytes: Int64 = 0
         public fileprivate(set) var files = 0
         public fileprivate(set) var folders = 0
         public fileprivate(set) var skipped: [String] = []
         public fileprivate(set) var failed: [String] = []
+
+        /// Use file counts when a provider has yet to reveal cloud item sizes.
+        public func fraction(currentFile: Double) -> Double {
+            if let totalBytes, totalBytes > 0 {
+                return (Double(processedBytes) + Double(currentBytes) * currentFile) / Double(totalBytes)
+            }
+            return (Double(processed) + currentFile) / Double(max(1, total))
+        }
     }
 
     public enum Destination {
@@ -33,13 +47,23 @@ public struct FolderImport {
     ) async {
         var progress = Progress()
         var pending = [(root, parent, root.lastPathComponent)]
+        // Discover files before sending so progress has a stable denominator.
+        // Only URLs and destinations are queued, never file contents.
+        var files: [(URL, String, String, Int64)] = []
+        // Publishing the growing skip list on every existing item would
+        // copy the entire list on the next append during a large retry.
+        var nextScanUpdate = Date.distantPast
         while let (url, parent, path) = pending.popLast() {
-            progress.current = path
-            update(progress)
+            if Date() >= nextScanUpdate {
+                progress.current = path
+                update(progress)
+                nextScanUpdate = Date().addingTimeInterval(0.2)
+            }
             let name = url.lastPathComponent
             do {
                 try Task.checkCancellation()
-                let kind = try await Task.detached { try itemKind(url) }.value
+                let (kind, size) = try await Task.detached { try itemInfo(url) }.value
+                try Task.checkCancellation()
                 switch (kind, lookup(parent, name)) {
                 case (.typeDirectory, let destination):
                     let id: String
@@ -54,14 +78,20 @@ public struct FolderImport {
                         continue
                     }
                     let children = try await Task.detached {
-                        try coordinatedRead(url, read: listing)
+                        try coordinatedRead(url, read: listing).sorted { $0.lastPathComponent > $1.lastPathComponent }
                     }.value
-                    for child in children.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+                    try Task.checkCancellation()
+                    for child in children {
                         pending.append((child, id, path + "/" + child.lastPathComponent))
                     }
                 case (.typeRegular, .missing):
-                    try await upload(url, parent)
-                    progress.files += 1
+                    files.append((url, parent, path, size ?? 0))
+                    if let sum = progress.totalBytes, let size, size >= 0, size <= Int64.max - sum {
+                        progress.totalBytes = sum + size
+                    } else {
+                        progress.totalBytes = nil
+                    }
+                    progress.total += 1
                 case (.typeRegular, _):
                     progress.skipped.append("\(path) — name already exists")
                 default:
@@ -70,10 +100,32 @@ public struct FolderImport {
             } catch let skip as Skip {
                 progress.skipped.append("\(path) — \(skip.reason)")
             } catch {
-                progress.failed.append("\(path) — \(describe(error))")
                 if Task.isCancelled { break }
+                progress.failed.append("\(path) — \(describe(error))")
             }
         }
+        progress.scanning = false
+        for (url, parent, path, size) in files {
+            if Task.isCancelled { break }
+            progress.currentBytes = size
+            progress.current = path
+            update(progress)
+            do {
+                guard case .missing = lookup(parent, url.lastPathComponent) else {
+                    throw Skip("name already exists")
+                }
+                try await upload(url, parent)
+                progress.files += 1
+            } catch let skip as Skip {
+                progress.skipped.append("\(path) — \(skip.reason)")
+            } catch {
+                if Task.isCancelled { break }
+                progress.failed.append("\(path) — \(describe(error))")
+            }
+            if progress.totalBytes != nil { progress.processedBytes += size }
+            progress.processed += 1
+        }
+        progress.currentBytes = 0
         progress.current = ""
         update(progress)
     }
@@ -83,14 +135,15 @@ private let stubSuffix = ".icloud"
 
 /// The type of an item. An evicted iCloud file may be only a `.name.icloud`
 /// stub until a coordinated read fetches it: that is still a regular file.
-private func itemKind(_ url: URL) throws -> FileAttributeType? {
+private func itemInfo(_ url: URL) throws -> (FileAttributeType?, Int64?) {
     let manager = FileManager.default
     do {
-        return try manager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+        let attributes = try manager.attributesOfItem(atPath: url.path)
+        return (attributes[.type] as? FileAttributeType, (attributes[.size] as? NSNumber)?.int64Value)
     } catch {
         let stub = url.deletingLastPathComponent().appendingPathComponent("." + url.lastPathComponent + stubSuffix)
         guard manager.fileExists(atPath: stub.path) else { throw error }
-        return .typeRegular
+        return (.typeRegular, nil)
     }
 }
 

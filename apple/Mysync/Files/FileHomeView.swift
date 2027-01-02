@@ -39,7 +39,13 @@ struct FileHomeView: View {
                 if let progress = files.folderProgress {
                     importReport(progress)
                 }
-                if files.busy && opening == nil { ProgressView(value: files.progress) }
+                if files.importPaused && !files.busy {
+                    Section("Import paused") {
+                        Button("Resume import") { Task { await files.retryImport() } }
+                        Button("Cancel import", role: .destructive) { files.cancelImport() }
+                    }
+                }
+                if files.busy && !files.importing && opening == nil { ProgressView(value: files.progress) }
                 if bin || !parent.isEmpty {
                     Button("All files") { parent = ""; bin = false; query = "" }
                 }
@@ -57,6 +63,7 @@ struct FileHomeView: View {
                     .background(.regularMaterial)
                 }
             }
+            .onAppear { files.restoreImport() }
             .task(id: opening?.id) {
                 if let opening { await openPreview(opening) }
             }
@@ -71,7 +78,7 @@ struct FileHomeView: View {
                     Menu {
                         if !bin {
                             Button("Upload") { download = nil; importing = true }
-                            Button("Import folder") { importingFolder = true }
+                            Button("Import folder") { importingFolder = true }.disabled(files.importPaused)
                             Button("New folder") { editing = nil; name = ""; naming = true }
                             Button("Recycle bin") { bin = true; query = "" }
                         } else if files.items.contains(where: { $0.fields.trashed != nil }) {
@@ -168,7 +175,20 @@ struct FileHomeView: View {
         Section("Folder import") {
             Text("\(progress.files) files copied, \(progress.folders) folders created")
             if !progress.current.isEmpty {
-                ProgressView { Text(progress.current) }
+                if progress.scanning {
+                    ProgressView("Scanning · \(progress.total) files found")
+                } else {
+                    ProgressView(value: progress.fraction(currentFile: files.progress)) {
+                        Text("File \(progress.processed + 1) of \(progress.total)")
+                    }
+                    if let total = progress.totalBytes, total > 0 {
+                        let remaining = total - progress.processedBytes - Int64(Double(progress.currentBytes) * files.progress)
+                        let left = ByteCountFormatter.string(fromByteCount: remaining, countStyle: .file)
+                        let size = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+                        Text("\(left) remaining of \(size)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Text(progress.current).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
             if !progress.failed.isEmpty {
                 DisclosureGroup("Failed (\(progress.failed.count))") {
@@ -181,8 +201,14 @@ struct FileHomeView: View {
                 }
             }
             if files.importing {
+                if files.importPaused {
+                    ProgressView("Pausing…")
+                } else {
+                    if progress.current.isEmpty { ProgressView("Syncing…") }
+                    Button("Pause import") { files.pauseImport() }
+                }
                 Button("Cancel import", role: .destructive) { files.cancelImport() }
-            } else if !files.busy {
+            } else if !files.busy && !files.importPaused {
                 if !progress.failed.isEmpty {
                     Button("Retry import") { Task { await files.retryImport() } }
                 }

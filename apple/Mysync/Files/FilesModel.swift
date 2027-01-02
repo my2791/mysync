@@ -2,6 +2,7 @@ import FileProvider
 import Foundation
 import MysyncCore
 import UniformTypeIdentifiers
+import UIKit
 
 /// Nothing of a file is sent while this device cannot store which chunks it sends.
 private struct NotStored: LocalizedError {
@@ -18,11 +19,17 @@ final class FilesModel: SyncedModel {
 
     // Avoid rebuilding the library list on every chunk of a long transfer.
     private func report(_ fraction: Double) {
+        if importing, let folderProgress {
+            ImportExecution.shared.update(folderProgress, fraction: fraction)
+        }
         if fraction == 1 || fraction - progress >= 0.01 { progress = fraction }
     }
 
     @Published var failure: String?
     @Published var folderProgress: FolderImport.Progress?
+    @Published private(set) var importPaused = false
+    private var savedImport: SavedImport?
+    private var checkedImport = false
     private var retrySource: (URL, String)?
     private var importTask: Task<Void, Never>?
     var importing: Bool { importTask != nil }
@@ -56,6 +63,7 @@ final class FilesModel: SyncedModel {
         if outcome.pushed > 0 || !outcome.changed.isEmpty { needsSignal = true }
         if !outcome.more {
             removeDeleted()
+            restoreImport()
             if rescanRequested {
                 rescanRequested = false
                 needsRescan = true
@@ -235,7 +243,14 @@ final class FilesModel: SyncedModel {
         for attempt in 0...3 {
             guard Keychain.load()?.token == info.token else { throw URLError(.userAuthenticationRequired) }
             do {
-                let (data, response) = try await credentialData(for: request)
+                try Task.checkCancellation()
+                let (data, response): (Data, URLResponse)
+                if importing, let body, ImportExecution.shared.needsBackgroundTransfer,
+                   let answer = try await BackgroundChunk.shared.upload(body, request: request, server: info.server) {
+                    (data, response) = (Data(), answer)
+                } else {
+                    (data, response) = try await credentialData(for: request)
+                }
                 guard let http = response as? HTTPURLResponse, Keychain.load()?.token == info.token else {
                     throw URLError(.badServerResponse)
                 }
@@ -315,6 +330,25 @@ final class FilesModel: SyncedModel {
         return matches.count == 1 && first.fields.folder ? .folder(first.id) : .conflict
     }
 
+    func restoreImport() {
+        guard !checkedImport, !busy, !fetching, UIApplication.shared.applicationState == .active,
+              Keychain.load()?.token == info.token else { return }
+        checkedImport = true
+        do {
+            guard let saved = try SavedImport.load(info) else { return }
+            let root = try saved.resolve()
+            savedImport = saved
+            retrySource = (root, saved.parent)
+            importPaused = true
+            if !saved.paused {
+                Task { [weak self] in await self?.retryImport() }
+            }
+        } catch {
+            SavedImport.clear()
+            failure = "Could not reopen the import. Select the original folder again."
+        }
+    }
+
     func importFolder(_ root: URL, parent: String) async {
         guard !busy else { return }
         // Until the first sync is through, what the account already holds is unknown.
@@ -322,34 +356,105 @@ final class FilesModel: SyncedModel {
             failure = "Wait for the first sync to finish, then import the folder."
             return
         }
+        guard Keychain.load()?.token == info.token else { return }
+        guard parent.isEmpty || items.contains(where: { $0.id == parent && $0.fields.folder && $0.fields.trashed == nil }) else {
+            failure = "The destination folder is unavailable."
+            return
+        }
+        checkedImport = true
         busy = true
         retrySource = (root, parent)
+        importPaused = false
+        folderProgress = nil
         let scoped = root.startAccessingSecurityScopedResource()
+        defer { if scoped { root.stopAccessingSecurityScopedResource() } }
+        do {
+            let saved = try SavedImport(root: root, parent: parent)
+            try saved.save(info)
+            savedImport = saved
+        } catch {
+            SavedImport.clear()
+            savedImport = nil
+            say("Keep myfiles open. This folder cannot be reopened automatically.")
+        }
+        ImportExecution.shared.begin { [weak self] in self?.pauseImport() }
         let task = Task {
             await FolderImport.run(root: root, parent: parent, lookup: destination, createFolder: { parent, name in
                 try self.checkName(name)
                 return try self.write("", ["folder": true, "parent": parent, "name": name])
             }, upload: { url, parent in
                 try await self.uploadFile(url, parent: parent, importing: true)
-            }, describe: words, update: { self.folderProgress = $0 })
+            }, describe: words, update: { state in
+                guard self.retrySource != nil else { return }
+                self.folderProgress = state
+                if self.progress != 0 { self.progress = 0 }
+                ImportExecution.shared.update(state, fraction: 0)
+            })
+            self.flush()
+            // The chunks alone cannot be opened on another device. Keep
+            // the import cancellable until its records have been sent.
+            if !Task.isCancelled, self.unsent > 0 {
+                await self.syncUntilCaughtUp()
+            }
         }
         importTask = task
         await task.value
         importTask = nil
-        flush()
-        if scoped { root.stopAccessingSecurityScopedResource() }
-        busy = false
+        var success = false
+        defer {
+            ImportExecution.shared.finish(success: success)
+            busy = false
+        }
+        guard !task.isCancelled else { return }
+        do {
+            try storeOrThrow()
+            if unsent > 0 {
+                failure = "Changes are saved on this device and still need to sync."
+                importPaused = true
+            }
+            success = unsent == 0 && folderProgress?.failed.isEmpty == true
+            if success {
+                SavedImport.clear()
+                savedImport = nil
+                retrySource = nil
+            } else {
+                preserveForRetry()
+            }
+        } catch {
+            failure = words(error)
+            importPaused = true
+        }
+    }
+
+    private func preserveForRetry() {
+        savedImport?.paused = true
+        do { try savedImport?.save(info) }
+        catch {
+            SavedImport.clear()
+            failure = "Select the folder again after restarting myfiles."
+        }
+    }
+
+    func pauseImport() {
+        guard importing else { return }
+        importPaused = true
+        preserveForRetry()
+        importTask?.cancel()
     }
 
     func cancelImport() {
         importTask?.cancel()
+        dismissImport()
     }
 
     func retryImport() async {
-        if let (root, parent) = retrySource { await importFolder(root, parent: parent) }
+        if !busy, let (root, parent) = retrySource { await importFolder(root, parent: parent) }
     }
 
     func dismissImport() {
+        savedImport = nil
+        SavedImport.clear()
+        importPaused = false
         retrySource = nil
         folderProgress = nil
     }

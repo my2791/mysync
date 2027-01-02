@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Without TLS only this device itself is reached (a server tried out
+	     on the Mac the simulator runs on). The apps refuse every other
+	     http:// address themselves: the rule is the core's. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<!-- For Apple's export question: the encryption is all standard
+	     algorithms (Argon2, XChaCha20-Poly1305 and the like), none of our
+	     own making, so no documents are owed with a build. -->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<!-- Background refresh: iOS wakes each app now and then to sync while
+	     it is out of sight (Shared/BackgroundSync.swift). -->
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+		<string>processing</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).refresh</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).import.*</string>
+	</array>
+</dict>
+</plist>
