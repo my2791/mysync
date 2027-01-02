@@ -363,6 +363,44 @@ final class MysyncCoreTests: XCTestCase {
 
 extension MysyncCoreTests {
     @MainActor
+    func testPausedFolderImportRebuildsOnlyMissingFiles() async throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        for name in ["a", "b", "c"] { try Data().write(to: root.appendingPathComponent(name)) }
+        var copied: [String] = []
+        var final: FolderImport.Progress?
+        func run(pause: Bool) async {
+            await FolderImport.run(root: root, parent: "", lookup: { parent, name in
+                if parent.isEmpty { return .folder("root") }
+                return copied.contains(name) ? .conflict : .missing
+            }, createFolder: { _, _ in
+                XCTFail("The destination exists")
+                return ""
+            }, upload: { url, _ in
+                if pause && !copied.isEmpty {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    try Task.checkCancellation()
+                }
+                copied.append(url.lastPathComponent)
+            }, describe: { $0.localizedDescription }, update: { final = $0 })
+        }
+        let first = Task { await run(pause: true) }
+        await first.value
+        XCTAssertEqual(copied, ["a"])
+        XCTAssertEqual(final?.total, 3)
+        XCTAssertEqual(final?.processed, 1)
+        XCTAssertEqual(final?.failed.count, 0)
+        await run(pause: false)
+        XCTAssertEqual(copied, ["a", "b", "c"])
+        XCTAssertEqual(final?.total, 2)
+        XCTAssertEqual(final?.processed, 2)
+        XCTAssertEqual(final?.skipped.count, 1)
+        XCTAssertEqual(final?.current, "")
+    }
+
+    @MainActor
     func testRetryFolderImport() async throws {
         guard let server = ProcessInfo.processInfo.environment["MYSYNC_TEST_SERVER"] else {
             throw XCTSkip("MYSYNC_TEST_SERVER is not set")
@@ -422,12 +460,15 @@ extension MysyncCoreTests {
 
         await attempt()
         XCTAssertEqual(progress?.failed.count, 1)
+        XCTAssertEqual(progress?.totalBytes, 4194310)
+        XCTAssertEqual(progress?.processed, 2)
         XCTAssertEqual(progress?.files, 1)
         XCTAssertEqual(manifests.count, 1)
         XCTAssertTrue(interrupted)
         await attempt()
         XCTAssertEqual(progress?.failed.count, 0)
         XCTAssertEqual(progress?.files, 1)
+        XCTAssertEqual(progress?.totalBytes, 4194305)
         XCTAssertEqual(progress?.skipped.count, 2)
         XCTAssertEqual(folders, ["here/Archive", "here/Archive/Nested", "here/Archive/Nested/Empty"])
         XCTAssertEqual(manifests.count, 2)

@@ -1,9 +1,21 @@
 import FileProvider
 import MysyncCore
 import SwiftUI
+import UIKit
+
+final class ImportDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        ImportExecution.shared.register()
+        ImportExecution.shared.clearOldActivities()
+        BackgroundChunk.shared.recover()
+        return true
+    }
+}
 
 @main
 struct MyfilesApp: App {
+    @UIApplicationDelegateAdaptor(ImportDelegate.self) private var delegate
     @StateObject private var app = FilesApp.shared
     @Environment(\.scenePhase) private var phase
 
@@ -31,7 +43,9 @@ struct MyfilesApp: App {
             if phase == .active {
                 app.cameToFront()
                 app.files?.start()
+                app.files?.restoreImport()
             } else if phase == .background {
+                ImportExecution.shared.leaving()
                 app.files?.leave()
             } else {
                 app.files?.stop()
@@ -124,6 +138,7 @@ final class FilesApp: ObservableObject {
         defer { updateLocation() }
         guard let files else { return }
         (server, username) = (files.info.server, files.info.username)
+        files.cancelImport()
         files.signOut()
         Keychain.clear()
         problem = ""
@@ -140,6 +155,7 @@ final class FilesApp: ObservableObject {
             // Signed out over there, or signed in anew. The accounts stay on
             // this device, unsent changes included; without the key nobody
             // can read them.
+            files.cancelImport()
             files.stop()
             (server, username) = (files.info.server, files.info.username)
             problem = "Please sign in again."
@@ -169,6 +185,7 @@ final class FilesApp: ObservableObject {
         // An answer that comes late, after signing in anew here or in
         // another app, ends nothing: that sign-in is another one.
         guard files?.info.token == info.token else { return }
+        files?.cancelImport()
         if Keychain.load()?.token == info.token {
             try? Keychain.save(SessionInfo(server: info.server, username: info.username, token: "", masterKey: ""))
         }

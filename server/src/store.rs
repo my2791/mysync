@@ -842,9 +842,16 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn session_digest(token: &str) -> Result<[u8; 32]> {
+        Ok(hash(&crypto::decode_key(token).map_err(|_| StoreError::Unauthorized)?))
+    }
+
     /// The account a session token belongs to.
     pub fn authenticate(&self, token: &str) -> Result<i64> {
-        let token = hash(&crypto::decode_key(token).map_err(|_| StoreError::Unauthorized)?).to_vec();
+        self.authenticate_digest(Self::session_digest(token)?)
+    }
+
+    pub(crate) fn authenticate_digest(&self, token: [u8; 32]) -> Result<i64> {
         let conn = self.conn();
         let (user_id, last_used): (i64, i64) = conn
             .query_row("SELECT user_id, last_used_at FROM sessions WHERE token_hash = ?1", params![token], |r| {

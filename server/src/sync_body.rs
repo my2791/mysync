@@ -262,6 +262,7 @@ mod tests {
             store: Arc::new(store),
             limiter: Arc::default(),
             login_limiter: Arc::default(),
+            uploads: Arc::default(),
             sync_bodies: bodies.clone(),
             alerts: None,
             seen: Arc::default(),

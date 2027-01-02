@@ -55,6 +55,7 @@ struct App {
     store: Arc<Store>,
     limiter: Arc<Limiter>,
     login_limiter: Arc<Limiter>,
+    uploads: Arc<Mutex<HashMap<String, objects::Ticket>>>,
     sync_bodies: Arc<sync_body::SyncBodies>,
     alerts: Option<Arc<Alerts>>,
     /// Where each account's signed-in devices were last seen, and when that
@@ -82,6 +83,7 @@ pub fn router_with_alerts(store: Arc<Store>, origins: &[String], alerts: Option<
             store,
             limiter: Arc::default(),
             login_limiter: Arc::default(),
+            uploads: Arc::default(),
             sync_bodies: Arc::default(),
             alerts,
             seen: Arc::default(),
@@ -121,6 +123,8 @@ fn routes(app: App, origins: &[String]) -> Router {
         // A sync reads its own body, counted as it comes: see `sync_body`.
         .route("/v1/sync", post(sync))
         .route("/v1/items/{id}/revisions", get(revisions))
+        .route("/v1/objects/{hash}/ticket", post(objects::ticket))
+        .route("/v1/background-upload", post(objects::background_upload).layer(DefaultBodyLimit::max(objects::LIMIT)))
         .route(
             "/v1/objects/{hash}",
             get(objects::download).post(objects::upload).layer(DefaultBodyLimit::max(objects::LIMIT)),

@@ -22,6 +22,39 @@ item restores it at the root. History, attachment linking and offline selection
 are currently web features. Verify imports, previews, exports, sign-out and background sync on iOS
 before shipping.
 
+### Background folder imports
+
+Build with Xcode 26 for continued processing on iOS 26. Sign the embedded
+MyfilesImport widget with the app team using `xyz.matasci.myfiles.import`.
+On iOS 26 the system can grant extra execution time and show progress on the
+Lock Screen and Dynamic Island. If the request is refused or the OS is older,
+myfiles requests a Live Activity on iOS 16.2 and later when enabled. It shows
+counts without paths. Background time is limited and progress may pause.
+Tap the activity to return to myfiles for Pause, Resume and Cancel.
+
+The app scans the folder first. Progress covers missing files and uses
+byte sizes when the provider supplies them. Pause keeps the source bookmark.
+The system stop button or task expiration also pauses the import. Cancel
+discards the bookmark. Files already copied stay in place in either case.
+After unexpected termination, reopen myfiles with the same session to retry.
+The bookmark is encrypted for this login and excluded from backup. The
+app scans the source again, including new files, skips existing names and
+restarts an interrupted file from its first chunk. If access expires, pick
+the original folder again under the same destination. Check failures, skips
+and sync status before removing originals.
+
+Deploy the updated server for file-backed background transfers. When
+myfiles is in the background it requests a single-use upload ticket for
+each sealed chunk. The ticket expires in 15 minutes and requires a live
+session on redemption. The system transfer queue never receives an account
+token. Older servers returning 404 or 405 use the usual in-app transport.
+
+For device testing, import a nested folder with a file over 4 MiB. Lock
+the screen during upload, check the activity, then unlock and compare the
+downloaded files. Repeat after pausing, force-quitting during an upload,
+and disabling Live Activities. Check that a paused import stays paused
+after reopening and that signing out clears the saved import.
+
 ### Apple Files on iPhone and iPad
 
 Sign **Myfiles** and its embedded **MyfilesProvider** extension with the same
